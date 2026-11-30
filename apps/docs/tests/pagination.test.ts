@@ -67,6 +67,7 @@ import {
   type TableRowBox,
 } from '../src/renderer/pagination'
 import { rowFillAttrs } from '../src/renderer/editor/pagination-gaps'
+import { retainBlockGeometry } from '../src/renderer/pagination-types'
 import { renderFieldSpec } from '../src/renderer/editor/protected-render'
 import { bodyWindowHeight, verticalPageCss } from '../src/renderer/components/PaginationPreview'
 
@@ -2006,12 +2007,16 @@ describe('computeSectionedSlicesF2 — line-level pagination', () => {
   it('keepNext chain block without line data asks for them and moves whole meanwhile', () => {
     const before = block(0, 100)
     const heading = lineBlock(100, [20], { keepNext: true, keepLines: true })
-    const body = block(120, 120, { keepNext: true, el: document.createElement('p') })
+    const body = block(120, 120, { keepNext: true, el: document.createElement('p'), sourcePos: 42 })
     const anchor = lineBlock(240, [20, 20])
     const out = { lineRequests: new Set<BlockBox>() }
     const slices = computeSectionedSlicesF2([before, heading, body, anchor], geoms1, 280, out)
     expect(slices.map((s) => s.start)).toEqual([0, 100])
     expect(out.lineRequests.has(body)).toBe(true)
+    const retained = [before, heading, body, anchor].map(retainBlockGeometry)
+    const replay = { lineRequests: new Set<BlockBox>() }
+    expect(computeSectionedSlicesF2(retained, geoms1, 280, replay)).toEqual(slices)
+    expect([...replay.lineRequests].map((b) => b.sourcePos)).toEqual([42])
   })
 
   it('overlong keepNext chain with a keepLines head keeps the head unsplit', () => {
@@ -4569,6 +4574,23 @@ describe('computeSectionedSlicesF2 — multi-column flow', () => {
     { contentHeight: 800, forceBreak: false, cols: 2, colWidths: [400, 200] },
     { contentHeight: 800, forceBreak: false, cols: 2, colWidths: [400, 200] },
   ]
+
+  it('replays unequal columns and requests missing wrap geometry after the source is released', () => {
+    for (const colWraps of [undefined, [wrap171()]]) {
+      const live = blocks171({ widowControl: false, colWraps })
+      const retained = live.map(retainBlockGeometry)
+      const solve = (blocks: BlockBox[]) => {
+        const out: SliceOutputs = { colWrapRequests: [] }
+        const slices = computeSectionedSlicesF2(blocks, geoms171, 400, out)
+        const splits = columnLineSplits(blocks, slices, (si) => geoms171[si].colWidths)
+        return { slices, splits, requests: out.colWrapRequests }
+      }
+      const reference = solve(live)
+      expect(solve(retained)).toEqual(reference)
+      expect(reference.requests).toHaveLength(colWraps ? 0 : 1)
+      if (colWraps) expect(reference.splits.length).toBeGreaterThan(0)
+    }
+  })
 
   it('unequal columns: with a wrap table the balance cuts inside the paragraph at the line minimizing the taller column, left column first on ties', () => {
     // block-top cut: 13 wide lines / 14 narrow lines; one head line: 14 / 13

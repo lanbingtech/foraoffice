@@ -2,6 +2,7 @@
 // (F2 model with table-row and line-level placement), plus page lookups.
 import { alignedOffset } from './editor/anchor-geometry'
 import { FOOTNOTE_SEPARATOR_H } from './line-metrics'
+import { blockSourceKind } from './pagination-types'
 import type {
   BlockBox,
   PageSlice,
@@ -207,12 +208,12 @@ export function markTableSeamSlices(slices: PageSlice[], blocks: BlockBox[]): vo
     if (s.regions) continue
     while (bi < blocks.length && blocks[bi].top < s.start - ROW_SEAM_TOL_PX) bi++
     const lead = blocks[bi]
-    if (lead?.el?.tagName === 'TABLE' && seamDecision([lead.top], s.start)) {
+    if (lead && blockSourceKind(lead) === 'table' && seamDecision([lead.top], s.start)) {
       s.leadTable = true
       continue
     }
     const prev = blocks[bi - 1]
-    if (prev?.el?.tagName !== 'TABLE') continue
+    if (!prev || blockSourceKind(prev) !== 'table') continue
     // the inter-block gap and the page-bottom footnote reservation are folded into the height
     const boxBottom =
       prev.top + prev.height - (prev.spaceAfterPx ?? 0) - (prev.footnoteExtraPx ?? 0)
@@ -791,7 +792,7 @@ export function computeSectionedSlicesF2(
     const trailOf = (b: BlockBox) => (b.spaceAfterPx ?? 0) + (b.footnoteExtraPx ?? 0)
     // undefined: not cuttable inside; null: cuttable, table not measured yet
     const tableOf = (p: Piece, c: number) => {
-      if (!p.w || !p.b.el || p.b.keepLines || p.h <= 0.01) return undefined
+      if (!p.w || !blockSourceKind(p.b) || p.b.keepLines || p.h <= 0.01) return undefined
       if (Math.abs(colWs[c] - colWs[c + 1]) < 0.5) return undefined
       return (
         p.b.colWraps?.find(
@@ -1554,7 +1555,13 @@ export function computeSectionedSlicesF2(
       // natural position straddles the bottom never lies on a page edge once
       // the chain moves, so ask for its lines and decide on the next pass
       const requestLines = (b: BlockBox) => {
-        if (!b.lineBoxes && b.el && !b.tableRows && !b.keepLines && b.oversizeLineH === undefined)
+        if (
+          !b.lineBoxes &&
+          blockSourceKind(b) &&
+          !b.tableRows &&
+          !b.keepLines &&
+          b.oversizeLineH === undefined
+        )
           out?.lineRequests?.add(b)
       }
       const splitHead = (b: BlockBox, room: number): number | undefined => {
@@ -2938,7 +2945,7 @@ export function columnLineSplits(
     let idx = -1
     for (let j = bi; j < blocks.length && blocks[j].top < cut - 0.5; j++) {
       const x = blocks[j]
-      if (x.floated || x.tableRows || x.fixedWidthPx !== undefined || !x.el) continue
+      if (x.floated || x.tableRows || x.fixedWidthPx !== undefined || !blockSourceKind(x)) continue
       if (cut < x.top + x.height - 0.5) {
         idx = j
         break

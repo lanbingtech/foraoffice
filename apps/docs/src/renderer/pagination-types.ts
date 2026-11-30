@@ -17,6 +17,11 @@ export interface LineBox {
 export interface BlockBox {
   top: number
   height: number
+  /** A source block survives release of its measurement window. Virtual endnote
+   * and float-spill blocks have no source. Unsaved paragraphs have one. */
+  sourceKind?: 'body' | 'table'
+  /** Position before the block in the ProseMirror revision that supplied its plan. */
+  sourcePos?: number
   /** paragraph pageBreakBefore: force a page break before the block */
   breakBefore?: boolean
   /** breakBefore comes from a leading w:br (real break character, not the
@@ -213,6 +218,21 @@ export interface BlockBox {
   modernTableHeaders?: boolean
   /** table block whose cell paragraphs run without widow/orphan control */
   cellWidowOff?: true
+}
+
+/** Mounted measurements can still be used directly by the editor and print preview. */
+export function blockSourceKind(block: BlockBox): BlockBox['sourceKind'] {
+  if (block.sourceKind || !block.el) return block.sourceKind
+  return block.el.tagName === 'TABLE' ? 'table' : 'body'
+}
+
+/** Transfer settled pagination inputs when discarding the measurement window.
+ * The retained record owns the existing row and line arrays; a new measurement
+ * must use fresh records if both revisions need to survive. */
+export function retainBlockGeometry(block: BlockBox): Omit<BlockBox, 'el' | 'shadowScrape'> {
+  const { el: _el, shadowScrape: _shadowScrape, ...geometry } = block
+  geometry.sourceKind = blockSourceKind(block)
+  return geometry
 }
 
 /** Model-side keep policy of one table row (pagination-plan.ts) */
