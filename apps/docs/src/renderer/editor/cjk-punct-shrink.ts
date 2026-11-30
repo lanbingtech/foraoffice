@@ -3,7 +3,12 @@ import { isEastAsianChar, isEastAsianLangTag, isHangulChar } from '@genoffice/do
 import { Plugin, PluginKey, type EditorState } from '@tiptap/pm/state'
 import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
-import { SettledParagraphCache, noteFloatTransaction } from './settled-measure'
+import {
+  SettledParagraphCache,
+  independentParagraphEdit,
+  noteFloatTransaction,
+} from './settled-measure'
+import { recordInlineEdit, appliedInlineEditIndex } from './pagination-fast-path'
 import { sameLine } from './justify-shrink'
 import { rangeSlot } from '../dom-range'
 import { PHASED_CONTENT_SETTLED_EVENT, isPhasedContentPending } from '../phased-content'
@@ -404,6 +409,8 @@ function charAdvancePx(font: string, ch: string): number {
 }
 
 class CjkPunctShrinkView {
+  private completeMeasurement = false
+  private localScope?: ReturnType<typeof independentParagraphEdit>
   private lastSig = ''
   private results = new SettledParagraphCache<MeasuredShrink[]>(shiftShrinks, (r) => r.length === 0)
   private seenSigs = new Set<string>()
@@ -451,6 +458,8 @@ class CjkPunctShrinkView {
 
   /** layout input changed (resize, fonts, stylesheet): every paragraph re-measures */
   private invalidate() {
+    this.completeMeasurement = false
+    this.localScope = undefined
     this.results.clear()
     this.restartConvergence()
   }
@@ -465,6 +474,19 @@ class CjkPunctShrinkView {
     if (view.state.doc !== prevState.doc) {
       // untouched paragraphs keep their settled results (keyed on node identity)
       this.restartConvergence()
+      const index = appliedInlineEditIndex(prevState, view.state)
+      this.localScope =
+        this.completeMeasurement && !this.retryRaf && index !== null
+          ? independentParagraphEdit(view, index)
+          : undefined
+      if (this.localScope && index !== null) this.results.forget(prevState.doc.child(index))
+      this.completeMeasurement = false
+      try {
+        this.measure()
+      } finally {
+        this.localScope = undefined
+      }
+      return
     } else if (
       cjkPunctShrinkPluginKey.getState(view.state) === cjkPunctShrinkPluginKey.getState(prevState)
     ) {
@@ -510,7 +532,9 @@ class CjkPunctShrinkView {
     if (!this.storage.enabled && !this.storage.hangPunct) {
       if (old && old !== DecorationSet.empty)
         view.dispatch(
-          view.state.tr.setMeta(cjkPunctShrinkPluginKey, []).setMeta('addToHistory', false),
+          view.state.tr
+            .setMeta(cjkPunctShrinkPluginKey, DecorationSet.empty)
+            .setMeta('addToHistory', false),
         )
       return
     }
@@ -520,30 +544,38 @@ class CjkPunctShrinkView {
     }
 
     const paras: Array<{ node: ProseMirrorNode; pos: number }> = []
-    view.state.doc.descendants((node, pos) => {
+    const scope = this.localScope
+    const addCandidate = (node: ProseMirrorNode, pos: number) => {
       if (!node.isTextblock) return true
       // justification usually comes from the paragraph style, not a direct
       // attr: filter on the rendered alignment in measureParagraph instead
       if (isCandidate(node)) paras.push({ node, pos })
       return false
-    })
+    }
+    if (scope) addCandidate(scope.node, scope.from)
+    else view.state.doc.descendants(addCandidate)
 
     const shrinks: MeasuredShrink[] = []
     let measurable = paras.length === 0
-    this.results.beginPass(view)
-    const topLevel = SettledParagraphCache.topLevelDom(view)
+    if (!scope) this.results.beginPass(view)
+    const topLevel = scope ? undefined : SettledParagraphCache.topLevelDom(view)
+    let complete = true
     for (const para of paras) {
       const measured = this.results.measure(
         view,
         para.node,
         para.pos,
         (el) => this.measureParagraph(para.node, para.pos, el),
-        topLevel.get(para.node),
+        scope?.element ?? topLevel?.get(para.node),
       )
-      if (!measured) continue
+      if (!measured) {
+        complete = false
+        continue
+      }
       measurable = true
       shrinks.push(...measured)
     }
+    this.completeMeasurement = complete
     if (!measurable) {
       this.scheduleRetry()
       return
@@ -571,7 +603,14 @@ class CjkPunctShrinkView {
       ),
     )
     view.dispatch(
-      view.state.tr.setMeta(cjkPunctShrinkPluginKey, decos).setMeta('addToHistory', false),
+      view.state.tr
+        .setMeta(
+          cjkPunctShrinkPluginKey,
+          scope && old
+            ? old.remove(old.find(scope.from + 1, scope.to - 1)).add(view.state.doc, decos)
+            : DecorationSet.create(view.state.doc, decos),
+        )
+        .setMeta('addToHistory', false),
     )
   }
 
@@ -879,11 +918,11 @@ export const CjkPunctShrinkExtension = Extension.create({
         key: cjkPunctShrinkPluginKey,
         state: {
           init: () => DecorationSet.empty,
-          apply(tr, old) {
+          apply(tr, old, before, after) {
+            recordInlineEdit(tr, before, after)
             noteFloatTransaction(tr)
-            const meta = tr.getMeta(cjkPunctShrinkPluginKey) as Decoration[] | undefined
-            if (meta)
-              return meta.length > 0 ? DecorationSet.create(tr.doc, meta) : DecorationSet.empty
+            const meta = tr.getMeta(cjkPunctShrinkPluginKey) as DecorationSet | undefined
+            if (meta) return meta
             return old.map(tr.mapping, tr.doc)
           },
         },
