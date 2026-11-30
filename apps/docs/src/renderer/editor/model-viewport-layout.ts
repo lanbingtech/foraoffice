@@ -138,6 +138,9 @@ function tableSpans(
     for (const rule of split.rules) {
       if (rowSplitRulePage(layout.slices, rule.from) !== page) continue
       const children = rows[split.row]?.children[rule.cell]?.children
+      // The preview hides all siblings after a clipped child. At the final
+      // child that selector legitimately matches an empty range.
+      if (children && rule.tail && rule.child === children.length) continue
       if (!children?.[rule.child]) return 'Split row has no matching cell child'
       for (let i = rule.child; i < (rule.tail ? children.length : rule.child + 1); i++)
         add(children[i], rowSplitRuleStyle(rule))

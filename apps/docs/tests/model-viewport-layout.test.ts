@@ -354,7 +354,18 @@ it('projects an owned row seam, repeat header and fragment styles from one nativ
     slices,
     cuts,
     rowFills: new Map(),
-    out: { rowSplits: [{ blockTop: 0, row: 1, rules: [{ from: 40, cell: 0, child: 0, dy: 4 }] }] },
+    out: {
+      rowSplits: [
+        {
+          blockTop: 0,
+          row: 1,
+          rules: [
+            { from: 40, cell: 0, child: 0, dy: 4 },
+            { from: 40, cell: 0, child: 1, tail: true as const, hide: true as const },
+          ],
+        },
+      ],
+    },
     floats: [],
   }
   const page = modelViewportPages(layout, settings, section)[1]
