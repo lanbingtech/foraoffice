@@ -1,3 +1,4 @@
+import { displayedCanvasScale } from '../canvas-scale'
 import { useState } from 'react'
 import type { Editor } from '@tiptap/core'
 import type { Command } from '@tiptap/pm/state'
@@ -117,7 +118,7 @@ export function applyTableValue(
         const tableDom = editor.view.nodeDOM(rect.tableStart - 1)
         if (tableDom instanceof HTMLElement) {
           const zoomEl = document.querySelector('.doc-zoom') as HTMLElement | null
-          const zoom = zoomEl ? parseFloat(getComputedStyle(zoomEl).zoom || '1') || 1 : 1
+          const zoom = displayedCanvasScale(zoomEl)
           measuredWidthPx = tableDom.getBoundingClientRect().width / zoom
         }
       } catch {

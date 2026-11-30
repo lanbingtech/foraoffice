@@ -47,6 +47,7 @@ import { commentAnchors, commentIdsAt, wordRangeAtCaret } from './editor/comment
 import { setFieldInstr, toggleAllFieldCodes, type FieldRange } from './editor/field-codes'
 import { linkTarget } from './editor/link-actions'
 import { FieldDialog } from './components/FieldDialog'
+import { DocumentCanvas } from './components/DocumentCanvas'
 import { markdownPasteHtml } from './editor/markdown-paste'
 import { pasteTextSlice, singleCellPasteText } from './editor/paste-text'
 import {
@@ -4116,12 +4117,9 @@ export function App({
     }
     const scroller = document.querySelector('.editor-scroll')
     if (!scroller) return
-    // Blink lays text out at the zoomed font size and snaps line boxes to device
-    // pixels, so block heights read under a 10% (or 88%) canvas zoom differ from
-    // the 100% layout by up to a pixel per line — enough to move page breaks and
-    // to park a paragraph in the wrong column of an unequal-width section
-    // (genoffice#1970). Passes measure the canvas at zoom 1 and restore the
-    // view zoom before the viewport-dependent reads (locate).
+    // Stored page geometry uses document pixels. The paragraph layout of printed
+    // paper is stable at every display scale. Read full page cuts in document
+    // coordinates and locate scroll/caret positions in painted coordinates.
     let factor = zoom / 100
     const mTopPx = canvasTop
     // shared paper = the widest section's page; narrower pages are centered on it
@@ -4387,11 +4385,12 @@ export function App({
         // DOM through a late async callback must never read a zoomed canvas at
         // factor 1 (split-row fills then land in zoomed px and rows overlap)
         const liveZoom = canvasZoomOf(zoomEl, zoom / 100)
+        const scaleProperty = zoomEl?.style.scale ? 'scale' : 'zoom'
         const swapZoom = zoomEl !== null && Math.abs(liveZoom - 1) > 0.0001
         const scrollTop = scroller.scrollTop
         const scrollLeft = scroller.scrollLeft
         if (swapZoom) {
-          zoomEl.style.zoom = '1'
+          zoomEl.style[scaleProperty] = '1'
           factor = 1
         }
         let fast = false
@@ -4404,7 +4403,7 @@ export function App({
           }
         } finally {
           if (swapZoom) {
-            zoomEl.style.zoom = String(liveZoom)
+            zoomEl.style[scaleProperty] = String(liveZoom)
             factor = liveZoom
           }
           // Natural measurement temporarily hides page gaps at every zoom,
@@ -4412,7 +4411,6 @@ export function App({
           scroller.scrollTop = scrollTop
           scroller.scrollLeft = scrollLeft
         }
-        // Text line boxes can change when Blink restores the live CSS zoom.
         // Measure screen anchors and page capacity only in that final display
         // state, including fast passes that keep the existing pagination.
         const pm = pmEl()
@@ -8965,7 +8963,8 @@ export function App({
                 }}
               >
                 {doc ? (
-                  <div
+                  <DocumentCanvas
+                    paperScale={viewMode === 'print' ? zoom / 100 : undefined}
                     className={docZoomClass}
                     onClick={onDocClick}
                     onContextMenu={onDocContextMenu}
@@ -9173,7 +9172,7 @@ export function App({
                         onPick={onMpPick}
                       />
                     )}
-                  </div>
+                  </DocumentCanvas>
                 ) : (
                   <div className="start-screen start-booting">{t('appStartOpening')}</div>
                 )}
@@ -9192,14 +9191,18 @@ export function App({
                     </button>
                   </div>
                   <div className="split-pane-scroll">
-                    <div className={docZoomClass.replace(' multipage', '')} style={docZoomStyle}>
+                    <DocumentCanvas
+                      paperScale={viewMode === 'print' ? zoom / 100 : undefined}
+                      className={docZoomClass.replace(' multipage', '')}
+                      style={docZoomStyle}
+                    >
                       <div className="page-wrap">
                         <div
                           className="doc-page ProseMirror split-doc"
                           dangerouslySetInnerHTML={{ __html: splitHtml }}
                         />
                       </div>
-                    </div>
+                    </DocumentCanvas>
                   </div>
                 </div>
               )}

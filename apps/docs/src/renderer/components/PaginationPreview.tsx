@@ -1085,8 +1085,9 @@ export function PaginationPreview({
     // first data row and page cuts land mid-row). Neutralizing the canvas zoom
     // for the snapshot makes measurement and clone layout share one geometry.
     const zoomHost = pm.closest<HTMLElement>('.doc-zoom')
-    const savedZoom = zoomHost?.style.zoom ?? ''
-    if (zoomHost) zoomHost.style.zoom = '1'
+    const scaleProperty = zoomHost?.style.scale ? 'scale' : 'zoom'
+    const savedZoom = zoomHost?.style[scaleProperty] ?? ''
+    if (zoomHost) zoomHost.style[scaleProperty] = '1'
     const factor = 1
     // switch the columned canvas to the single-flow measuring state (uniform: CSS columns
     // off, width = column width; mixed: block translates off), matching engine column-flow
@@ -1519,7 +1520,7 @@ export function PaginationPreview({
       }
     } finally {
       if (measureNeutralize) pm.classList.remove('measuring-columns')
-      if (zoomHost) zoomHost.style.zoom = savedZoom
+      if (zoomHost) zoomHost.style[scaleProperty] = savedZoom
     }
     // snapshot: measure once on open; deps intentionally empty
     // eslint-disable-next-line react-hooks/exhaustive-deps
