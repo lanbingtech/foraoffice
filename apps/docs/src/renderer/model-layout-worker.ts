@@ -29,6 +29,49 @@ interface SourceBlock extends Omit<LayoutInputBlock, 'node'> {
   node: DocumentNode
 }
 
+// These protocol fields are structured-cloned arrays, records and scalars.
+function sameWireValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+  } else if (
+    Object.prototype.toString.call(a) !== '[object Object]' ||
+    Object.prototype.toString.call(b) !== '[object Object]'
+  )
+    return false
+  const left = a as Record<string, unknown>,
+    right = b as Record<string, unknown>
+  const keys = Object.keys(left)
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => Object.hasOwn(right, key) && sameWireValue(left[key], right[key]))
+  )
+}
+
+function sameLayoutSettings(a: Begin, b: Begin) {
+  return (
+    a.marginTopPx === b.marginTopPx &&
+    a.hasVertical === b.hasVertical &&
+    sameWireValue(a.settings, b.settings)
+  )
+}
+
+function sameSourceBlocks(a: SourceBlock[], b: SourceBlock[]) {
+  return (
+    a.length === b.length &&
+    a.every((old, index) => {
+      const next = b[index]
+      return (
+        old === next ||
+        (old.node.eq(next.node) &&
+          sameWireValue(old.plan, next.plan) &&
+          sameWireValue(old.meta, next.meta))
+      )
+    })
+  )
+}
+
 function decorate(el: HTMLElement, a: LayoutAncestor) {
   el.className = a.className
   el.style.cssText = a.style
@@ -88,7 +131,14 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
   let revision = -1,
     publication = 0,
     closed = false
-  let seed: ModelLayoutSeed | undefined
+  // Keep the prior result across a completed edit as well as an interrupted one.
+  // Records belong to this initialized paper only and contain no reader or view.
+  const completed: {
+    begin: Begin
+    items: SourceBlock[]
+    layout: Layout
+    natural?: ModelLayoutSeed
+  }[] = []
   let active:
     | {
         id: number
@@ -134,20 +184,26 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
       null,
       items.map((b) => b.node),
     )
-    const plugins = editor.extensionManager.plugins.filter(
-      (p) => !String(Reflect.get(p, 'key')).startsWith('clearDocument$'),
-    )
-    const state = EditorState.create({ doc, plugins })
-    editor.view.updateState(state)
-    const plans = new Map<DocumentNode, BlockPlan>(),
-      meta = new Map<number, BlockMeta>()
-    doc.forEach((node, pos, ordinal) => {
-      const data = items[ordinal]
-      if (data.plan) plans.set(node, { ...data.plan, pos, node })
-      if (data.meta && typeof node.attrs.docxIndex === 'number')
-        meta.set(node.attrs.docxIndex, data.meta)
-    })
+    function prepareRevision() {
+      const plugins = editor.extensionManager.plugins.filter(
+        (p) => !String(Reflect.get(p, 'key')).startsWith('clearDocument$'),
+      )
+      const state = EditorState.create({ doc, plugins })
+      editor.view.updateState(state)
+      const plans = new Map<DocumentNode, BlockPlan>(),
+        meta = new Map<number, BlockMeta>()
+      doc.forEach((node, pos, ordinal) => {
+        const data = items[ordinal]
+        if (data.plan) plans.set(node, { ...data.plan, pos, node })
+        if (data.meta && typeof node.attrs.docxIndex === 'number')
+          meta.set(node.attrs.docxIndex, data.meta)
+      })
+      return { state, plans, meta }
+    }
+    let presentation: ReturnType<typeof prepareRevision> | undefined
     function sourceFor(signal: AbortSignal): ModelFlowSource {
+      signal.throwIfAborted()
+      const { state, plans, meta } = (presentation ??= prepareRevision())
       return {
         doc,
         signal,
@@ -170,7 +226,6 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
         }),
       }
     }
-    const source = sourceFor(signal)
     // Multiple prefix publications can share one index of this revision's
     // projected decorations. Page/locate requests use this distinct view in order.
     let reader: ModelFlowSource | undefined
@@ -197,6 +252,16 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
         layout: { ...geometry, out: output },
       })
     }
+    const hit = completed.findIndex(
+      (entry) => sameLayoutSettings(entry.begin, begin) && sameSourceBlocks(entry.items, items),
+    )
+    if (hit >= 0) {
+      const [entry] = completed.splice(hit, 1)
+      completed.unshift(entry)
+      publish({ ...entry.layout, document: doc }, false)
+      return
+    }
+    const source = sourceFor(signal)
     try {
       if (begin.prefix && doc.childCount > 64) {
         let end = 0
@@ -207,18 +272,23 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
         )
         publish({ ...prefix, document: doc }, true)
       }
+      const previous = completed[0]
+      let natural: ModelLayoutSeed | undefined
       const complete = await paginateModelDocument(
         source,
         settings,
         {
-          previous: seed,
+          previous:
+            previous && sameLayoutSettings(previous.begin, begin) ? previous.natural : undefined,
           remember(next) {
-            if (!signal.aborted) seed = next
+            if (!signal.aborted) natural = next
           },
         },
         begin.prefix ? (layout) => publish(layout, true) : undefined,
       )
       publish(complete, false)
+      completed.unshift({ begin, items, layout: complete, natural })
+      if (completed.length > 2) completed.pop()
     } finally {
       source.window.destroy()
     }

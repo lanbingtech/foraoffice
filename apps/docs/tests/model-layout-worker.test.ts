@@ -6,11 +6,13 @@ import {
 } from '@genoffice/docx-engine'
 import { expect, it, vi } from 'vitest'
 import { Editor } from '@tiptap/core'
+import { EditorState } from '@tiptap/pm/state'
 import { editorExtensions } from '../src/renderer/editor/extensions'
 import { buildPageCuts } from '../src/renderer/pagination-cuts'
 import { sliceWithLineSplit } from '../src/renderer/pagination-lines'
 import { measureBlocks } from '../src/renderer/pagination-measure'
 import { modelLayoutEnvironment } from '../src/renderer/model-layout-environment'
+import * as pagination from '../src/renderer/pagination-model-layout'
 import { runModelLayoutPort } from '../src/renderer/model-layout-worker'
 import type {
   LayoutRequest,
@@ -143,6 +145,77 @@ it('publishes cloned geometry through a port, discards canceled splices, and rea
     }
     send({ type: 'page', revision: 3, publication: final.publication, request: 1, index: 0 })
     expect((await next('page', 3)).body).toHaveProperty('content')
+    // Undo while the edited revision is still measuring. The restored text
+    // crosses the port as new PM nodes, and its last page must immediately work.
+    const paginate = vi.spyOn(pagination, 'paginateModelDocument')
+    const createState = vi.spyOn(EditorState, 'create')
+    try {
+      paginate.mockImplementationOnce(
+        (source) =>
+          new Promise((_resolve, reject) => {
+            source.signal.addEventListener('abort', () => reject(source.signal.reason), {
+              once: true,
+            })
+          }),
+      )
+      send(begin(4, 0, 1))
+      send({ type: 'append', revision: 4, blocks: [para('中文')] })
+      send({ type: 'solve', revision: 4 })
+      await vi.waitFor(() => expect(paginate).toHaveBeenCalledTimes(1))
+      const stateCreations = createState.mock.calls.length
+      send({ type: 'cancel', revision: 4 })
+      send(begin(5, 0, 1))
+      send({ type: 'append', revision: 5, blocks: [para('one')] })
+      send({ type: 'solve', revision: 5 })
+      const restored = await next('layout', 5)
+      expect(paginate.mock.calls[0][0].signal.aborted).toBe(true)
+      expect(paginate).toHaveBeenCalledTimes(1)
+      expect(createState.mock.calls).toHaveLength(stateCreations)
+      expect(restored.partial).toBe(false)
+      expect(restored.publication).toBeGreaterThan(final.publication)
+      expect(restored.layout.cuts).toEqual(final.layout.cuts)
+      send({
+        type: 'page',
+        revision: 5,
+        publication: restored.publication,
+        request: 2,
+        index: restored.layout.cuts.length - 1,
+      })
+      expect((await next('page', 5)).body).toHaveProperty('content')
+      expect(createState.mock.calls.length).toBeGreaterThan(stateCreations)
+
+      // A fully measured edit also leaves the restored revision as the seed
+      // for a different paragraph typed immediately after undo.
+      send(begin(6, 0, 1))
+      send({ type: 'append', revision: 6, blocks: [para('changed')] })
+      send({ type: 'solve', revision: 6 })
+      await next('layout', 6)
+      send(begin(7, 0, 1))
+      send({ type: 'append', revision: 7, blocks: [para('one')] })
+      send({ type: 'solve', revision: 7 })
+      await next('layout', 7)
+      send(begin(8, 1, 1))
+      send({ type: 'append', revision: 8, blocks: [para('changed elsewhere')] })
+      send({ type: 'solve', revision: 8 })
+      await next('layout', 8)
+      expect(paginate.mock.lastCall?.[2]?.previous?.document.firstChild?.textContent).toBe('one')
+
+      settings.geoms[0].contentHeight = 500
+      send(begin(9, 0, 0))
+      send({ type: 'solve', revision: 9 })
+      const resized = await next('layout', 9)
+      expect(paginate).toHaveBeenCalledTimes(4)
+      expect(resized.layout.cuts.length).toBeLessThan(restored.layout.cuts.length)
+
+      send(begin(10, 0, 1))
+      send({ type: 'append', revision: 10, blocks: [{ ...para('one'), meta: { keepNext: true } }] })
+      send({ type: 'solve', revision: 10 })
+      await next('layout', 10)
+      expect(paginate).toHaveBeenCalledTimes(5)
+    } finally {
+      createState.mockRestore()
+      paginate.mockRestore()
+    }
     send({ type: 'close' })
     await vi.waitFor(() => expect(dispose).toHaveBeenCalledOnce())
   } finally {
