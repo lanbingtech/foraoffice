@@ -24,6 +24,7 @@ import { appliedFloatShift, floatShiftTarget, layoutHealth, writeFloatShift } fr
 const anchorRange = rangeSlot()
 
 const key = new PluginKey<DecorationSet>('paginationGaps')
+export { key as paginationGapsKey }
 
 /**
  * The decoration metas of one pagination pass, dispatched as a single
@@ -162,7 +163,21 @@ function keptGaps(
   return out
 }
 
-const rowFillKey = new PluginKey<DecorationSet>('paginationRowFills')
+export const rowFillKey = new PluginKey<DecorationSet>('paginationRowFills')
+
+export function rowFillPlugin(initial = DecorationSet.empty): Plugin<DecorationSet> {
+  return new Plugin({
+    key: rowFillKey,
+    state: {
+      init: () => initial,
+      apply(tr, set) {
+        const next = tr.getMeta(rowFillKey) as DecorationSet | undefined
+        return next ?? set.map(tr.mapping, tr.doc)
+      },
+    },
+    props: { decorations: (state) => rowFillKey.getState(state) },
+  })
+}
 
 /**
  * Split declared-height table rows: node decorations stretching the tr to the
@@ -173,30 +188,14 @@ const rowFillKey = new PluginKey<DecorationSet>('paginationRowFills')
 export const RowFillsExtension = Extension.create({
   name: 'paginationRowFills',
   addProseMirrorPlugins() {
-    return [
-      new Plugin<DecorationSet>({
-        key: rowFillKey,
-        state: {
-          init: () => DecorationSet.empty,
-          apply(tr, set) {
-            const next = tr.getMeta(rowFillKey) as DecorationSet | undefined
-            if (next) return next
-            return set.map(tr.mapping, tr.doc)
-          },
-        },
-        props: {
-          decorations(state) {
-            return rowFillKey.getState(state)
-          },
-        },
-      }),
-    ]
+    return [rowFillPlugin()]
   },
 })
 
-/** The fill renders an integer CSS height, so the stored extra is measured
- *  against that rounded height: the next pass recovers the natural height
- *  exactly instead of drifting by the rounding remainder every remeasure. */
+// Blink resolves layout lengths in 1/64 CSS pixel units. Use the same pitch
+// in the style and the recovered natural height on each measurement pass.
+const rowLayoutPx = (px: number) => Math.round(px * 64) / 64
+
 export function rowFillAttrs(
   targetPx: number,
   extraPx = 0,
@@ -204,9 +203,12 @@ export function rowFillAttrs(
 ): { style: string; 'data-split-extra'?: string } {
   // the target is a row pitch (tr top to tr top): a separate-borders row owns the
   // border-spacing below it, which the tr height would otherwise add once per pass
-  const h = Math.round(targetPx - gapPx)
+  const h = rowLayoutPx(targetPx - gapPx)
   const extra = extraPx > 0 ? h + gapPx - (targetPx - extraPx) : 0
-  return { style: `height:${h}px`, ...(extra > 0 ? { 'data-split-extra': extra.toFixed(1) } : {}) }
+  return {
+    style: `height:${h}px`,
+    ...(extra > 0 ? { 'data-split-extra': String(Number(extra.toFixed(9))) } : {}),
+  }
 }
 
 /** the canvas zoom as applied to the `.doc-zoom` host, not
@@ -238,17 +240,23 @@ export function rowFillsSig(fills: readonly RowFillPatch[]): string {
   return fills
     .map(
       (f) =>
-        `${Math.round(f.blockTop)}:${f.row}:${Math.round(f.targetPx)}:${Math.round(f.extraPx ?? 0)}`,
+        `${Math.round(f.blockTop)}:${f.row}:${rowLayoutPx(f.targetPx)}:${rowLayoutPx(f.extraPx ?? 0)}`,
     )
     .join(',')
 }
 
-/** Apply/replace the split-row height patches (an empty list clears them). */
-export function setRowFills(
+export interface RowFillTarget {
+  el: Element
+  targetPx: number
+  extraPx?: number
+}
+
+/** Resolve real PM rows; a read-only table NodeView can contain DOM rows with
+ * no corresponding row node. An empty set clears the previous pass's fills. */
+export function rowFillDecorations(
   view: EditorView,
-  fills: Array<{ el: Element; targetPx: number; extraPx?: number }>,
-  batch?: LayoutBatch,
-): void {
+  fills: readonly RowFillTarget[],
+): DecorationSet | undefined {
   const decos: Decoration[] = []
   for (const [i, fill] of fills.entries()) {
     const attrs = rowFillAttrs(fill.targetPx, fill.extraPx, rowGapPx(fill.el))
@@ -256,6 +264,7 @@ export function setRowFills(
       const $inside = view.state.doc.resolve(view.posAtDOM(fill.el, 0))
       for (let d = $inside.depth; d > 0; d--) {
         if ($inside.node(d).type.name !== 'docTableRow') continue
+        if (view.nodeDOM($inside.before(d)) !== fill.el) break
         decos.push(
           Decoration.node($inside.before(d), $inside.after(d), attrs, {
             key: `row-fill-${i}-${attrs.style}-${attrs['data-split-extra'] ?? ''}`,
@@ -269,10 +278,15 @@ export function setRowFills(
   }
   const next = DecorationSet.create(view.state.doc, decos)
   const prev = rowFillKey.getState(view.state)
-  if (!prev || !sameGaps(prev, next)) {
-    if (batch) batch.set(rowFillKey, next)
-    else view.dispatch(view.state.tr.setMeta(rowFillKey, next).setMeta('addToHistory', false))
-  }
+  return prev && sameGaps(prev, next) ? undefined : next
+}
+
+/** Apply/replace the split-row height patches (an empty list clears them). */
+export function setRowFills(view: EditorView, fills: RowFillTarget[], batch?: LayoutBatch): void {
+  const next = rowFillDecorations(view, fills)
+  if (!next) return
+  if (batch) batch.set(rowFillKey, next)
+  else view.dispatch(view.state.tr.setMeta(rowFillKey, next).setMeta('addToHistory', false))
 }
 
 /**
@@ -745,8 +759,9 @@ export function setPageGaps(
    *  (not page-gap: page-boundary consumers must not count it as a page) */
   firstPageEls?: { els: HTMLElement[]; key: string },
   batch?: LayoutBatch,
-): void {
+): Map<number, number> {
   const positions = new TopLevelPositions(view)
+  const pageStarts = new Map<number, number>()
   const decos: Decoration[] = []
   if (firstPageEls?.els.length) {
     decos.push(
@@ -824,6 +839,7 @@ export function setPageGaps(
       pos = gap.pos
       kind = gap.kind ?? 'inline'
     }
+    if (gap.page !== undefined) pageStarts.set(gap.page, pos)
     // boundaryY in the key: a reused widget must not keep a stale boundary
     // (cols too: a table-structure edit must rebuild the spanning cell)
     const mKey = `${metrics.marginTop},${metrics.marginBottom},${metrics.bodyMarginBottom ?? -1},${metrics.marginLeft},${metrics.marginRight},${Math.round(gap.pullUp ?? 0)},${Math.round(gap.boundaryY ?? -1)},${gap.cols ?? 0},${Math.round(metrics.pageLeft ?? -1)},${metrics.sectionMarginLeft},${metrics.sectionMarginRight},${metrics.cropSides ? Object.values(metrics.cropSides).join(',') : ''}`
@@ -889,6 +905,7 @@ export function setPageGaps(
   }
   if (batch) batch.then(bridge)
   else bridge()
+  return pageStarts
 }
 
 /** Line top of a cut anchor (screen px); falls back to the parent element's top. */

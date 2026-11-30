@@ -1075,20 +1075,19 @@ describe('pageBorderStyleOf', () => {
 })
 
 describe('rowFillAttrs', () => {
-  it('measures the stored split extra against the rounded CSS height', () => {
-    expect(rowFillAttrs(310.4, 10.4)).toEqual({ style: 'height:310px', 'data-split-extra': '10.0' })
-    expect(rowFillAttrs(309.6, 9.6)).toEqual({ style: 'height:310px', 'data-split-extra': '10.0' })
-    expect(rowFillAttrs(310.4)).toEqual({ style: 'height:310px' })
-  })
-
-  // border-spacing 2px: the measured pitch is tr height + 2, so the tr gets the
-  // pitch less the gap and the extra is measured against the pitch it renders
-  it('takes the border-spacing gap out of a separate-borders row height', () => {
-    expect(rowFillAttrs(310.4, 10.4, 2)).toEqual({
-      style: 'height:308px',
-      'data-split-extra': '10.0',
-    })
-    expect(rowFillAttrs(310.4, 0, 2)).toEqual({ style: 'height:308px' })
+  it('preserves fractional targets and recovers the exact natural row pitch', () => {
+    for (const [target, natural, gap] of [
+      [310.4, 300, 0],
+      [309.6, 300, 0],
+      [125.430212, 114.5, 0],
+      [310.4, 300, 2],
+    ]) {
+      const attrs = rowFillAttrs(target, target - natural, gap)
+      const pitch = parseFloat(attrs.style.slice('height:'.length)) + gap
+      expect(Math.abs(pitch - target)).toBeLessThanOrEqual(1 / 128)
+      expect(pitch - Number(attrs['data-split-extra'])).toBeCloseTo(natural, 10)
+    }
+    expect(rowFillAttrs(310.4, 0, 2)).toEqual({ style: 'height:308.40625px' })
   })
 })
 

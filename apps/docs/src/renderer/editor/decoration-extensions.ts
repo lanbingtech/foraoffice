@@ -1,3 +1,4 @@
+import { observeTypographyWidth } from './typography-width'
 import { Extension, type Editor } from '@tiptap/core'
 import { Plugin, PluginKey, type EditorState, type Transaction } from '@tiptap/pm/state'
 import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view'
@@ -530,8 +531,7 @@ class TabLayoutView {
   private frozen = false
   private retryRaf = 0
   private retries = 0
-  private resizeObserver?: ResizeObserver
-  private lastDomWidth = -1
+  private stopObservingWidth: () => void
   /** tab paragraph heights before the last decoration dispatch */
   private heightsBefore = new Map<number, number>()
   /** toc entries already sized, keyed by element; the gap they were given */
@@ -557,17 +557,10 @@ class TabLayoutView {
     // re-wrap TOC titles without touching the editor root's width
     document.addEventListener(DOC_CSS_COMMITTED_EVENT, this.onPhasedSettled)
     document.addEventListener(WRAP_WIDTHS_COMMITTED_EVENT, this.onPhasedSettled)
-    if (typeof ResizeObserver !== 'undefined') {
-      // width-only trigger: height changes on every keystroke
-      this.resizeObserver = new ResizeObserver(() => {
-        const w = this.view.dom.offsetWidth
-        if (w === this.lastDomWidth) return
-        this.lastDomWidth = w
-        this.invalidate()
-        this.measure()
-      })
-      this.resizeObserver.observe(view.dom)
-    }
+    this.stopObservingWidth = observeTypographyWidth(view.dom, () => {
+      this.invalidate()
+      this.measure()
+    })
   }
 
   /** external layout input changed: start a fresh convergence run */
@@ -609,7 +602,7 @@ class TabLayoutView {
     document.removeEventListener(PHASED_CONTENT_SETTLED_EVENT, this.onPhasedSettled)
     document.removeEventListener(DOC_CSS_COMMITTED_EVENT, this.onPhasedSettled)
     document.removeEventListener(WRAP_WIDTHS_COMMITTED_EVENT, this.onPhasedSettled)
-    this.resizeObserver?.disconnect()
+    this.stopObservingWidth()
     if (this.retryRaf) cancelAnimationFrame(this.retryRaf)
   }
 

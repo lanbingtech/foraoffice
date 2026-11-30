@@ -20,7 +20,7 @@ const FLOAT_SELECTOR = [
 ].join(', ')
 
 // Floats contained by a table cell or a band host cannot wrap another body paragraph.
-const CROSS_BLOCK_WRAP = [
+export const CROSS_BLOCK_WRAP = [
   FLOAT_SELECTOR,
   '.doc-col-split-float',
   '.doc-hf-wrap-float',
@@ -28,7 +28,7 @@ const CROSS_BLOCK_WRAP = [
   '.doc-textbox-side',
 ].join(', ')
 
-const UNBOUNDED_WRAP_SELECTOR = '.has-drop-cap, .doc-para-frame-box-float'
+export const UNBOUNDED_WRAP_SELECTOR = '.has-drop-cap, .doc-para-frame-box-float'
 const WRAP_INPUT_SELECTOR = `${UNBOUNDED_WRAP_SELECTOR}, ${CROSS_BLOCK_WRAP}`
 const wrapInputsByRoot = new WeakMap<HTMLElement, { elements: Set<Element>; read: () => void }>()
 

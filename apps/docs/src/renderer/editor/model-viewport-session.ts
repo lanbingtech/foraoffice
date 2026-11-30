@@ -1,0 +1,508 @@
+import type { SectionSettings } from '@genoffice/docx-engine'
+import type { EditorState, Transaction } from '@tiptap/pm/state'
+import { sectionPageCounts } from '../pagination-slices'
+import { connectModelLayout, layoutAppearance } from '../model-layout-client'
+import type { ModelLayoutEnvironment } from '../model-layout-environment'
+import type { ModelLayoutSeed } from '../pagination-model-edit'
+import type { ModelFlowSource } from '../pagination-model'
+import { paginateModelDocument, type ModelPageSettings } from '../pagination-model-layout'
+import type { AuthoredDocument } from './authored-document'
+import { locateModelViewportTarget } from './model-viewport-navigation'
+import {
+  modelViewportPages,
+  readModelViewportPage,
+  type ModelViewportPage,
+} from './model-viewport-layout'
+import {
+  createViewportSurface,
+  type ViewportRangeRequest,
+  type ViewportSurface,
+} from './viewport-surface'
+
+type Layout = Awaited<ReturnType<typeof paginateModelDocument>>
+type Publication = {
+  partial: boolean
+  layout: Layout
+  pages: ModelViewportPage[]
+  signal: AbortSignal
+  readPage(index: number): ReturnType<typeof readModelViewportPage>
+  locate(position: number, active?: number): ReturnType<typeof locateModelViewportTarget>
+  sectionCounts: number[]
+}
+type PageMount = {
+  root: HTMLElement
+  body: HTMLElement
+  stories: HTMLElement
+  surface: ViewportSurface
+  publication: number
+  repeat?: { layer: HTMLElement; surface: ViewportSurface }
+}
+function clipPage(
+  layer: HTMLElement,
+  page: ModelViewportPage,
+  clip: { top: number; left: number; width: number; height: number },
+) {
+  layer.style.clipPath = `inset(${clip.top - page.top}px ${page.left + page.width - clip.left - clip.width}px ${page.top + page.height - clip.top - clip.height}px ${clip.left - page.left}px)`
+}
+function removePage(mount: PageMount) {
+  mount.repeat?.surface.destroy()
+  mount.surface.destroy()
+  mount.root.remove()
+}
+
+export interface ModelViewportOptions {
+  owner: AuthoredDocument
+  host: HTMLElement
+  scroller: HTMLElement
+  source(state: EditorState, host: HTMLElement, signal: AbortSignal): ModelFlowSource
+  isolated?: {
+    environment: ModelLayoutEnvironment
+    attributes: Record<string, string>
+    source(
+      state: EditorState,
+    ): Pick<ModelFlowSource, 'doc' | 'plans' | 'metaOf' | 'marginTopPx' | 'hasVertical'>
+  }
+  settings(): ModelPageSettings
+  fallback: SectionSettings
+  mirrorMargins: boolean
+  paintPaper?(
+    page: ModelViewportPage,
+    cut: Layout['cuts'][number],
+    total: number,
+    sectionPages: number,
+  ): DocumentFragment
+  onPrefix?(pages: ModelViewportPage[]): void
+  onLayout(layout: Layout, pages: ModelViewportPage[]): void
+  onError(error: unknown): void
+}
+
+/** Reproduce the document CSS ancestry outside the scrollable flow. The visible
+ * document keeps its zoom and scroll position while the reader measures at 100%. */
+function measurementHost(host: HTMLElement, scroller: HTMLElement) {
+  const chain: HTMLElement[] = []
+  for (
+    let el: HTMLElement | null = host.classList.contains('page-wrap') ? host : host.parentElement;
+    el && el !== scroller;
+    el = el.parentElement
+  )
+    chain.push(el)
+  if (!scroller.contains(host))
+    throw new Error('Document viewport must be inside the Docs scroller')
+  const root = host.ownerDocument.createElement('div')
+  root.style.cssText = 'position:fixed;left:-100000px;top:0;visibility:hidden;pointer-events:none'
+  root.setAttribute('inert', '')
+  root.setAttribute('aria-hidden', 'true')
+  root.dataset.modelMeasure = ''
+  let parent: HTMLElement = root
+  for (const el of chain.reverse()) {
+    const replica = el.cloneNode(false) as HTMLElement
+    replica.removeAttribute('id')
+    replica.removeAttribute('data-model-viewport')
+    replica.removeAttribute('aria-busy')
+    if (el.classList.contains('doc-zoom')) {
+      replica.style.scale = '1'
+      replica.style.zoom = '1'
+    }
+    parent.append(replica)
+    parent = replica
+  }
+  scroller.append(root)
+  return { root, host: parent }
+}
+
+export function startModelViewport(options: ModelViewportOptions) {
+  const { host, scroller, owner } = options
+  const win = host.ownerDocument.defaultView!
+  const connect = () =>
+    options.isolated
+      ? connectModelLayout({
+          environment: options.isolated.environment,
+          appearance: layoutAppearance(host, options.isolated.attributes),
+          fallback: options.fallback,
+          mirrorMargins: options.mirrorMargins,
+        })
+      : undefined
+  let remote = connect()
+  let measure = remote ? undefined : measurementHost(host, scroller)
+  let foreground = remote ? undefined : measurementHost(host, scroller)
+  const canvas = host.ownerDocument.createElement('div')
+  canvas.style.cssText = 'position:relative;margin-inline:auto'
+  host.append(canvas)
+  let revision = -1
+  let seed: ModelLayoutSeed | undefined
+  let editTimer = 0
+  let publication = 0
+  let generation = 0
+  let disposed = false
+  let controller: AbortController | undefined
+  let painting = false
+  let pending = false
+  let scheduled = 0
+  let result: Publication | undefined
+  const mounts = new Map<number, PageMount>()
+  let dispatching: number | undefined
+  let active: number | undefined
+  let sequence = 0
+  let navigation: { source: Publication; position: number; revision: number } | undefined
+  let navigationSequence = 0
+  function navigate(request: ViewportRangeRequest) {
+    if (!result || request.revision !== revision) return
+    if (request.reason === 'navigation' || request.reason === 'selection') {
+      if (result.layout.document !== owner.read().state.doc) return
+      navigation = {
+        source: result,
+        position: request.target?.from ?? request.selection.head,
+        revision,
+      }
+      navigationSequence++
+    }
+    schedule()
+  }
+
+  function createMount(index: number): PageMount {
+    const root = host.ownerDocument.createElement('div')
+    root.style.cssText =
+      'position:absolute;background:var(--page-bg,var(--docs-paper));overflow:clip'
+    const body = host.ownerDocument.createElement('div')
+    body.style.cssText = 'position:absolute;inset:0'
+    const stories = host.ownerDocument.createElement('div')
+    stories.style.cssText = 'position:absolute;inset:0;pointer-events:none'
+    root.append(body, stories)
+    canvas.append(root)
+    const editor = owner.editor
+    const props = editor.options.editorProps ?? {}
+    const surface = createViewportSurface(body, {
+      ownerEditor: editor,
+      readSource: () => owner.read(),
+      dispatch: (tr) => {
+        const previous = dispatching
+        dispatching = index
+        try {
+          return owner.dispatch(tr)
+        } finally {
+          dispatching = previous
+        }
+      },
+      editable: () => editor.options.editable !== false,
+      requestRange: navigate,
+      nodeViews: () => editor.extensionManager.nodeViews,
+      attributes: { class: 'tiptap doc-page' },
+      clipboard: {
+        clipboardTextParser: props.clipboardTextParser,
+        handlePaste: props.handlePaste,
+        transformPasted: props.transformPasted,
+        transformPastedHTML: props.transformPastedHTML,
+        beforePaste: props.handleDOMEvents?.paste,
+      },
+      isCurrent: (packet) =>
+        !disposed && packet.revision === revision && packet.publication === publication,
+    })
+    if (active === undefined || active === index) {
+      active = index
+      surface.activate()
+    }
+    root.addEventListener('focusin', () => {
+      active = index
+    })
+    return { root, body, stories, surface, publication: -1 }
+  }
+  // The owner has a mapped DOM/focus target before the first page arrives.
+  mounts.set(0, createMount(0))
+
+  async function paint() {
+    if (painting || disposed || !result) return
+    painting = true
+    try {
+      do {
+        pending = false
+        const current: Publication | undefined = result
+        if (!current || current.signal.aborted) break
+        const request = navigation
+        navigation = undefined
+        if (request && request.source === current && request.revision === revision) {
+          const serial = navigationSequence
+          const target = await current.locate(request.position, active)
+          if (
+            disposed ||
+            current !== result ||
+            current.signal.aborted ||
+            serial !== navigationSequence
+          )
+            continue
+          if (target) {
+            const scale = canvas.offsetWidth
+              ? canvas.getBoundingClientRect().width / canvas.offsetWidth
+              : 1
+            const y = canvas.getBoundingClientRect().top + target.y * scale
+            const pane = scroller.getBoundingClientRect()
+            if (y < pane.top || y >= pane.bottom)
+              scroller.scrollTop += y - (pane.top + pane.bottom) / 2
+            active = target.index
+            mounts.get(active)?.surface.activate()
+          }
+        }
+        const rect = canvas.getBoundingClientRect()
+        const scale = canvas.offsetWidth ? rect.width / canvas.offsetWidth : 1
+        if (scale <= 0) break
+        const pane = scroller.getBoundingClientRect()
+        const top = (pane.top - rect.top) / scale
+        const bottom = (pane.bottom - rect.top) / scale
+        const visible = new Set<number>()
+        current.pages.forEach((page, i) => {
+          if (page.top + page.height >= top - 24 && page.top <= bottom + 24) visible.add(i)
+        })
+        if (visible.size === 0 && current.pages.length)
+          visible.add(top < 0 ? 0 : current.pages.length - 1)
+        for (const [i, mount] of mounts) {
+          if (visible.has(i) || mount.surface.view?.composing) continue
+          removePage(mount)
+          mounts.delete(i)
+          if (active === i) active = undefined
+        }
+        for (const i of visible) {
+          const page = current.pages[i]
+          const mount = mounts.get(i) ?? createMount(i)
+          mounts.set(i, mount)
+          if (active === undefined) {
+            active = i
+            mount.surface.activate()
+          }
+          if (mount.publication === publication) continue
+          const pagePublication = publication
+          Object.assign(mount.root.style, {
+            top: `${page.top}px`,
+            left: `${page.left}px`,
+            width: `${page.width}px`,
+            height: `${page.height}px`,
+          })
+          const stories = options.paintPaper?.(
+            page,
+            current.layout.cuts[page.cutIndex],
+            current.pages.length,
+            current.sectionCounts[page.cutIndex],
+          )
+          if (stories) mount.stories.replaceChildren(stories)
+          if (current.layout.cuts[page.cutIndex].blank) {
+            mount.body.hidden = true
+            if (mount.repeat) mount.repeat.layer.hidden = true
+            mount.publication = publication
+            continue
+          }
+          const body = await current.readPage(i)
+          if (
+            disposed ||
+            current !== result ||
+            pagePublication !== publication ||
+            current.signal.aborted
+          )
+            break
+          if ('unavailable' in body) {
+            mount.body.hidden = true
+            if (mount.repeat) mount.repeat.layer.hidden = true
+            mount.publication = publication
+            options.onError(new Error(`Page ${i + 1}: ${body.unavailable}`))
+            continue
+          }
+          mount.body.hidden = false
+          if (mount.repeat) mount.repeat.layer.hidden = false
+          const { clip } = body
+          clipPage(mount.body, page, clip)
+          if (body.repeatedHeader) {
+            if (!mount.repeat) {
+              const layer = host.ownerDocument.createElement('div')
+              layer.style.cssText = 'position:absolute;inset:0;pointer-events:none'
+              layer.inert = true
+              layer.setAttribute('aria-hidden', 'true')
+              mount.root.append(layer)
+              const surface = createViewportSurface(layer, {
+                readSource: () => owner.read(),
+                dispatch: () => {},
+                requestRange: () => {},
+                editable: () => false,
+                nodeViews: () => owner.editor.extensionManager.nodeViews,
+                attributes: { class: 'tiptap doc-page' },
+              })
+              mount.repeat = { layer, surface }
+            }
+            clipPage(mount.repeat.layer, page, body.repeatedHeader.clip)
+            const painted = mount.repeat.surface.publish({
+              revision,
+              publication,
+              sequence: ++sequence,
+              content: body.repeatedHeader.content,
+            })
+            if (painted !== 'applied')
+              throw new Error(`Page ${i + 1} could not display its repeated table header`)
+          } else if (mount.repeat) {
+            mount.repeat.surface.destroy()
+            mount.repeat.layer.remove()
+            delete mount.repeat
+          }
+          const status = mount.surface.publish({
+            revision,
+            publication,
+            sequence: ++sequence,
+            content: body.content,
+          })
+          if (status === 'needs-range')
+            throw new Error(`Page ${i + 1} cannot map its content to the document`)
+          mount.publication = publication
+        }
+      } while (pending)
+    } catch (error) {
+      if (!disposed && !(error instanceof DOMException && error.name === 'AbortError'))
+        options.onError(error)
+    } finally {
+      painting = false
+      if (pending) schedule()
+    }
+  }
+  function schedule() {
+    pending = true
+    if (!scheduled)
+      scheduled = win.requestAnimationFrame(() => {
+        scheduled = 0
+        void paint()
+      })
+  }
+  function refresh(accepted?: readonly Transaction[]) {
+    if (accepted)
+      for (const [index, mount] of mounts) {
+        if (index !== dispatching) mount.surface.reconcile(accepted)
+      }
+    const snapshot = owner.read()
+    if (disposed || (revision === snapshot.revision && controller)) return
+    if (revision >= 0) remote?.cancel(revision)
+    revision = snapshot.revision
+    const run = ++generation
+    controller?.abort()
+    const nextController = new AbortController()
+    controller = nextController
+    const { signal } = nextController
+    const calculate = async () => {
+      const settings = options.settings()
+      const reader = foreground
+        ? options.source(snapshot.state, foreground.host, signal)
+        : undefined
+      const publish = (layout: Layout, partial: boolean, remotePublication?: number) => {
+        signal.throwIfAborted()
+        if (disposed || run !== generation) return
+        const pages = modelViewportPages(layout, settings, options.fallback)
+        if (partial) pages.pop()
+        if (!pages.length || (partial && result && pages.length < result.pages.length)) return
+        const last = pages[pages.length - 1]
+        publication++
+        result = {
+          partial,
+          layout,
+          pages,
+          signal,
+          sectionCounts: sectionPageCounts(layout.slices),
+          readPage: (index) =>
+            remote && remotePublication !== undefined
+              ? remote.page(snapshot.revision, remotePublication, index)
+              : readModelViewportPage(reader!, layout, pages[index], options.mirrorMargins),
+          locate: (position, active) =>
+            remote && remotePublication !== undefined
+              ? remote.locate(snapshot.revision, remotePublication, position, active)
+              : locateModelViewportTarget(reader!, layout, pages, position, active),
+        }
+        canvas.style.width = `${Math.max(...pages.map((p) => p.left + p.width))}px`
+        canvas.style.height = `${last.top + last.height}px`
+        if (partial) options.onPrefix?.(pages)
+        else options.onLayout(layout, pages)
+        schedule()
+      }
+      if (remote && options.isolated) {
+        const data = options.isolated.source(snapshot.state)
+        await remote.paginate(
+          data,
+          settings,
+          snapshot.revision,
+          !result || result.partial,
+          signal,
+          (geometry, partial, id) =>
+            publish({ ...geometry, document: snapshot.state.doc }, partial, id),
+        )
+        return
+      }
+      const source = options.source(snapshot.state, measure!.host, signal)
+      try {
+        if ((!result || result.partial) && source.doc.childCount > 64) {
+          let end = 0
+          for (let i = 0; i < 32; i++) end += source.doc.child(i).nodeSize
+          const prefix = source.doc.cut(0, end)
+          const initial = await paginateModelDocument(
+            { ...source, doc: prefix },
+            { ...settings, endnotes: [] },
+          )
+          publish({ ...initial, document: source.doc }, true)
+        }
+        const complete = await paginateModelDocument(source, settings, {
+          previous: seed,
+          remember: (next) => {
+            if (!signal.aborted && run === generation) seed = next
+          },
+        })
+        publish(complete, false)
+      } finally {
+        source.window.destroy()
+      }
+    }
+    win.clearTimeout(editTimer)
+    const start = () => {
+      void calculate().catch((error) => {
+        if (!signal.aborted && !disposed) options.onError(error)
+      })
+    }
+    if (result) editTimer = win.setTimeout(start, 80)
+    else start()
+  }
+  function reconfigure(next: ModelViewportOptions) {
+    // A style or section change invalidates layout, while the live editing
+    // surfaces still own the native caret, IME and keyboard focus.
+    controller?.abort()
+    remote?.destroy()
+    measure?.root.remove()
+    foreground?.root.remove()
+    options = next
+    remote = connect()
+    measure = remote ? undefined : measurementHost(host, scroller)
+    foreground = remote ? undefined : measurementHost(host, scroller)
+    seed = undefined
+    controller = undefined
+    revision = -1
+    refresh()
+  }
+  let resolution = win.matchMedia(`(resolution: ${win.devicePixelRatio}dppx)`)
+  const onScaleChanged = () => {
+    resolution.removeEventListener('change', onScaleChanged)
+    resolution = win.matchMedia(`(resolution: ${win.devicePixelRatio}dppx)`)
+    resolution.addEventListener('change', onScaleChanged)
+    reconfigure(options)
+  }
+  resolution.addEventListener('change', onScaleChanged)
+  const resize = new ResizeObserver(schedule)
+  resize.observe(scroller)
+  scroller.addEventListener('scroll', schedule, { passive: true })
+  refresh()
+  return {
+    refresh,
+    reconfigure,
+    destroy() {
+      disposed = true
+      controller?.abort()
+      resolution.removeEventListener('change', onScaleChanged)
+      resize.disconnect()
+      scroller.removeEventListener('scroll', schedule)
+      win.cancelAnimationFrame(scheduled)
+      win.clearTimeout(editTimer)
+      for (const mount of mounts.values()) removePage(mount)
+      mounts.clear()
+      remote?.destroy()
+      measure?.root.remove()
+      foreground?.root.remove()
+      canvas.remove()
+    },
+  }
+}

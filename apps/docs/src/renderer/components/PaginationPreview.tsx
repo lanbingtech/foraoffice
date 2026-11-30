@@ -61,6 +61,8 @@ import {
   type SliceOutputs,
   type RowSplitPatch,
 } from '../pagination'
+import { bodyWindowHeight } from '../pagination-slices'
+export { bodyWindowHeight } from '../pagination-slices'
 import type { PlanOf } from '../pagination-plan'
 import type { PageLayout } from '../editor/goto'
 import { hfVariantHeightsPx, sectionHfHeights } from '../hf-heights'
@@ -759,23 +761,6 @@ export function leadLeakCss(blocks: BlockBox[], slices: PageSlice[]): string {
     }
   })
   return rules.join('\n')
-}
-
-/**
- * Height of a page's (or column's) body window (px): the slice span capped at the
- * content height (`full` opens the whole capacity: last page, vertical text), grown by
- * the kept last line's spilled leading so its glyphs are not clipped — unless
- * footnotes own that band.
- */
-export function bodyWindowHeight(
-  slice: Pick<PageSlice, 'start' | 'end' | 'repeatHeader' | 'leadSpill'>,
-  contentH: number,
-  opts: { full: boolean; hasNotes: boolean; seamExtend: number },
-): number {
-  const cap =
-    contentH - (slice.repeatHeader?.height ?? 0) + (opts.hasNotes ? 0 : (slice.leadSpill ?? 0))
-  if (opts.full) return cap
-  return Math.max(0, Math.min(slice.end - slice.start, cap) + opts.seamExtend)
 }
 
 /** layoutInCell="0" page-positioned cell box (pinCellBoxesToPage stamped its

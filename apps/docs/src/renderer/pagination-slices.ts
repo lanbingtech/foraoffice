@@ -84,6 +84,23 @@ export function tableRowTops(table: {
   return tops
 }
 
+/**
+ * Height of a page's (or column's) body window (px): the slice span capped at the
+ * content height (`full` opens the whole capacity: last page, vertical text), grown by
+ * the kept last line's spilled leading so its glyphs are not clipped — unless
+ * footnotes own that band.
+ */
+export function bodyWindowHeight(
+  slice: Pick<PageSlice, 'start' | 'end' | 'repeatHeader' | 'leadSpill'>,
+  contentH: number,
+  opts: { full: boolean; hasNotes: boolean; seamExtend: number },
+): number {
+  const cap =
+    contentH - (slice.repeatHeader?.height ?? 0) + (opts.hasNotes ? 0 : (slice.leadSpill ?? 0))
+  if (opts.full) return cap
+  return Math.max(0, Math.min(slice.end - slice.start, cap) + opts.seamExtend)
+}
+
 /** preview window adjustments at table seams (px): `lift` opens this page's
  *  window above its start (negative: below it), `extend` grows its bottom */
 export function seamWindow(
@@ -2867,17 +2884,16 @@ export function pageOfY(slices: ReadonlyArray<{ start: number }>, top: number, t
  * neighbouring slice and draws no page, so NUMPAGES, the status bar, and the gap
  * header/footer widgets all count only distinct slice starts (up to `upTo` slices).
  */
+export function sliceStartsVisiblePage(slice: PageSlice, previous?: PageSlice): boolean {
+  return !previous || slice.start !== previous.start || previous.end === previous.start
+}
+
 export function visiblePageCount(slices: PageSlice[], upTo = slices.length): number {
   let n = 0
   for (let i = 0; i < Math.min(upTo, slices.length); i++) {
     // a zero-height predecessor is a deliberate blank page (leading/double w:br,
     // even/odd parity): the page after it is still its own visible page
-    if (
-      i === 0 ||
-      slices[i].start !== slices[i - 1].start ||
-      slices[i - 1].end === slices[i - 1].start
-    )
-      n++
+    if (sliceStartsVisiblePage(slices[i], slices[i - 1])) n++
   }
   return n
 }

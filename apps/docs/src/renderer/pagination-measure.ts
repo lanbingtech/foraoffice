@@ -53,6 +53,20 @@ function scrapeFlags(
 import { additiveParagraphSpacing, autoLineMultOf } from './line-metrics'
 import { appliedFloatShift } from './editor/layout-health'
 
+/** Preserve the rendered block's line-sampling policy after its DOM is released. */
+export function lineSampleFacts(el: HTMLElement): Pick<BlockBox, 'lineSampleKind' | 'clipMarked'> {
+  const classes = el.classList
+  const atomic = classes.contains('doc-protected-textboxes') || classes.contains('img-wrap-band')
+  return {
+    lineSampleKind: atomic
+      ? 'atomic'
+      : classes.contains('doc-protected-image')
+        ? 'protectedImage'
+        : undefined,
+    ...(el.dataset.oversizeClip !== undefined ? { clipMarked: true } : {}),
+  }
+}
+
 /**
  * Collect the editor's top-level block boxes (relative to the content-area top,
  * converted back to 100% zoom). origin is the content-area top's screen Y (page
@@ -281,6 +295,7 @@ export function measureBlocks(
   /** float-carry spacer height before a block, by its position (the engine's
    *  decoration spec); plan-less blocks read the spacer element */
   carryOf?: (pos: number) => number | undefined,
+  spacing: 'document' | 'window' = 'document',
 ): MeasuredContent {
   const blocks: BlockBox[] = []
   const floats: FloatBox[] = []
@@ -734,6 +749,7 @@ export function measureBlocks(
       colBreakAfter: (hasColBreak && !leadingColBreak) || undefined,
       breakForce: (hasBreak && rect.height <= 0) || undefined,
       sourceKind: el.tagName === 'TABLE' ? 'table' : 'body',
+      ...lineSampleFacts(el),
       ...(plan ? { sourcePos: plan.pos } : {}),
       el,
       ...(breakOnlyLineH !== undefined ? { breakOnlyLineH } : {}),
@@ -746,6 +762,18 @@ export function measureBlocks(
     if (!floated) gapAccum += innerGap
     totalHeight = Math.max(totalHeight, top + height)
   }
+  if (spacing === 'document') {
+    const first = blocks[0]?.el
+    foldMeasuredSpacing(
+      blocks,
+      !!first && (first.matches('table') || !!tablesByBlock.get(first)?.length),
+    )
+  }
+  return { blocks, totalHeight, floats, sectBreaks }
+}
+
+/** Apply adjacency and first-paragraph rules once, after joining all windows. */
+export function foldMeasuredSpacing(blocks: BlockBox[], firstIsTable: boolean): void {
   // inter-block CSS margin (space after): rect height excludes it, but it occupies
   // vertical layout space. Attribute it to the previous block's spaceAfterPx and add
   // it to the height, so the engine's capacity bookkeeping matches Y coordinates and
@@ -766,8 +794,6 @@ export function measureBlocks(
   // consumes page capacity with it, so fold it in like the inter-block margins
   // (space-before semantics: counted before the block's own lines)
   const first = blocks[0]
-  const firstIsTable =
-    !!first?.el && (first.el.matches('table') || !!tablesByBlock.get(first.el)?.length)
   if (first && !firstIsTable) {
     // the plan's margin for a planned block, the DOM offset otherwise; what the
     // DOM adds beyond the plan is editor chrome (break indicator) and stays an
@@ -782,7 +808,6 @@ export function measureBlocks(
       first.leadFoldPx = lead
     }
   }
-  return { blocks, totalHeight, floats, sectBreaks }
 }
 
 /**
@@ -847,11 +872,13 @@ export function endnotesAnchorY(pm: HTMLElement, baseTop: number, factor: number
 export function trailingSpaceAfterPx(blocks: BlockBox[]): number {
   let last: BlockBox | undefined
   for (const b of blocks) {
-    if (!b.el || b.height <= 0) continue
+    if ((!b.el && !b.sourceKind) || b.height <= 0) continue
     if (!last || b.top + b.height > last.top + last.height) last = b
   }
-  if (!last?.el || last.spaceAfterPx) return 0
-  return parseFloat(getComputedStyle(last.el).marginBottom) || 0
+  if (!last || last.spaceAfterPx) return 0
+  return (
+    last.marginAfterPx ?? (last.el ? parseFloat(getComputedStyle(last.el).marginBottom) || 0 : 0)
+  )
 }
 
 /**
@@ -862,7 +889,7 @@ export function trailingSpaceAfterPx(blocks: BlockBox[]): number {
  * contributes its space after (the page's window is clamped by the caller).
  */
 export function pageTextEnds(blocks: BlockBox[], slices: PageSlice[]): number[] {
-  const text = blocks.filter((b) => b.el || b.docxIndex !== undefined)
+  const text = blocks.filter((b) => b.el || b.sourceKind || b.docxIndex !== undefined)
   const bottomOf = (b: BlockBox) => b.top + b.height - (b.footnoteExtraPx ?? 0)
   const flowEnd = text.reduce((m, b) => Math.max(m, bottomOf(b)), 0)
   const trailing = trailingSpaceAfterPx(blocks)
@@ -942,10 +969,10 @@ export function appendEndnotesBlock(
  * the slicer materializes the trailing page(s). Fine-grained line boxes let it
  * split at any page boundary without widow constraints.
  */
-export function appendFloatSpillBlock(
+export function appendFloatSpillBlock<T extends Omit<FloatBox, 'el'>>(
   blocks: BlockBox[],
   totalHeight: number,
-  floats: FloatBox[],
+  floats: readonly T[],
   /** allowed overhang into the landing page's bottom margin (px): Word draws
    *  anchored boxes over the margin instead of opening a page for them */
   bottomOverhangPx = 0,

@@ -1,0 +1,348 @@
+import { Schema } from '@tiptap/pm/model'
+import { EditorState } from '@tiptap/pm/state'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { createModelMeasureWindow } from '../src/renderer/editor/model-measure-window'
+import {
+  measureModelFlow,
+  sliceModelFlow,
+  type ModelFlowSource,
+} from '../src/renderer/pagination-model'
+import { sliceWithLineSplit } from '../src/renderer/pagination-lines'
+import { measureBlocks } from '../src/renderer/pagination-measure'
+import {
+  remeasureModelParagraph,
+  type ModelLayoutSeed,
+} from '../src/renderer/pagination-model-edit'
+import { paginateModelDocument } from '../src/renderer/pagination-model-layout'
+
+const originalRects = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects')
+beforeEach(() => {
+  Object.defineProperty(Range.prototype, 'getClientRects', {
+    configurable: true,
+    writable: true,
+    value(this: Range) {
+      return this.startContainer.parentElement?.getClientRects() ?? []
+    },
+  })
+})
+afterEach(() => {
+  if (originalRects) Object.defineProperty(Range.prototype, 'getClientRects', originalRects)
+  else Reflect.deleteProperty(Range.prototype, 'getClientRects')
+})
+
+const schema = new Schema({
+  nodes: {
+    doc: { content: 'paragraph+' },
+    paragraph: {
+      attrs: { style: { default: null }, class: { default: null } },
+      content: 'inline*',
+      toDOM: (node) => ['p', node.attrs, 0],
+    },
+    picture: {
+      inline: true,
+      group: 'inline',
+      toDOM: () => [
+        'img',
+        { class: 'doc-inline-img--wrap-square-left', style: 'float:left;margin-bottom:75px' },
+      ],
+    },
+    text: { group: 'inline' },
+  },
+})
+
+function setup(
+  count: number,
+  attrs?: (index: number) => { style?: string; class?: string } | null,
+  pictureAt?: number,
+) {
+  const children = Array.from({ length: count }, (_, i) =>
+    schema.nodes.paragraph.create(
+      attrs?.(i),
+      i === pictureAt
+        ? [schema.text(String(i)), schema.nodes.picture.create()]
+        : schema.text(String(i)),
+    ),
+  )
+  const doc = schema.topNodeType.create(null, children)
+  const state = EditorState.create({ doc })
+  const host = document.createElement('div')
+  const controller = new AbortController()
+  const windows: number[] = []
+  const source: ModelFlowSource = {
+    doc,
+    window: createModelMeasureWindow(host, state),
+    signal: controller.signal,
+    marginTopPx: 0,
+    async prepare({ view }) {
+      windows.push(view.state.doc.childCount)
+      Array.from(view.dom.children).forEach((el, i) => {
+        const rect = new DOMRect(0, i * 25, 400, 20)
+        el.getBoundingClientRect = () => rect
+        el.getClientRects = () => [rect] as unknown as DOMRectList
+      })
+    },
+  }
+  return { source, host, windows, controller }
+}
+
+describe('model-backed pagination', () => {
+  it('publishes growing measured prefixes without remounting or mutating earlier windows', async () => {
+    const { source, windows } = setup(274)
+    const settings = {
+      sections: [],
+      geoms: [{ contentHeight: 100, forceBreak: false }],
+      hfHeights: [{ headerPx: 0, footerPx: 0 }],
+      endnotes: [],
+      noteSeparatorHeight: 0,
+      bottomOverhang: 0,
+      cuts: {},
+    }
+    const reports: Awaited<ReturnType<typeof paginateModelDocument>>[] = []
+    const heights: number[] = []
+    const final = await paginateModelDocument(source, settings, undefined, (layout) => {
+      expect(layout.document).toBe(source.doc)
+      reports.push(layout)
+      heights.push(layout.blocks.at(-1)!.height)
+    })
+    expect(reports.map((r) => r.blocks.length)).toEqual([128, 256])
+    expect(windows).toEqual([65, 66, 66, 66, 19])
+    for (const [i, report] of reports.entries()) {
+      expect(report.blocks.at(-1)!.height).toBe(heights[i])
+      expect(report.blocks.at(-1)!.height).toBeLessThan(
+        final.blocks[report.blocks.length - 1].height,
+      )
+      const completed = report.cuts.slice(0, -1)
+      expect(completed).toEqual(final.cuts.slice(0, completed.length))
+    }
+  })
+
+  it.each([0, 14])(
+    'remeasures fresh paragraph ink and rebases its suffix after a %ipx height change',
+    async (growth) => {
+      const { source, host } = setup(18)
+      const changed = EditorState.create({ doc: source.doc }).tr.insertText('new', 17).doc
+      const windows: number[] = []
+      source.prepare = async ({ view }) => {
+        let y = 0
+        windows.push(view.state.doc.childCount)
+        for (const el of view.dom.children) {
+          const height = 20 + (el.textContent?.includes('new') ? growth : 0)
+          const rect = new DOMRect(0, y, 400, height)
+          el.getBoundingClientRect = () => rect
+          el.getClientRects = () => [rect] as unknown as DOMRectList
+          y += height + 5
+        }
+      }
+      Range.prototype.getClientRects = function () {
+        const element = this.startContainer.parentElement!
+        const y = element.getBoundingClientRect().top
+        const dy = element.textContent?.includes('new') ? 9 : 2
+        return [new DOMRect(0, y + dy, 80, 8)] as unknown as DOMRectList
+      }
+      let baseline: ModelLayoutSeed | undefined
+      const settings = {
+        sections: [],
+        geoms: [{ contentHeight: 54, forceBreak: false }],
+        hfHeights: [{ headerPx: 0, footerPx: 0 }],
+        endnotes: [],
+        noteSeparatorHeight: 0,
+        bottomOverhang: 0,
+        cuts: {},
+      }
+      await paginateModelDocument(source, settings, {
+        remember: (seed) => {
+          baseline = seed
+        },
+      })
+      const flow = baseline!.flow
+      const revised = {
+        ...source,
+        doc: changed,
+        window: createModelMeasureWindow(host, EditorState.create({ doc: changed })),
+      }
+      const full = await measureModelFlow(revised)
+      windows.length = 0
+      expect(await remeasureModelParagraph(revised, { document: source.doc, flow })).toEqual(full)
+      expect(windows).toEqual([5])
+      expect(host.childElementCount).toBe(0)
+      windows.length = 0
+      let next: ModelLayoutSeed | undefined
+      const warm = await paginateModelDocument(revised, settings, {
+        previous: baseline,
+        remember: (seed) => {
+          next = seed
+        },
+      })
+      expect(windows).toEqual([5])
+      expect(next?.flow).toEqual(full)
+      const cold = await paginateModelDocument(revised, settings)
+      expect(warm).toEqual({
+        ...cold,
+        out: { ...cold.out, fillMs: expect.any(Number), sliceRunMs: expect.any(Number) },
+      })
+      const structural = { ...revised, doc: EditorState.create({ doc: changed }).tr.split(17).doc }
+      expect(
+        await remeasureModelParagraph(structural, { document: source.doc, flow }),
+      ).toBeUndefined()
+    },
+  )
+
+  it('uses retained browser lines only when a page requests them, at the current capacity', async () => {
+    const { source, windows } = setup(3)
+    Range.prototype.getClientRects = function () {
+      const y = this.startContainer.parentElement!.getBoundingClientRect().top
+      return [new DOMRect(0, y, 80, 8), new DOMRect(0, y + 12, 60, 8)] as unknown as DOMRectList
+    }
+    const { blocks, totalHeight } = await measureModelFlow(source)
+    expect(blocks[0].paragraphLines?.boundaries).toHaveLength(1)
+    expect(blocks.every((b) => !b.lineBoxes)).toBe(true)
+    const page = [{ contentHeight: 17, forceBreak: false }]
+    const mounted = source.window.render(0, 3)
+    await source.prepare(mounted)
+    const live = blocks.map(({ paragraphLines: _ink, ...block }, i) => ({
+      ...block,
+      el: mounted.view.dom.children[i] as HTMLElement,
+    }))
+    const expected = sliceWithLineSplit(live, page, totalHeight, 1)
+    source.window.destroy()
+    windows.length = 0
+    expect(await sliceModelFlow(source, blocks, page, totalHeight, {})).toEqual(expected)
+    expect(blocks.map((b) => b.lineBoxes)).toEqual(live.map((b) => b.lineBoxes))
+    expect(windows).toEqual([])
+  })
+
+  it.each(['block', 'wrapped image'])(
+    'retains line ink measured beside a %s float and its margin',
+    async (kind) => {
+      const { source } = setup(
+        95,
+        (i) => (i === 61 && kind === 'block' ? { style: 'float:left;margin-bottom:75px' } : null),
+        kind === 'wrapped image' ? 61 : undefined,
+      )
+      const ranges: number[][] = []
+      source.prepare = async ({ view }) => {
+        const elements = Array.from(view.dom.children) as HTMLElement[]
+        const indices = elements.map((el) => Number(el.textContent))
+        ranges.push(indices)
+        const seesFloat = indices.includes(61)
+        let top = 0
+        for (const [i, el] of elements.entries()) {
+          const index = indices[i]
+          const height = index === 65 && seesFloat ? 35 : 20
+          const rect = new DOMRect(0, top, 400, height)
+          el.getBoundingClientRect = () => rect
+          el.getClientRects = () => [rect] as unknown as DOMRectList
+          const image = el.querySelector('img')
+          if (image) image.getBoundingClientRect = () => rect
+          top += height
+        }
+      }
+      const all = source.window.render(0, source.doc.childCount)
+      await source.prepare(all)
+      const reference = measureBlocks(all.view.dom, 0, 1).blocks.map((b) => [b.top, b.height])
+      source.window.destroy()
+      ranges.length = 0
+      const { blocks, totalHeight } = await measureModelFlow(source)
+      expect(blocks.map((b) => [b.top, b.height])).toEqual(reference)
+      expect(ranges.map((r) => r[0])).toEqual([0, 60])
+      expect(blocks[65].measureSpan).toEqual({ first: 61, end: 66 })
+      expect(blocks[66].measureSpan).toBeUndefined()
+      ranges.length = 0
+      blocks[64].keepNext = true
+      await sliceModelFlow(
+        source,
+        blocks,
+        [{ contentHeight: totalHeight + 1, forceBreak: false }],
+        totalHeight,
+        {},
+      )
+      expect(ranges).toEqual([])
+      expect(blocks[65].paragraphLines?.soleLine?.bottom).toBe(35)
+    },
+  )
+
+  it('keeps a joined head and tail together across hidden paragraphs at the seam', async () => {
+    const { source } = setup(90, (i) => {
+      if (i === 61) return { class: 'doc-para-join-head' }
+      if (i === 65) return { class: 'doc-para-join-tail' }
+      return i > 61 && i < 65 ? { style: 'display:none' } : null
+    })
+    const prepare = source.prepare
+    source.prepare = async (window) => {
+      await prepare(window)
+      for (const el of Array.from(window.view.dom.children) as HTMLElement[]) {
+        const index = Number(el.textContent)
+        if (index > 61 && index < 65) {
+          el.getClientRects = () => [] as unknown as DOMRectList
+          el.getBoundingClientRect = () => new DOMRect()
+        }
+      }
+    }
+    const { blocks } = await measureModelFlow(source)
+    const positions: number[] = []
+    source.doc.forEach((_node, pos) => positions.push(pos))
+    expect(blocks.find((b) => b.sourcePos === positions[61])?.measureSpan).toEqual({
+      first: 61,
+      end: 66,
+    })
+    expect(blocks.some((b) => b.sourcePos === positions[65])).toBe(false)
+  })
+
+  it('keeps a contained image float inside its own formatting context', async () => {
+    const { source, windows } = setup(
+      78,
+      (i) => (i === 61 ? { style: 'display:flow-root' } : null),
+      61,
+    )
+    const prepare = source.prepare
+    source.prepare = async (window) => {
+      await prepare(window)
+      const image = window.view.dom.querySelector('img')
+      if (image) image.getBoundingClientRect = () => new DOMRect(0, 0, 100, 5000)
+    }
+    const { blocks } = await measureModelFlow(source)
+    expect(windows).toEqual([65, 15])
+    expect(blocks.every((b) => b.measureSpan === undefined)).toBe(true)
+  })
+
+  it('reports a float that covers more than the entire supported window', async () => {
+    const { source, host } = setup(120, (i) =>
+      i === 0 ? { style: 'float:left;margin-bottom:5000px' } : null,
+    )
+    await expect(measureModelFlow(source)).rejects.toThrow(
+      /source block 0 within the 66-block measurement window/,
+    )
+    expect(host.childElementCount).toBe(0)
+  })
+
+  it('includes each source block once and folds spacing across window seams', async () => {
+    const { source, host, windows } = setup(195)
+    const { blocks, totalHeight } = await measureModelFlow(source)
+    expect(windows).toEqual([65, 66, 66, 4])
+    expect(host.childElementCount).toBe(0)
+    expect(totalHeight).toBe(194 * 25 + 20)
+    expect(blocks).toHaveLength(195)
+    source.doc.forEach((_node, pos, i) => {
+      expect(blocks[i]).toMatchObject({ top: i * 25, height: i === 194 ? 20 : 25, sourcePos: pos })
+      expect(blocks[i].el).toBeUndefined()
+    })
+    const geoms = [{ contentHeight: 250, forceBreak: false }]
+    const expected = sliceWithLineSplit(blocks, geoms, totalHeight, 1)
+    const mounts = windows.length
+    expect(await sliceModelFlow(source, blocks, geoms, totalHeight, {})).toEqual(expected)
+    expect(windows).toHaveLength(mounts)
+    expect(host.childElementCount).toBe(0)
+    expect(blocks.every((block) => !block.el)).toBe(true)
+  })
+
+  it('discards a superseded measurement and releases its mounted elements', async () => {
+    const { source, host, controller } = setup(200)
+    const prepare = source.prepare
+    source.prepare = async (view) => {
+      await prepare(view)
+      controller.abort()
+    }
+    await expect(measureModelFlow(source)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(host.childElementCount).toBe(0)
+  })
+})
