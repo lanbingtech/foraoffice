@@ -1,6 +1,7 @@
 import { Schema } from '@tiptap/pm/model'
 import { EditorState } from '@tiptap/pm/state'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { applyModelRowFills } from '../src/renderer/pagination-model-tables'
 import { createModelMeasureWindow } from '../src/renderer/editor/model-measure-window'
 import {
   measureModelFlow,
@@ -32,7 +33,18 @@ afterEach(() => {
 
 const schema = new Schema({
   nodes: {
-    doc: { content: 'paragraph+' },
+    doc: { content: '(paragraph | table | float)+' },
+    table: { content: 'docTableRow+', toDOM: () => ['table', { 'data-idx': '12' }, ['tbody', 0]] },
+    docTableRow: { content: 'cell', toDOM: () => ['tr', 0] },
+    cell: { content: 'paragraph', toDOM: () => ['td', 0] },
+    float: {
+      atom: true,
+      toDOM: () => [
+        'div',
+        { class: 'doc-protected-floating doc-protected-pagepinned' },
+        ['div', { class: 'doc-textbox' }],
+      ],
+    },
     paragraph: {
       attrs: { style: { default: null }, class: { default: null } },
       content: 'inline*',
@@ -116,9 +128,15 @@ describe('model-backed pagination', () => {
     }
   })
 
-  it.each([0, 14])(
-    'remeasures fresh paragraph ink and rebases its suffix after a %ipx height change',
-    async (growth) => {
+  it.each([
+    { growth: 0, ink: 0, unequal: false, compatible: true, replay: true },
+    { growth: 0, ink: 7, unequal: false, compatible: true, replay: false },
+    { growth: 14, ink: 7, unequal: false, compatible: true, replay: false },
+    { growth: 0, ink: 0, unequal: true, compatible: true, replay: false },
+    { growth: 0, ink: 0, unequal: false, compatible: false, replay: false },
+  ])(
+    'remeasures edits with height delta $growth, ink delta $ink, unequal widths $unequal, independent tables $compatible',
+    async ({ growth, ink, unequal, compatible, replay }) => {
       const { source, host } = setup(18)
       const changed = EditorState.create({ doc: source.doc }).tr.insertText('new', 17).doc
       const windows: number[] = []
@@ -136,20 +154,20 @@ describe('model-backed pagination', () => {
       Range.prototype.getClientRects = function () {
         const element = this.startContainer.parentElement!
         const y = element.getBoundingClientRect().top
-        const dy = element.textContent?.includes('new') ? 9 : 2
+        const dy = 2 + (element.textContent?.includes('new') ? ink : 0)
         return [new DOMRect(0, y + dy, 80, 8)] as unknown as DOMRectList
       }
       let baseline: ModelLayoutSeed | undefined
       const settings = {
         sections: [],
-        geoms: [{ contentHeight: 54, forceBreak: false }],
+        geoms: [{ contentHeight: 54, forceBreak: false, ...(unequal && { colWidths: [90, 140] }) }],
         hfHeights: [{ headerPx: 0, footerPx: 0 }],
         endnotes: [],
         noteSeparatorHeight: 0,
         bottomOverhang: 0,
         cuts: {},
       }
-      await paginateModelDocument(source, settings, {
+      const completed = await paginateModelDocument(source, settings, {
         remember: (seed) => {
           baseline = seed
         },
@@ -162,19 +180,23 @@ describe('model-backed pagination', () => {
       }
       const full = await measureModelFlow(revised)
       windows.length = 0
-      expect(await remeasureModelParagraph(revised, { document: source.doc, flow })).toEqual(full)
+      expect(
+        (await remeasureModelParagraph(revised, { document: source.doc, flow }))?.flow,
+      ).toEqual(full)
       expect(windows).toEqual([5])
       expect(host.childElementCount).toBe(0)
       windows.length = 0
       let next: ModelLayoutSeed | undefined
       const warm = await paginateModelDocument(revised, settings, {
-        previous: baseline,
+        previous: { ...baseline!, independentTableFills: compatible ? true : undefined },
+        completed,
         remember: (seed) => {
           next = seed
         },
       })
       expect(windows).toEqual([5])
       expect(next?.flow).toEqual(full)
+      expect(warm.cuts === completed.cuts).toBe(replay)
       const cold = await paginateModelDocument(revised, settings)
       expect(warm).toEqual({
         ...cold,
@@ -184,6 +206,91 @@ describe('model-backed pagination', () => {
       expect(
         await remeasureModelParagraph(structural, { document: source.doc, flow }),
       ).toBeUndefined()
+    },
+  )
+
+  it.each([0, 18])(
+    'preserves split rows, float anchors and notes at an edit height delta of %i',
+    async (growth) => {
+      const { source, host } = setup(12)
+      const cell = schema.node('cell', null, schema.node('paragraph', null, schema.text('row')))
+      const table = schema.node('table', null, schema.node('docTableRow', null, cell))
+      const doc = schema.node('doc', null, [
+        ...source.doc.content.content,
+        table,
+        schema.node('float'),
+      ])
+      const forDoc = (doc: typeof source.doc): ModelFlowSource => ({
+        ...source,
+        doc,
+        window: createModelMeasureWindow(host, EditorState.create({ doc })),
+        metaOf: (idx) =>
+          idx === 12
+            ? { tableRowFlags: [{ isHeader: false, cantSplit: false, minHPx: 45 }] }
+            : undefined,
+        async prepare(window, fills) {
+          if (fills) applyModelRowFills(window, fills)
+          let y = 0
+          const place = (el: Element, top: number, height: number) => {
+            const rect = new DOMRect(0, top, 400, height)
+            el.getBoundingClientRect = () => rect
+            el.getClientRects = () => [rect] as unknown as DOMRectList
+          }
+          for (const el of window.view.dom.children) {
+            const tr = el.querySelector('tr')
+            let h = 20 + (el.textContent?.includes('new') ? growth : 0)
+            if (tr) {
+              h = Math.max(100, parseFloat(tr.style.height) || 0)
+              place(tr, y, h)
+              place(tr.cells[0], y, h)
+              place(tr.querySelector('p')!, y, 100)
+            }
+            place(el, y, h)
+            const float = el.querySelector('.doc-textbox')
+            if (float) place(float, 3, 10) // pinned to the page; the anchor moves in flow
+            y += h
+          }
+        },
+      })
+      Range.prototype.getClientRects = function () {
+        const el = this.startContainer.parentElement!
+        const top = el.getBoundingClientRect().top
+        const offsets = el.closest('td') ? [0, 20, 40, 60, 80] : [0]
+        return offsets.map((d) => new DOMRect(0, top + d, 50, 15)) as unknown as DOMRectList
+      }
+      const settings = {
+        sections: [],
+        geoms: [{ contentHeight: 54, forceBreak: false }],
+        hfHeights: [],
+        endnotes: [{ no: 1, id: '1', text: 'Note', height: 18 }],
+        noteSeparatorHeight: 4,
+        bottomOverhang: 0,
+        cuts: {},
+      }
+      let previous: ModelLayoutSeed | undefined
+      const complete = await paginateModelDocument(forDoc(doc), settings, {
+        remember(seed) {
+          previous = seed
+        },
+      })
+      expect(complete.rowFills.size).toBe(1)
+      expect(complete.floats).toHaveLength(1)
+      expect(complete.blocks.some((b) => b.isEndnotes)).toBe(true)
+      const changed = EditorState.create({ doc }).tr.insertText('new', 17).doc
+      const revised = forDoc(changed)
+      const warm = await paginateModelDocument(revised, settings, {
+        previous,
+        completed: complete,
+        remember() {},
+      })
+      const cold = await paginateModelDocument(revised, settings)
+      expect(warm.cuts === complete.cuts).toBe(growth === 0)
+      expect([...warm.rowFills.keys()][0]).toBe([...complete.rowFills.keys()][0] + 3)
+      expect(warm.floats[0].sourcePos).toBe(complete.floats[0].sourcePos + 3)
+      expect(warm).toEqual({
+        ...cold,
+        out: { ...cold.out, fillMs: expect.any(Number), sliceRunMs: expect.any(Number) },
+      })
     },
   )
 

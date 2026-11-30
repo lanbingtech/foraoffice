@@ -28,22 +28,62 @@ export interface ModelPageSettings {
   cuts: Omit<PageCutOptions, 'floatSplits'>
 }
 
+type CompletedLayout = NonNullable<Awaited<ReturnType<typeof settleModelFlow>>>
+
 /** Each publication belongs to the immutable model and page settings supplied
  * by the caller. Row fill targets are keyed by source position across passes:
  * page coordinates of all later tables may shift after any fill. */
 export async function paginateModelDocument(
   source: ModelFlowSource,
   settings: ModelPageSettings,
-  reuse?: { previous?: ModelLayoutSeed; remember(seed: ModelLayoutSeed): void },
+  reuse?: {
+    previous?: ModelLayoutSeed
+    /** The caller has verified the previous publication's paper, plans and metadata. */
+    completed?: CompletedLayout
+    remember(seed: ModelLayoutSeed): void
+  },
   onProgress?: (
     layout: NonNullable<Awaited<ReturnType<typeof settleModelFlow>>>,
   ) => void | Promise<void>,
 ) {
   const canRetain = reuse && !source.rowFills?.size
+  const edit =
+    canRetain && reuse.previous ? await remeasureModelParagraph(source, reuse.previous) : undefined
+  if (
+    edit?.matching &&
+    reuse?.previous?.independentTableFills &&
+    reuse.completed?.document === reuse.previous.document &&
+    // An unequal-width tail also measures text at an alternative width.
+    !settings.geoms.some((geom) => geom.colWidths)
+  ) {
+    source.signal.throwIfAborted()
+    const layout = reuse.completed
+    const position = (n: number) => (n > edit.pos ? n + edit.sizeDelta : n)
+    const requests = layout.out.lineRequests
+    const lineRequests = new Set<CompletedLayout['blocks'][number]>()
+    const blocks = layout.blocks.map((block) => {
+      const pos = block.sourcePos
+      const next =
+        pos !== undefined && pos !== position(pos) ? { ...block, sourcePos: position(pos) } : block
+      if (requests?.has(block)) lineRequests.add(next)
+      return next
+    })
+    const floats = layout.floats.map((f) => ({ ...f, sourcePos: position(f.sourcePos) }))
+    const rowFills = new Map(
+      Array.from(layout.rowFills, ([pos, fills]) => [position(pos), fills] as const),
+    )
+    reuse.remember({ document: source.doc, flow: edit.flow, independentTableFills: true })
+    return {
+      ...layout,
+      document: source.doc,
+      blocks,
+      floats,
+      rowFills,
+      out: { ...layout.out, lineRequests, fillMs: 0, sliceRunMs: 0 },
+    }
+  }
   const natural =
-    (canRetain && reuse.previous
-      ? await remeasureModelParagraph(source, reuse.previous)
-      : undefined) ??
+    edit?.flow ??
     (await measureModelFlow(
       source,
       onProgress &&
@@ -61,9 +101,17 @@ export async function paginateModelDocument(
   // The solver attaches capacity-specific samples and section attribution.
   // Keep those mutable fields out of the unsliced seed for the next revision.
   const flow = canRetain ? { ...natural, blocks: natural.blocks.map((b) => ({ ...b })) } : natural
-  const layout = await settleModelFlow(source, settings, flow, false)
+  let independentTableFills = true
+  const layout = await settleModelFlow(source, settings, flow, false, () => {
+    independentTableFills = false
+  })
   if (!layout) throw new Error('Page table row heights did not converge')
-  if (canRetain) reuse.remember({ document: source.doc, flow: natural })
+  if (canRetain)
+    reuse.remember({
+      document: source.doc,
+      flow: natural,
+      ...(independentTableFills && { independentTableFills: true }),
+    })
   return layout
 }
 
@@ -75,6 +123,7 @@ async function settleModelFlow(
   settings: ModelPageSettings,
   flow: MeasuredModelFlow,
   partial: boolean,
+  onFullRemeasure?: () => void,
 ) {
   let previousFills: ModelRowFills = source.rowFills ?? new Map()
   if (settings.sections.length) assignSections(flow.blocks, settings.sections)
@@ -135,6 +184,7 @@ async function settleModelFlow(
     if (next) flow = next
     else {
       if (partial) return
+      onFullRemeasure?.()
       flow = await measureModelFlow(source)
       if (settings.sections.length) assignSections(flow.blocks, settings.sections)
     }
