@@ -14,14 +14,27 @@ export interface LineBox {
   height: number
   lead?: boolean
 }
+/** Natural ink in block-local coordinates, independent of page capacity. */
+export interface ParagraphLineSample {
+  boundaries: number[]
+  lead: number
+  soleLine?: { top: number; bottom: number; replaced: boolean }
+}
 export interface BlockBox {
+  paragraphLines?: ParagraphLineSample
   top: number
   height: number
   /** A source block survives release of its measurement window. Virtual endnote
    * and float-spill blocks have no source. Unsaved paragraphs have one. */
   sourceKind?: 'body' | 'table'
+  /** Anchored shapes never split. A protected image only splits when oversized. */
+  lineSampleKind?: 'atomic' | 'protectedImage'
+  /** The measured height already includes the renderer's oversize clip. */
+  clipMarked?: true
   /** Position before the block in the ProseMirror revision that supplied its plan. */
   sourcePos?: number
+  /** Source block ordinals sharing float or joined-paragraph layout [first, end). */
+  measureSpan?: { first: number; end: number }
   /** paragraph pageBreakBefore: force a page break before the block */
   breakBefore?: boolean
   /** breakBefore comes from a leading w:br (real break character, not the
@@ -157,6 +170,8 @@ export interface BlockBox {
    *  at the page lead / a forced section start. Plan-less blocks read the
    *  computed margin there instead. */
   marginBeforePx?: number
+  /** Computed bottom margin retained when releasing a measurement window. */
+  marginAfterPx?: number
   /** BlockPlan.dropAtPageTop of a planned block: a natural page lead drops its
    *  space before (absent for plan-less blocks: the section rule decides) */
   dropAtPageTop?: boolean

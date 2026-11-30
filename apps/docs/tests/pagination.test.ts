@@ -5609,10 +5609,8 @@ describe('computeSectionedSlicesF2 — multi-cell rows split per cell (Word row 
     expect(again.rowSplits).toEqual(out.rowSplits)
   })
 
-  it('a fractional row target round-trips through the integer CSS height without drifting', () => {
+  it('a fractional row target round-trips through the rendered CSS height without drifting', () => {
     // 4 x 75.1px lines: the continuation ends at 310.2 over a 300.4 natural row.
-    // The DOM renders height 310 and stores extra 9.6 (310 - 300.4), so the
-    // remeasure recovers the same natural height and plan (extra 9.8 again)
     const cells = [
       { ...linesOf(15, 20, 5), alignDy: 0, alignFrac: 0 },
       { ...linesOf(4, 75.1, 4, 2), alignDy: 0, alignFrac: 0 },
@@ -5626,8 +5624,14 @@ describe('computeSectionedSlicesF2 — multi-cell rows split per cell (Word row 
     expect(first.rowFills![0].targetPx).toBeCloseTo(310.2)
     expect(first.rowFills![0].extraPx).toBeCloseTo(9.8)
     const attrs = rowFillAttrs(first.rowFills![0].targetPx, first.rowFills![0].extraPx)
-    expect(attrs).toEqual({ style: 'height:310px', 'data-split-extra': '9.6' })
-    const again = plan({ height: 310, contentBottom: 300.4, cells, splitExtra: 9.6 })
+    const height = parseFloat(attrs.style.slice('height:'.length))
+    expect(height).toBe(310.203125)
+    const again = plan({
+      height,
+      contentBottom: 300.4,
+      cells,
+      splitExtra: Number(attrs['data-split-extra']),
+    })
     expect(again.rowFills![0].targetPx).toBeCloseTo(310.2)
     expect(again.rowFills![0].extraPx).toBeCloseTo(9.8)
     expect(again.rowSplits).toEqual(first.rowSplits)
