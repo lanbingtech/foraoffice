@@ -222,6 +222,7 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
           geoms: settings.geoms,
           plans,
           balanced: environment.balanceDbcsSpacing === true,
+          layoutOnlyImages: true,
           signal,
         }),
       }

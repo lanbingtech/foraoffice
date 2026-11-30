@@ -25,11 +25,51 @@ interface PreparationOptions {
   plans: ReadonlyMap<PmNode, BlockPlan>
   balanced: boolean
   signal: AbortSignal
+  /** A geometry-only renderer can measure fixed-size images after resource load. */
+  layoutOnlyImages?: boolean
+}
+
+function hasFixedImageSize(img: HTMLImageElement) {
+  if (img.loading === 'lazy') return false
+  const axes = ['width', 'height'] as const
+  for (const axis of axes) {
+    const css = img.style.getPropertyValue(axis)
+    const pixels = css
+      ? /^(\d+(?:\.\d+)?)px$/.exec(css)?.[1]
+      : /^\d+$/.exec(img.getAttribute(axis) ?? '')?.[0]
+    if (!pixels || Number(pixels) <= 0) return false
+  }
+  // getComputedStyle returns used pixels even for auto and percentage sizes.
+  const style = img.computedStyleMap?.()
+  return axes.every((axis) => {
+    const size = style?.get(axis) as CSSUnitValue | undefined
+    return size?.unit === 'px' && size.value > 0
+  })
+}
+
+function waitForSizedImage(img: HTMLImageElement, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const failed = () => reject(new DOMException('Measurement image unavailable', 'EncodingError'))
+    const loaded = () =>
+      img.complete && img.naturalWidth > 0 && img.naturalHeight > 0 ? resolve() : failed()
+    if (img.complete) loaded()
+    else {
+      img.addEventListener('load', loaded, { signal })
+      img.addEventListener('error', failed, { signal })
+    }
+  })
 }
 
 /** A stalled image or font load must not keep a superseded layout revision alive. */
-async function waitForResources(root: HTMLElement, signal: AbortSignal) {
+export async function waitForMeasurementResources(
+  root: HTMLElement,
+  signal: AbortSignal,
+  layoutOnlyImages = false,
+) {
   signal.throwIfAborted()
+  const listeners = new AbortController()
+  const sizing =
+    layoutOnlyImages && root.isConnected && root.matches('.ProseMirror.measuring-natural')
   let onAbort: () => void
   const canceled = new Promise<never>((_resolve, reject) => {
     onAbort = () => reject(signal.reason)
@@ -38,11 +78,14 @@ async function waitForResources(root: HTMLElement, signal: AbortSignal) {
   try {
     const images = Array.from(root.querySelectorAll<HTMLImageElement>('img[src],img[srcset]'))
       .filter((img) => img.getAttribute('src') || img.getAttribute('srcset'))
-      .map((img) => img.decode())
+      .map((img) =>
+        sizing && hasFixedImageSize(img) ? waitForSizedImage(img, listeners.signal) : img.decode(),
+      )
     // Force style resolution first so fonts used only by this window have been requested.
     root.getBoundingClientRect()
     await Promise.race([Promise.all([...images, root.ownerDocument.fonts.ready]), canceled])
   } finally {
+    listeners.abort()
     signal.removeEventListener('abort', onAbort!)
   }
 }
@@ -58,6 +101,7 @@ export function createModelMeasurePreparation({
   plans,
   balanced,
   signal,
+  layoutOnlyImages,
 }: PreparationOptions) {
   const column = columnLayoutKey.get(source)
   const typography = [cjkPunctShrinkPluginKey, justifyShrinkPluginKey, tabStopPluginKey]
@@ -124,7 +168,7 @@ export function createModelMeasurePreparation({
       setColumnLayout(view, [...specs.values()])
     }
     if (rowFills) applyModelRowFills(mounted, rowFills)
-    await waitForResources(root, signal)
+    await waitForMeasurementResources(root, signal, layoutOnlyImages)
     signal.throwIfAborted()
     view.updateState(view.state.reconfigure({ plugins: [...view.state.plugins, ...typography] }))
     commitTypographyWidth(root)
