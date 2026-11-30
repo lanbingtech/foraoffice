@@ -2863,6 +2863,14 @@ th[data-rev-fmt] {
   outline-offset: -2px;
 }
 
+.doc-fluid-slot {
+  display: contents;
+}
+.doc-scale-slot {
+  position: relative;
+  margin-inline: auto;
+}
+
 .doc-zoom {
   width: fit-content;
   margin: 0 auto;
@@ -2874,6 +2882,14 @@ th[data-rev-fmt] {
    scrollIntoView can shift it) offset to that page's band of the flow. */
 .doc-zoom.multipage {
   position: relative;
+}
+
+.doc-scale-slot > .doc-zoom {
+  position: absolute;
+  margin: 0;
+  top: 0;
+  left: 0;
+  transform-origin: top left;
 }
 
 .doc-zoom.multipage .doc-live {
@@ -12609,7 +12625,14 @@ body.docs-crop-active
     background: none !important;
   }
 
+  .doc-scale-slot {
+    display: contents;
+  }
+  .doc-scale-slot > .doc-zoom {
+    position: static;
+  }
   .doc-zoom {
+    scale: none !important;
     zoom: 1 !important;
     width: auto !important;
   }
