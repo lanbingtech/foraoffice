@@ -1,0 +1,331 @@
+import type { Node as DocumentNode } from '@tiptap/pm/model'
+import { EditorState } from '@tiptap/pm/state'
+import { AuthoredEditor } from './editor/authored-document'
+import { editorExtensions } from './editor/extensions'
+import { createModelMeasurePreparation } from './editor/model-measure-presentation'
+import { createModelMeasureWindow } from './editor/model-measure-window'
+import { modelViewportPages, readModelViewportPage } from './editor/model-viewport-layout'
+import { locateModelViewportTarget } from './editor/model-viewport-navigation'
+import { configureLayoutEnvironment } from './model-layout-environment'
+import type {
+  LayoutAncestor,
+  LayoutAppearance,
+  LayoutInputBlock,
+  LayoutRequest,
+  LayoutResponse,
+  WirePageSettings,
+} from './model-layout-protocol'
+import type { ModelFlowSource } from './pagination-model'
+import type { ModelLayoutSeed } from './pagination-model-edit'
+import { paginateModelDocument, type ModelPageSettings } from './pagination-model-layout'
+import type { BlockPlan } from './pagination-plan'
+import type { BlockMeta } from './pagination-types'
+
+type Init = Extract<LayoutRequest, { type: 'init' }>
+type Begin = Extract<LayoutRequest, { type: 'begin' }>
+type Read = Extract<LayoutRequest, { type: 'page' | 'locate' }>
+type Layout = Awaited<ReturnType<typeof paginateModelDocument>>
+interface SourceBlock extends Omit<LayoutInputBlock, 'node'> {
+  node: DocumentNode
+}
+
+function decorate(el: HTMLElement, a: LayoutAncestor) {
+  el.className = a.className
+  el.style.cssText = a.style
+  if (a.id) el.id = a.id
+  for (const [name, value] of Object.entries(a.data ?? {})) {
+    if (name.startsWith('data-')) el.setAttribute(name, value)
+  }
+  if (a.lang) el.lang = a.lang
+  if (a.dir) el.dir = a.dir
+  if (a.theme) el.dataset.theme = a.theme
+  if (el.classList.contains('doc-zoom')) {
+    el.style.scale = '1'
+    el.style.zoom = '1'
+  }
+}
+
+/** Reproduce the document cascade and paper geometry without mounting an editable body. */
+function createPaper(appearance: LayoutAppearance) {
+  decorate(document.documentElement, appearance.html)
+  decorate(document.body, appearance.body)
+  for (const text of appearance.css) {
+    const style = document.createElement('style')
+    style.textContent = text
+    document.head.append(style)
+  }
+  let host = document.body
+  for (const ancestor of appearance.ancestors) {
+    const el = document.createElement(ancestor.tag)
+    decorate(el, ancestor)
+    host.append(el)
+    host = el
+  }
+  return host
+}
+
+function pageSettings({
+  evenOddHf,
+  titlePg,
+  pageNumberFormats,
+  ...rest
+}: WirePageSettings): ModelPageSettings {
+  return {
+    ...rest,
+    cuts: { evenOddHf, titlePgOf: (i) => titlePg[i], pageNumberFmtOf: (i) => pageNumberFormats[i] },
+  }
+}
+
+export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
+  const send = (reply: LayoutResponse) => port.postMessage(reply)
+  const editor = new AuthoredEditor(editorExtensions)
+  let init: Init | undefined
+  let host: HTMLElement
+  let ready: Promise<void> | undefined
+  let blocks: SourceBlock[] = []
+  let pending: { begin: Begin; inserted: SourceBlock[] } | undefined
+  let run: AbortController | undefined
+  let revision = -1,
+    publication = 0,
+    closed = false
+  let seed: ModelLayoutSeed | undefined
+  let active:
+    | {
+        id: number
+        layout: Layout
+        pages: ReturnType<typeof modelViewportPages>
+        reader: () => ModelFlowSource
+      }
+    | undefined
+  let reading = Promise.resolve()
+
+  function cancel() {
+    run?.abort()
+    run = undefined
+    pending = undefined
+    active = undefined
+  }
+  function close() {
+    if (closed) return
+    closed = true
+    cancel()
+    editor.destroy()
+    port.close()
+    disposed()
+  }
+  function report(error: unknown, rev?: number, request?: number) {
+    if (!closed)
+      send({
+        type: 'error',
+        revision: rev,
+        request,
+        message: error instanceof Error ? error.message : String(error),
+        aborted: error instanceof DOMException && error.name === 'AbortError',
+      })
+  }
+
+  async function solve(begin: Begin, items: SourceBlock[], controller: AbortController) {
+    await ready
+    const { signal } = controller
+    signal.throwIfAborted()
+    const environment = init!.environment,
+      settings = pageSettings(begin.settings)
+    const doc = editor.schema.topNodeType.createChecked(
+      null,
+      items.map((b) => b.node),
+    )
+    const plugins = editor.extensionManager.plugins.filter(
+      (p) => !String(Reflect.get(p, 'key')).startsWith('clearDocument$'),
+    )
+    const state = EditorState.create({ doc, plugins })
+    editor.view.updateState(state)
+    const plans = new Map<DocumentNode, BlockPlan>(),
+      meta = new Map<number, BlockMeta>()
+    doc.forEach((node, pos, ordinal) => {
+      const data = items[ordinal]
+      if (data.plan) plans.set(node, { ...data.plan, pos, node })
+      if (data.meta && typeof node.attrs.docxIndex === 'number')
+        meta.set(node.attrs.docxIndex, data.meta)
+    })
+    function sourceFor(signal: AbortSignal): ModelFlowSource {
+      return {
+        doc,
+        signal,
+        plans,
+        metaOf: (idx) => meta.get(idx),
+        marginTopPx: begin.marginTopPx,
+        hasVertical: begin.hasVertical,
+        window: createModelMeasureWindow(host, state, {
+          attributes: init!.appearance.pageAttributes,
+          nodeViews: editor.extensionManager.nodeViews,
+          markViews: editor.extensionManager.markViews,
+        }),
+        prepare: createModelMeasurePreparation({
+          source: state,
+          sections: settings.sections,
+          geoms: settings.geoms,
+          plans,
+          balanced: environment.balanceDbcsSpacing === true,
+          signal,
+        }),
+      }
+    }
+    const source = sourceFor(signal)
+    // Multiple prefix publications can share one index of this revision's
+    // projected decorations. Page/locate requests use this distinct view in order.
+    let reader: ModelFlowSource | undefined
+    let publishedPages = 0
+    function publish(layout: Layout, partial: boolean) {
+      signal.throwIfAborted()
+      const pages = modelViewportPages(layout, settings, init!.fallback)
+      if (partial) pages.pop()
+      if (partial && pages.length <= publishedPages) return
+      publishedPages = pages.length
+      active = {
+        id: ++publication,
+        layout,
+        pages,
+        reader: () => (reader ??= sourceFor(signal)),
+      }
+      const { document: _doc, out, ...geometry } = layout
+      const { lineRequests: _requests, ...output } = out
+      send({
+        type: 'layout',
+        revision: begin.revision,
+        publication,
+        partial,
+        layout: { ...geometry, out: output },
+      })
+    }
+    try {
+      if (begin.prefix && doc.childCount > 64) {
+        let end = 0
+        for (let i = 0; i < 32; i++) end += doc.child(i).nodeSize
+        const prefix = await paginateModelDocument(
+          { ...source, doc: doc.cut(0, end) },
+          { ...settings, endnotes: [] },
+        )
+        publish({ ...prefix, document: doc }, true)
+      }
+      const complete = await paginateModelDocument(
+        source,
+        settings,
+        {
+          previous: seed,
+          remember(next) {
+            if (!signal.aborted) seed = next
+          },
+        },
+        begin.prefix ? (layout) => publish(layout, true) : undefined,
+      )
+      publish(complete, false)
+    } finally {
+      source.window.destroy()
+    }
+  }
+
+  async function read(message: Read) {
+    const current = active
+    if (!current || current.id !== message.publication || revision !== message.revision)
+      throw new DOMException('Layout publication has been superseded', 'AbortError')
+    const { layout, pages } = current
+    const reader = current.reader()
+    if (message.type === 'page') {
+      const page = pages[message.index]
+      if (!page) throw new RangeError('Unknown document page')
+      const body = await readModelViewportPage(reader, layout, page, init!.mirrorMargins)
+      reader.signal.throwIfAborted()
+      send({ ...message, body })
+    } else {
+      const target = await locateModelViewportTarget(
+        reader,
+        layout,
+        pages,
+        message.position,
+        message.active,
+      )
+      reader.signal.throwIfAborted()
+      send({ ...message, target })
+    }
+  }
+
+  function accept(message: LayoutRequest) {
+    if (message.type === 'close') {
+      close()
+      return
+    }
+    if (message.type === 'init') {
+      if (init) throw new Error('Document layout already initialized')
+      init = message
+      host = createPaper(init.appearance)
+      ready = configureLayoutEnvironment(editor, init.environment)
+      void ready.catch((e) => report(e))
+      return
+    }
+    if (!init) throw new Error('Document layout is missing its presentation')
+    if (message.type === 'begin') {
+      if (message.revision <= revision) throw new Error('Document revision must advance')
+      cancel()
+      revision = message.revision
+      if (
+        !Number.isInteger(message.from) ||
+        !Number.isInteger(message.remove) ||
+        message.from < 0 ||
+        message.remove < 0 ||
+        message.from + message.remove > blocks.length
+      )
+        throw new RangeError('Invalid source block interval')
+      pending = { begin: message, inserted: [] }
+      return
+    }
+    if (message.type === 'page' || message.type === 'locate') {
+      reading = reading
+        .then(() => read(message))
+        .catch((e) => report(e, message.revision, message.request))
+      return
+    }
+    if (message.revision !== revision) return
+    if (message.type === 'cancel') {
+      cancel()
+      return
+    }
+    if (!pending) throw new Error('Missing source block interval')
+    if (message.type === 'append') {
+      for (const { node, ...props } of message.blocks)
+        pending.inserted.push({ ...props, node: editor.schema.nodeFromJSON(node) })
+    } else {
+      const { begin, inserted } = pending
+      pending = undefined
+      blocks = blocks.slice(0, begin.from).concat(inserted, blocks.slice(begin.from + begin.remove))
+      if (message.following) {
+        const { index, plan } = message.following
+        if (!blocks[index]) throw new RangeError('Unknown following layout block')
+        blocks[index] = { ...blocks[index], plan }
+      }
+      const controller = new AbortController()
+      run = controller
+      void solve(begin, blocks, controller).catch((e) => {
+        if (!controller.signal.aborted) report(e, begin.revision)
+      })
+    }
+  }
+  port.onmessage = ({ data }: MessageEvent<LayoutRequest>) => {
+    try {
+      accept(data)
+    } catch (e) {
+      report(
+        e,
+        'revision' in data ? data.revision : undefined,
+        'request' in data ? data.request : undefined,
+      )
+    }
+  }
+  port.onmessageerror = () => {
+    report(new Error('Unreadable document layout message'))
+    close()
+  }
+  port.addEventListener('close', close, { once: true })
+  port.start()
+  send({ type: 'ready' })
+  return close
+}

@@ -2,7 +2,12 @@ import type { SectionInfo } from '@genoffice/docx-engine'
 import { buildPageCuts, type PageCutOptions } from './pagination-cuts'
 import { documentFlowExtent } from './pagination-flow'
 import { MAX_FOLLOW_UP_PASSES } from './pagination-loop'
-import { measureModelFlow, sliceModelFlow, type ModelFlowSource } from './pagination-model'
+import {
+  measureModelFlow,
+  sliceModelFlow,
+  type MeasuredModelFlow,
+  type ModelFlowSource,
+} from './pagination-model'
 import { remeasureModelParagraph, type ModelLayoutSeed } from './pagination-model-edit'
 import {
   changedRowFillTables,
@@ -30,16 +35,48 @@ export async function paginateModelDocument(
   source: ModelFlowSource,
   settings: ModelPageSettings,
   reuse?: { previous?: ModelLayoutSeed; remember(seed: ModelLayoutSeed): void },
+  onProgress?: (
+    layout: NonNullable<Awaited<ReturnType<typeof settleModelFlow>>>,
+  ) => void | Promise<void>,
 ) {
-  let previousFills: ModelRowFills = source.rowFills ?? new Map()
-  const canRetain = reuse && !previousFills.size
+  const canRetain = reuse && !source.rowFills?.size
   const natural =
     (canRetain && reuse.previous
       ? await remeasureModelParagraph(source, reuse.previous)
-      : undefined) ?? (await measureModelFlow(source))
+      : undefined) ??
+    (await measureModelFlow(
+      source,
+      onProgress &&
+        (async (snapshot, to) => {
+          const prefix = { ...source, doc: source.doc.cut(0, to) }
+          const layout = await settleModelFlow(
+            prefix,
+            { ...settings, endnotes: [] },
+            snapshot,
+            true,
+          )
+          if (layout) await onProgress({ ...layout, document: source.doc })
+        }),
+    ))
   // The solver attaches capacity-specific samples and section attribution.
   // Keep those mutable fields out of the unsliced seed for the next revision.
-  let flow = canRetain ? { ...natural, blocks: natural.blocks.map((b) => ({ ...b })) } : natural
+  const flow = canRetain ? { ...natural, blocks: natural.blocks.map((b) => ({ ...b })) } : natural
+  const layout = await settleModelFlow(source, settings, flow, false)
+  if (!layout) throw new Error('Page table row heights did not converge')
+  if (canRetain) reuse.remember({ document: source.doc, flow: natural })
+  return layout
+}
+
+/** Apply the same line and table feedback to an already measured flow. A
+ * provisional checkpoint that would require another whole-prefix DOM scan is
+ * skipped; the in-progress full measurement keeps its original windows. */
+async function settleModelFlow(
+  source: ModelFlowSource,
+  settings: ModelPageSettings,
+  flow: MeasuredModelFlow,
+  partial: boolean,
+) {
+  let previousFills: ModelRowFills = source.rowFills ?? new Map()
   if (settings.sections.length) assignSections(flow.blocks, settings.sections)
   for (let pass = 0; pass <= MAX_FOLLOW_UP_PASSES; pass++) {
     const blocks = flow.blocks.slice()
@@ -77,8 +114,10 @@ export async function paginateModelDocument(
       : flow
     source.signal.throwIfAborted()
     if (next === flow) {
-      if (out.iterationsCapped) throw new Error('Page line sampling did not converge')
-      if (canRetain) reuse.remember({ document: source.doc, flow: natural })
+      if (out.iterationsCapped) {
+        if (partial) return
+        throw new Error('Page line sampling did not converge')
+      }
       return {
         document: source.doc,
         blocks,
@@ -95,9 +134,9 @@ export async function paginateModelDocument(
     previousFills = nextFills
     if (next) flow = next
     else {
+      if (partial) return
       flow = await measureModelFlow(source)
       if (settings.sections.length) assignSections(flow.blocks, settings.sections)
     }
   }
-  throw new Error('Page table row heights did not converge')
 }

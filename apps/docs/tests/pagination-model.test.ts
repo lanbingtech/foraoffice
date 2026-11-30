@@ -86,6 +86,36 @@ function setup(
 }
 
 describe('model-backed pagination', () => {
+  it('publishes growing measured prefixes without remounting or mutating earlier windows', async () => {
+    const { source, windows } = setup(274)
+    const settings = {
+      sections: [],
+      geoms: [{ contentHeight: 100, forceBreak: false }],
+      hfHeights: [{ headerPx: 0, footerPx: 0 }],
+      endnotes: [],
+      noteSeparatorHeight: 0,
+      bottomOverhang: 0,
+      cuts: {},
+    }
+    const reports: Awaited<ReturnType<typeof paginateModelDocument>>[] = []
+    const heights: number[] = []
+    const final = await paginateModelDocument(source, settings, undefined, (layout) => {
+      expect(layout.document).toBe(source.doc)
+      reports.push(layout)
+      heights.push(layout.blocks.at(-1)!.height)
+    })
+    expect(reports.map((r) => r.blocks.length)).toEqual([128, 256])
+    expect(windows).toEqual([65, 66, 66, 66, 19])
+    for (const [i, report] of reports.entries()) {
+      expect(report.blocks.at(-1)!.height).toBe(heights[i])
+      expect(report.blocks.at(-1)!.height).toBeLessThan(
+        final.blocks[report.blocks.length - 1].height,
+      )
+      const completed = report.cuts.slice(0, -1)
+      expect(completed).toEqual(final.cuts.slice(0, completed.length))
+    }
+  })
+
   it.each([0, 14])(
     'remeasures fresh paragraph ink and rebases its suffix after a %ipx height change',
     async (growth) => {

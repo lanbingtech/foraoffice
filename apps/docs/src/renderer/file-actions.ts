@@ -12,7 +12,7 @@ import type { DocsHostedIdentity } from '../shared/document-host'
  */
 import type { Editor } from '@tiptap/core'
 import { commentEndpoints } from './editor/comment-endpoints'
-import { mountedDocumentPresentation, setBodyLanguage } from './editor/document-presentation'
+import { mountedDocumentPresentation } from './editor/document-presentation'
 import { AuthoredEditor } from './editor/authored-document'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { history } from '@tiptap/pm/history'
@@ -73,8 +73,7 @@ import { PHASED_APPEND } from './editor/streaming-tail-guard'
 import { docTextLength, docWeight, openTierFor } from './large-document'
 import { documentToMarkdown } from './export-markdown'
 import { docStyleCss } from './doc-style-css'
-import { documentTextContext } from './text-layout/document-context'
-import { setNoteNumFmts } from './note-format'
+import { applyDocumentGlobals, configureImportedEditor } from './model-layout-environment'
 import type { CompareEntry } from './editor/compare'
 import {
   blocksToPmDoc,
@@ -85,7 +84,6 @@ import {
   type PmNode,
 } from './editor/convert'
 import { TABLE_TRAILING_SKIP, setLazyMediaHashes } from './editor/extensions'
-import { setStaticAsciiResolver } from './editor/protected-render'
 import { FORMAT_MARKS, serializeMarks } from './editor/caret-marks'
 import { TRACK_IGNORE } from './editor/revisions'
 import {
@@ -114,13 +112,7 @@ import { pruneUnreferencedNumbering } from './numbering-actions'
 import { applySectPrRewrites, type SectPrRewrite } from './sectpr-rewrite'
 import { createSaveSerializer } from './save-until-persisted'
 import { checkMissingFonts, collectDocFonts } from './font-check'
-import {
-  loadBundledStandIns,
-  setAdditiveParagraphSpacing,
-  setDocFontTable,
-  setBalancedSpaceWidening,
-  setLatinViaEastAsiaSlot,
-} from './line-metrics'
+import { loadBundledStandIns, setDocFontTable } from './line-metrics'
 import { adoptEmbeddedFonts } from './embedded-fonts'
 import { prefetchFaces } from './font-resolve'
 import { defaultEastAsiaFontFor } from './font-list'
@@ -475,45 +467,6 @@ export function restoreMarksAfterDocRewrite(editor: Editor, snapshot: string | n
   if (marks.length === 0 && entries.length > 0) return false
   editor.view.dispatch(editor.state.tr.setStoredMarks(marks))
   return true
-}
-
-/** doc-level layout inputs living outside CSS: default tab grid + hyphenation lang */
-function applyDocLayoutSettings(editor: Editor, parsed: ParsedDocFull): void {
-  editor.storage.balancedSpacing.enabled = parsed.balanceDbcsSpacing === true
-  editor.storage.tabStops.defaultTabStopTwips = parsed.defaultTabStopTwips ?? null
-  editor.storage.listNumbering.defaultTabTwips = parsed.defaultTabStopTwips ?? 720
-  editor.storage.listNumbering.indentNotTabStop = parsed.indentNotNumberingTabStop === true
-  // Word 2013+ justified lines pull words up by shrinking spaces; legacy
-  // compatibility modes (and new blank docs) never do
-  editor.storage.justifyShrink.enabled = (parsed.compatibilityMode ?? 0) >= 15
-  // Word stretches a justified line that ends in a line break (w:br / w:cr)
-  // unless the document opts out with doNotExpandShiftReturn
-  editor.storage.justifyShrink.expandBreakLines = parsed.doNotExpandShiftReturn !== true
-  editor.storage.cjkPunctShrink.enabled = parsed.compressPunctuation === true
-  editor.storage.cjkPunctShrink.hangPunct = parsed.compressPunctuation !== true
-  editor.storage.cjkPunctShrink.legacyLayout = (parsed.compatibilityMode ?? 0) < 15
-  editor.storage.cjkPunctShrink.docEastAsiaLang = parsed.docDefaults?.eastAsiaLang ?? null
-  // Chromium only hyphenates under an explicit lang (the app shell is zh-CN);
-  // scoped to autoHyphenation docs so CJK font fallback is untouched elsewhere
-  const lang = parsed.autoHyphenation ? parsed.docDefaults?.lang : undefined
-  setBodyLanguage(editor, lang)
-}
-
-/** Renderer-wide state switches only when the new document is committed. */
-function applyDocumentGlobals(editor: Editor, parsed: ParsedDocFull): void {
-  setNoteNumFmts({ footnote: parsed.footnoteProps, endnote: parsed.endnoteProps })
-  setAdditiveParagraphSpacing(parsed.doNotUseHTMLParagraphAutoSpacing === true)
-  const textCtx = documentTextContext(parsed)
-  setBalancedSpaceWidening(textCtx.balancedSpaces)
-  setLatinViaEastAsiaSlot(textCtx.latinViaEaSlot, textCtx.bodyEaSlot)
-  setStaticAsciiResolver(() => editor.storage.listNumbering)
-}
-
-function configureImportedEditor(editor: Editor, parsed: ParsedDocFull): void {
-  editor.storage.listNumbering.styles = parsed.styles
-  editor.storage.listNumbering.docDefaults = parsed.docDefaults
-  editor.storage.listNumbering.defs = parsed.numbering
-  applyDocLayoutSettings(editor, parsed)
 }
 
 /**

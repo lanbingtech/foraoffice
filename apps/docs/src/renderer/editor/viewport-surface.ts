@@ -6,7 +6,6 @@ import {
 } from '@tiptap/core'
 import { redoNoScroll, undoNoScroll } from '@tiptap/pm/history'
 import { keydownHandler } from '@tiptap/pm/keymap'
-import { DOMSerializer } from '@tiptap/pm/model'
 import {
   AllSelection,
   EditorState,

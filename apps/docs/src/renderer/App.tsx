@@ -58,8 +58,9 @@ import { locatePageLead } from './editor/page-lead-anchor'
 import { AuthoredDocument, AuthoredEditor } from './editor/authored-document'
 import { createModelMeasureWindow } from './editor/model-measure-window'
 import { createModelMeasurePreparation } from './editor/model-measure-presentation'
+import { modelLayoutEnvironment } from './model-layout-environment'
 import { modelPageStories } from './editor/model-viewport-stories'
-import { startModelViewport } from './editor/model-viewport-session'
+import { startModelViewport, type ModelViewportOptions } from './editor/model-viewport-session'
 import type { ModelPageSettings } from './pagination-model-layout'
 import { markdownPasteHtml } from './editor/markdown-paste'
 import { pasteTextSlice, singleCellPasteText } from './editor/paste-text'
@@ -1347,7 +1348,8 @@ export function App({
   const [modelPending, setModelPending] = useState(false)
   const [modelViewportEnabled] = useState(() => {
     try {
-      return window.sessionStorage.getItem('foraoffice.docs.modelViewport') === '1'
+      const mode = window.sessionStorage.getItem('foraoffice.docs.modelViewport')
+      return mode === '1' || mode === 'isolated' ? mode : false
     } catch {
       return false
     }
@@ -4134,6 +4136,14 @@ export function App({
     [colMode, viewMode],
   )
 
+  useLayoutEffect(
+    () => () => {
+      modelSession.current?.destroy()
+      modelSession.current = null
+      pageLayoutRef.current = null
+    },
+    [modelOwner],
+  )
   useLayoutEffect(() => {
     const host = modelHost.current
     const scroller = scrollContainerRef.current
@@ -4181,7 +4191,20 @@ export function App({
           : { current, total: frames.length },
       )
     }
-    const session = startModelViewport({
+    const sourceData = (state: EditorState) => ({
+      doc: state.doc,
+      plans: buildBlockPlan(state.doc, planProps, floatShiftsOf(state)),
+      marginTopPx: canvasTop,
+      hasVertical,
+      metaOf: blockMetaOf,
+    })
+    const pageLanguage = doc.parsed.autoHyphenation && doc.parsed.docDefaults?.lang
+    const attributes = { class: 'doc-page', ...(pageLanguage ? { lang: pageLanguage } : {}) }
+    const options: ModelViewportOptions = {
+      isolated:
+        modelViewportEnabled === 'isolated'
+          ? { environment: modelLayoutEnvironment(doc.parsed), attributes, source: sourceData }
+          : undefined,
       paintPaper: (page, cut, total, sectionPages) =>
         modelPageStories({
           page,
@@ -4202,11 +4225,10 @@ export function App({
       mirrorMargins,
       settings: () => settings,
       source: (state, measureHost, signal) => {
-        const plans = buildBlockPlan(state.doc, planProps, floatShiftsOf(state))
+        const data = sourceData(state)
         const editor = modelOwner.editor
-        const lang = doc.parsed.autoHyphenation && doc.parsed.docDefaults?.lang
         const window = createModelMeasureWindow(measureHost, state, {
-          attributes: { class: 'doc-page', ...(lang ? { lang } : {}) },
+          attributes,
           nodeViews: editor.extensionManager.nodeViews,
           markViews: editor.extensionManager.markViews,
         })
@@ -4214,20 +4236,11 @@ export function App({
           source: state,
           sections: hfSections,
           geoms,
-          plans,
+          plans: data.plans,
           balanced: doc.parsed.balanceDbcsSpacing === true,
           signal,
         })
-        return {
-          doc: state.doc,
-          signal,
-          plans,
-          marginTopPx: canvasTop,
-          hasVertical,
-          metaOf: blockMetaOf,
-          prepare,
-          window,
-        }
+        return { ...data, signal, prepare, window }
       },
       onPrefix: (pages) => {
         frames = pages
@@ -4263,17 +4276,17 @@ export function App({
         setLayoutRev((value) => value + 1)
       },
       onError: (error) => setStatus(t('appOpenFailed', { error: String(error) })),
-    })
-    modelSession.current = session
-    scroller.addEventListener('scroll', locate, { passive: true })
-    return () => {
-      scroller.removeEventListener('scroll', locate)
-      session.destroy()
-      modelSession.current = null
-      pageLayoutRef.current = null
     }
+    if (modelSession.current) {
+      pageLayoutRef.current = null
+      setModelPending(true)
+      modelSession.current.reconfigure(options)
+    } else modelSession.current = startModelViewport(options)
+    scroller.addEventListener('scroll', locate, { passive: true })
+    return () => scroller.removeEventListener('scroll', locate)
   }, [
     modelOwner,
+    modelViewportEnabled,
     doc,
     section,
     planProps,

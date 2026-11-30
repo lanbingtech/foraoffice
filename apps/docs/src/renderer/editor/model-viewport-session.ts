@@ -1,6 +1,8 @@
 import type { SectionSettings } from '@genoffice/docx-engine'
 import type { EditorState, Transaction } from '@tiptap/pm/state'
 import { sectionPageCounts } from '../pagination-slices'
+import { connectModelLayout, layoutAppearance } from '../model-layout-client'
+import type { ModelLayoutEnvironment } from '../model-layout-environment'
 import type { ModelLayoutSeed } from '../pagination-model-edit'
 import type { ModelFlowSource } from '../pagination-model'
 import { paginateModelDocument, type ModelPageSettings } from '../pagination-model-layout'
@@ -19,9 +21,12 @@ import {
 
 type Layout = Awaited<ReturnType<typeof paginateModelDocument>>
 type Publication = {
+  partial: boolean
   layout: Layout
   pages: ModelViewportPage[]
-  reader: ModelFlowSource
+  signal: AbortSignal
+  readPage(index: number): ReturnType<typeof readModelViewportPage>
+  locate(position: number, active?: number): ReturnType<typeof locateModelViewportTarget>
   sectionCounts: number[]
 }
 type PageMount = {
@@ -45,11 +50,18 @@ function removePage(mount: PageMount) {
   mount.root.remove()
 }
 
-interface Options {
+export interface ModelViewportOptions {
   owner: AuthoredDocument
   host: HTMLElement
   scroller: HTMLElement
   source(state: EditorState, host: HTMLElement, signal: AbortSignal): ModelFlowSource
+  isolated?: {
+    environment: ModelLayoutEnvironment
+    attributes: Record<string, string>
+    source(
+      state: EditorState,
+    ): Pick<ModelFlowSource, 'doc' | 'plans' | 'metaOf' | 'marginTopPx' | 'hasVertical'>
+  }
   settings(): ModelPageSettings
   fallback: SectionSettings
   mirrorMargins: boolean
@@ -98,11 +110,21 @@ function measurementHost(host: HTMLElement, scroller: HTMLElement) {
   return { root, host: parent }
 }
 
-export function startModelViewport(options: Options) {
+export function startModelViewport(options: ModelViewportOptions) {
   const { host, scroller, owner } = options
   const win = host.ownerDocument.defaultView!
-  const measure = measurementHost(host, scroller)
-  const foreground = measurementHost(host, scroller)
+  const connect = () =>
+    options.isolated
+      ? connectModelLayout({
+          environment: options.isolated.environment,
+          appearance: layoutAppearance(host, options.isolated.attributes),
+          fallback: options.fallback,
+          mirrorMargins: options.mirrorMargins,
+        })
+      : undefined
+  let remote = connect()
+  let measure = remote ? undefined : measurementHost(host, scroller)
+  let foreground = remote ? undefined : measurementHost(host, scroller)
   const canvas = host.ownerDocument.createElement('div')
   canvas.style.cssText = 'position:relative;margin-inline:auto'
   host.append(canvas)
@@ -194,22 +216,16 @@ export function startModelViewport(options: Options) {
       do {
         pending = false
         const current: Publication | undefined = result
-        if (!current || current.reader.signal.aborted) break
+        if (!current || current.signal.aborted) break
         const request = navigation
         navigation = undefined
         if (request && request.source === current && request.revision === revision) {
           const serial = navigationSequence
-          const target = await locateModelViewportTarget(
-            current.reader,
-            current.layout,
-            current.pages,
-            request.position,
-            active,
-          )
+          const target = await current.locate(request.position, active)
           if (
             disposed ||
             current !== result ||
-            current.reader.signal.aborted ||
+            current.signal.aborted ||
             serial !== navigationSequence
           )
             continue
@@ -272,17 +288,12 @@ export function startModelViewport(options: Options) {
             mount.publication = publication
             continue
           }
-          const body = await readModelViewportPage(
-            current.reader,
-            current.layout,
-            page,
-            options.mirrorMargins,
-          )
+          const body = await current.readPage(i)
           if (
             disposed ||
             current !== result ||
             pagePublication !== publication ||
-            current.reader.signal.aborted
+            current.signal.aborted
           )
             break
           if ('unavailable' in body) {
@@ -361,6 +372,7 @@ export function startModelViewport(options: Options) {
       }
     const snapshot = owner.read()
     if (disposed || (revision === snapshot.revision && controller)) return
+    if (revision >= 0) remote?.cancel(revision)
     revision = snapshot.revision
     const run = ++generation
     controller?.abort()
@@ -368,26 +380,55 @@ export function startModelViewport(options: Options) {
     controller = nextController
     const { signal } = nextController
     const calculate = async () => {
-      const source = options.source(snapshot.state, measure.host, signal)
-      const reader = options.source(snapshot.state, foreground.host, signal)
       const settings = options.settings()
-      const publish = (layout: Layout, partial: boolean) => {
+      const reader = foreground
+        ? options.source(snapshot.state, foreground.host, signal)
+        : undefined
+      const publish = (layout: Layout, partial: boolean, remotePublication?: number) => {
         signal.throwIfAborted()
         if (disposed || run !== generation) return
         const pages = modelViewportPages(layout, settings, options.fallback)
         if (partial) pages.pop()
-        if (!pages.length) return
+        if (!pages.length || (partial && result && pages.length < result.pages.length)) return
         const last = pages[pages.length - 1]
         publication++
-        result = { layout, pages, reader, sectionCounts: sectionPageCounts(layout.slices) }
+        result = {
+          partial,
+          layout,
+          pages,
+          signal,
+          sectionCounts: sectionPageCounts(layout.slices),
+          readPage: (index) =>
+            remote && remotePublication !== undefined
+              ? remote.page(snapshot.revision, remotePublication, index)
+              : readModelViewportPage(reader!, layout, pages[index], options.mirrorMargins),
+          locate: (position, active) =>
+            remote && remotePublication !== undefined
+              ? remote.locate(snapshot.revision, remotePublication, position, active)
+              : locateModelViewportTarget(reader!, layout, pages, position, active),
+        }
         canvas.style.width = `${Math.max(...pages.map((p) => p.left + p.width))}px`
         canvas.style.height = `${last.top + last.height}px`
         if (partial) options.onPrefix?.(pages)
         else options.onLayout(layout, pages)
         schedule()
       }
+      if (remote && options.isolated) {
+        const data = options.isolated.source(snapshot.state)
+        await remote.paginate(
+          data,
+          settings,
+          snapshot.revision,
+          !result || result.partial,
+          signal,
+          (geometry, partial, id) =>
+            publish({ ...geometry, document: snapshot.state.doc }, partial, id),
+        )
+        return
+      }
+      const source = options.source(snapshot.state, measure!.host, signal)
       try {
-        if (!result && source.doc.childCount > 64) {
+        if ((!result || result.partial) && source.doc.childCount > 64) {
           let end = 0
           for (let i = 0; i < 32; i++) end += source.doc.child(i).nodeSize
           const prefix = source.doc.cut(0, end)
@@ -417,23 +458,50 @@ export function startModelViewport(options: Options) {
     if (result) editTimer = win.setTimeout(start, 80)
     else start()
   }
+  function reconfigure(next: ModelViewportOptions) {
+    // A style or section change invalidates layout, while the live editing
+    // surfaces still own the native caret, IME and keyboard focus.
+    controller?.abort()
+    remote?.destroy()
+    measure?.root.remove()
+    foreground?.root.remove()
+    options = next
+    remote = connect()
+    measure = remote ? undefined : measurementHost(host, scroller)
+    foreground = remote ? undefined : measurementHost(host, scroller)
+    seed = undefined
+    controller = undefined
+    revision = -1
+    refresh()
+  }
+  let resolution = win.matchMedia(`(resolution: ${win.devicePixelRatio}dppx)`)
+  const onScaleChanged = () => {
+    resolution.removeEventListener('change', onScaleChanged)
+    resolution = win.matchMedia(`(resolution: ${win.devicePixelRatio}dppx)`)
+    resolution.addEventListener('change', onScaleChanged)
+    reconfigure(options)
+  }
+  resolution.addEventListener('change', onScaleChanged)
   const resize = new ResizeObserver(schedule)
   resize.observe(scroller)
   scroller.addEventListener('scroll', schedule, { passive: true })
   refresh()
   return {
     refresh,
+    reconfigure,
     destroy() {
       disposed = true
       controller?.abort()
+      resolution.removeEventListener('change', onScaleChanged)
       resize.disconnect()
       scroller.removeEventListener('scroll', schedule)
       win.cancelAnimationFrame(scheduled)
       win.clearTimeout(editTimer)
       for (const mount of mounts.values()) removePage(mount)
       mounts.clear()
-      measure.root.remove()
-      foreground.root.remove()
+      remote?.destroy()
+      measure?.root.remove()
+      foreground?.root.remove()
       canvas.remove()
     },
   }

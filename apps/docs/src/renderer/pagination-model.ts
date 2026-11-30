@@ -194,7 +194,22 @@ function measurementSpans(nodes: ReturnType<typeof windowElements>, windowEnd: n
   return spans.filter((span) => span.end > span.first + 1)
 }
 
-export async function measureModelFlow(source: ModelFlowSource) {
+export interface MeasuredModelFlow {
+  blocks: BlockBox[]
+  totalHeight: number
+  floats: Array<Omit<FloatBox, 'el'> & { sourcePos: number }>
+  sectBreaks: Set<number>
+}
+
+function finishSpacing(blocks: BlockBox[], firstIsTable: boolean) {
+  foldMeasuredSpacing(blocks, firstIsTable)
+  for (const block of blocks) block.height += block.footnoteExtraPx ?? 0
+}
+
+export async function measureModelFlow(
+  source: ModelFlowSource,
+  checkpoint?: (flow: MeasuredModelFlow, sourceTo: number) => Promise<void>,
+): Promise<MeasuredModelFlow> {
   const blocks: BlockBox[] = []
   const floats: Array<Omit<FloatBox, 'el'> & { sourcePos: number }> = []
   const sectBreaks = new Set<number>()
@@ -203,6 +218,9 @@ export async function measureModelFlow(source: ModelFlowSource) {
   let totalHeight = 0
   let firstIsTable = false
   let firstWindowCapacity = MAX_WINDOW_BLOCKS - 2
+  // Two full windows after the quick prefix, then double the source range.
+  // Thus all cumulative snapshots together copy fewer than twice the document.
+  let nextCheckpoint = 2 * (MAX_WINDOW_BLOCKS - 2)
   try {
     for (let first = 0; first < size;) {
       let end = Math.min(size, first + (first === 0 ? firstWindowCapacity : MAX_WINDOW_BLOCKS - 2))
@@ -318,12 +336,26 @@ export async function measureModelFlow(source: ModelFlowSource) {
         blocks.push(record)
       }
       first = end
+      if (checkpoint && end >= nextCheckpoint && end < size) {
+        nextCheckpoint = end * 2
+        const snapshot = blocks.map((block) => ({ ...block }))
+        finishSpacing(snapshot, firstIsTable)
+        await checkpoint(
+          {
+            blocks: snapshot,
+            totalHeight,
+            floats: floats.map((f) => ({ ...f })),
+            sectBreaks: new Set(sectBreaks),
+          },
+          to,
+        )
+        source.signal.throwIfAborted()
+      }
     }
   } finally {
     source.window.destroy()
   }
-  foldMeasuredSpacing(blocks, firstIsTable)
-  for (const block of blocks) block.height += block.footnoteExtraPx ?? 0
+  finishSpacing(blocks, firstIsTable)
   return { blocks, totalHeight, floats, sectBreaks }
 }
 

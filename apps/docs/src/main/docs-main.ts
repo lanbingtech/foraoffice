@@ -2,6 +2,7 @@
 import { tDocsNative as tMain } from '../shared/native-i18n'
 import { createHash, randomUUID } from 'node:crypto'
 import { handOffBytes } from './byte-handoff'
+import { disposeLayoutRenderer, registerLayoutRenderer } from './layout-renderer'
 import { RecoveryCopies } from '../services/recovery-copies'
 import { archiveOriginal as archiveDocxOriginal } from '../services/original-archive'
 import {
@@ -693,6 +694,7 @@ async function diskChangedExternally(wcId: number, filePath: string): Promise<bo
  * workaround), so the orphan must lose write access and stop its timers — otherwise
  * its 30s recovery loop resurrects content the user already discarded. */
 export function teardownDocsRenderer(contents: WebContents): void {
+  disposeLayoutRenderer(contents)
   teardownZoteroIpc(contents)
   tornDownWcIds.add(contents.id)
   releaseSpellIgnores(contents.id)
@@ -1659,6 +1661,12 @@ export function registerDocsIpc(): void {
     requestDocsClose(event.sender, dialogParent(event)),
   )
   ipcMain.handle('docs:system-locale', () => app.getSystemLocale())
+
+  registerLayoutRenderer(
+    (owner) => openDocByWc.has(owner.id) && !tornDownWcIds.has(owner.id),
+    () => rendererUrl(runtime.rendererUrl, 'docs'),
+    () => join(dirname(runtime.preloadPath), 'layout.js'),
+  )
 
   configureMetricsCache(userDataPath('font-metrics'))
   ipcMain.handle('docs:font-metrics', (_event, family: string) =>
