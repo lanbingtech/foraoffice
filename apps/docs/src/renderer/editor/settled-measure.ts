@@ -67,8 +67,7 @@ function wrapInputs(root: HTMLElement): Set<Element> {
 
 export function independentParagraphEdit(view: EditorView, index: number) {
   const node = view.state.doc.child(index)
-  if (!node.isTextblock || view.composing || Number(getComputedStyle(view.dom).columnCount) > 1)
-    return
+  if (!node.isTextblock || Number(getComputedStyle(view.dom).columnCount) > 1) return
   for (const wrap of wrapInputs(view.dom)) {
     if (wrap.matches(UNBOUNDED_WRAP_SELECTOR)) return
     if (wrap.closest('td, th, .doc-band-host') || wrap.classList.contains('doc-table-float-flow'))

@@ -17,13 +17,14 @@ test('single-paragraph CJK edits preserve unrelated decorations without reading 
         const Text = Node.create({ name: 'text', group: 'inline' });
         const Paragraph = Node.create({
           name: 'paragraph', group: 'block', content: 'inline*',
-          parseHTML: () => [{ tag: 'p' }], renderHTML: () => ['p', 0],
+          addAttributes: () => ({ dropCap: { default: false, renderHTML: a => a.dropCap ? {class: 'has-drop-cap'} : {} } }),
+          parseHTML: () => [{ tag: 'p' }], renderHTML: ({HTMLAttributes}) => ['p', HTMLAttributes, 0],
         });
-        window.measureLocalCjkEdit = (text, { coupled, joined, replaceUnchanged, editPunctuation }) => {
+        window.measureLocalCjkEdit = async (text, { coupled, joined, replaceUnchanged, editPunctuation, ime }) => {
           const root = document.createElement('article');
           root.style.width = '169px';
           document.body.append(root);
-          const paragraph = { type: 'docParagraph', content: [{ type: 'text', text }] };
+          const paragraph = { type: 'docParagraph', attrs: {dropCap: coupled}, content: [{ type: 'text', text }] };
           const editor = new Editor({
             element: root,
             extensions: [Doc, Text, Paragraph.extend({ name: 'docParagraph' }), CjkPunctShrinkExtension],
@@ -36,20 +37,28 @@ test('single-paragraph CJK edits preserve unrelated decorations without reading 
           try {
             editor.storage.cjkPunctShrink.enabled = true;
             editor.storage.cjkPunctShrink.legacyLayout = true;
-            const untouched = root.querySelector('p:nth-child(2)');
             if (joined) editor.view.dom.firstElementChild.classList.add('doc-para-join-head');
-            if (coupled) untouched.classList.add('has-drop-cap');
             document.dispatchEvent(new Event(DOC_CSS_COMMITTED_EVENT));
             const decorations = () => {
               const leading = editor.state.doc.firstChild.nodeSize;
               return cjkPunctShrinkPluginKey.getState(editor.state).find(leading + 1)
                 .map(({ from, to, spec, type }) => [from - leading, to - leading, type.attrs.style, spec.hang]);
             };
-            const previous = decorations();
+
             const leadingDecorations = (set, doc) => set.find(1, doc.firstChild.nodeSize - 1)
               .map(({ from, to, spec, type }) => [from, to, type.attrs.style, spec.hang]);
             let mappedBefore;
             let untouchedReads = 0;
+            let compositionTransactions = 0;
+            if (ime) {
+              editor.on('transaction', ({ transaction }) => {
+                if (editor.view.composing && transaction.docChanged) compositionTransactions++;
+              });
+              editor.view.focus();
+              editor.commands.setTextSelection(3);
+              await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            }
+            const previous = decorations();
             const width = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
             Object.defineProperty(HTMLElement.prototype, 'offsetWidth', { ...width, get() {
               if (this.parentElement === editor.view.dom && this !== editor.view.dom.firstElementChild)
@@ -57,21 +66,26 @@ test('single-paragraph CJK edits preserve unrelated decorations without reading 
               return width.get.call(this);
             } });
             try {
-              const revision = editor.state.tr.insertText('試', 3);
-              if (replaceUnchanged) {
-                const start = revision.doc.firstChild.nodeSize + 1;
-                revision.insertText(text, start, start + text.length);
+              if (ime) {
+                await new Promise(resolve => { window.finishMeasuredIme = resolve; });
+                delete window.finishMeasuredIme;
+              } else {
+                const revision = editor.state.tr.insertText('試', 3);
+                if (replaceUnchanged) {
+                  const start = revision.doc.firstChild.nodeSize + 1;
+                  revision.insertText(text, start, start + text.length);
+                }
+                const mapped = cjkPunctShrinkPluginKey.getState(editor.state).map(revision.mapping, revision.doc);
+                mappedBefore = leadingDecorations(mapped, revision.doc);
+                editor.view.dispatch(revision);
               }
-              const mapped = cjkPunctShrinkPluginKey.getState(editor.state).map(revision.mapping, revision.doc);
-              mappedBefore = leadingDecorations(mapped, revision.doc);
-              editor.view.dispatch(revision);
             } finally {
               Object.defineProperty(HTMLElement.prototype, 'offsetWidth', width);
             }
             const origin = editor.view.dom.firstElementChild.getBoundingClientRect();
-            const caret = editor.view.coordsAtPos(editPunctuation ? 24 : 4);
+            const caret = editor.view.coordsAtPos(ime ? editor.state.selection.head : editPunctuation ? 24 : 4);
             return {
-              untouchedReads, previous, offscreen: decorations(), mappedBefore,
+              untouchedReads, previous, offscreen: decorations(), mappedBefore, compositionTransactions, head: editor.state.selection.head,
               leadingAfter: leadingDecorations(cjkPunctShrinkPluginKey.getState(editor.state), editor.state.doc),
               text: editor.state.doc.firstChild.textContent, caret: [caret.left - origin.left, caret.top - origin.top],
             };
@@ -100,12 +114,13 @@ test('single-paragraph CJK edits preserve unrelated decorations without reading 
       measureLocalCjkEdit: (
         text: string,
         options: {
+          ime?: boolean
           coupled?: boolean
           joined?: boolean
           replaceUnchanged?: boolean
           editPunctuation?: boolean
         },
-      ) => {
+      ) => Promise<{
         untouchedReads: number
         previous: unknown[]
         offscreen: unknown[]
@@ -113,17 +128,63 @@ test('single-paragraph CJK edits preserve unrelated decorations without reading 
         leadingAfter: unknown[]
         text: string
         caret: number[]
-      }
+      }>
     }
-    return [
+    return Promise.all([
       measureLocalCjkEdit(input, {}),
       measureLocalCjkEdit(input, { coupled: true }),
       measureLocalCjkEdit(input, { replaceUnchanged: true }),
       measureLocalCjkEdit(input, { editPunctuation: true }),
       measureLocalCjkEdit(input, { editPunctuation: true, coupled: true }),
       measureLocalCjkEdit(input, { joined: true }),
-    ]
+    ])
   }, text)
+  const session = await page.context().newCDPSession(page)
+  async function typeComposition(coupled: boolean) {
+    const pending = page.evaluate(
+      ({ text, coupled }) =>
+        (
+          window as unknown as {
+            measureLocalCjkEdit(
+              text: string,
+              options: { ime: true; editPunctuation: true; coupled: boolean },
+            ): Promise<{
+              text: string
+              head: number
+              untouchedReads: number
+              compositionTransactions: number
+              previous: unknown[]
+              offscreen: unknown[]
+              leadingAfter: unknown[]
+              caret: number[]
+            }>
+          }
+        ).measureLocalCjkEdit(text, { ime: true, editPunctuation: true, coupled }),
+      { text, coupled },
+    )
+    await page.waitForFunction(() => 'finishMeasuredIme' in window)
+    await session.send('Input.imeSetComposition', {
+      text: 'shi',
+      selectionStart: 3,
+      selectionEnd: 3,
+    })
+    await session.send('Input.insertText', { text: '試' })
+    await page.evaluate(() =>
+      (window as unknown as { finishMeasuredIme(): void }).finishMeasuredIme(),
+    )
+    return pending
+  }
+  const committed = await typeComposition(false)
+  const full = await typeComposition(true)
+  expect(committed.head).toBe(4)
+  expect(committed.text).toBe(text.slice(0, 2) + '試' + text.slice(2))
+  expect(committed.compositionTransactions).toBeGreaterThan(0)
+  expect(committed.caret).toEqual(full.caret)
+  expect(committed.leadingAfter.length).toBeGreaterThan(0)
+  expect(committed.leadingAfter).toEqual(full.leadingAfter)
+  expect(committed.offscreen).toEqual(committed.previous)
+  expect(committed.untouchedReads).toBe(0)
+  expect(full.untouchedReads).toBeGreaterThan(0)
   expect(edits[5]!.untouchedReads).toBeGreaterThan(0)
   expect(edits[0]!.previous.length).toBeGreaterThan(0)
   expect(edits[0]!.untouchedReads).toBe(0)
