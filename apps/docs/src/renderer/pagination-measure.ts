@@ -733,6 +733,8 @@ export function measureBlocks(
       colBreakBefore: leadingColBreak || undefined,
       colBreakAfter: (hasColBreak && !leadingColBreak) || undefined,
       breakForce: (hasBreak && rect.height <= 0) || undefined,
+      sourceKind: el.tagName === 'TABLE' ? 'table' : 'body',
+      ...(plan ? { sourcePos: plan.pos } : {}),
       el,
       ...(breakOnlyLineH !== undefined ? { breakOnlyLineH } : {}),
       ...(idxAttr ? { docxIndex: parseInt(idxAttr, 10) } : {}),

@@ -6,6 +6,7 @@
  * stage by stage; until then the canvas shadows it (`pageCutMismatch`).
  */
 import { BlockIndex } from './pagination-index'
+import { blockSourceKind } from './pagination-types'
 import { formatPageNumber, hfVariantOf, hfVariantReservedPx, type HfVariant } from './pagination-hf'
 import {
   applyLeadSpills,
@@ -324,8 +325,8 @@ export function headingPagesOf(
   const byEl = new Map<HTMLElement, BlockBox>()
   const byIdx = new Map<string, BlockBox>()
   for (const b of blocks) {
-    if (!b.el) continue
-    byEl.set(b.el, b)
+    if (!blockSourceKind(b)) continue
+    if (b.el) byEl.set(b.el, b)
     if (b.docxIndex !== undefined && !byIdx.has(String(b.docxIndex)))
       byIdx.set(String(b.docxIndex), b)
   }
@@ -421,12 +422,14 @@ function leadOf(
   floatSplits: FloatSplitPatch[] | undefined,
 ): PageLead {
   const fsplit = floatSplits?.find((f) => f.cutYs.some((c) => Math.abs(c - y) < 0.5))
-  const fsIdx = fsplit ? index.firstAtTop(fsplit.blockTop, (bb) => !!bb.el && !!bb.floatTable) : -1
+  const fsIdx = fsplit
+    ? index.firstAtTop(fsplit.blockTop, (bb) => !!blockSourceKind(bb) && !!bb.floatTable)
+    : -1
   const fsBlock = fsIdx >= 0 ? blocks[fsIdx] : undefined
   const i = fsBlock ? -1 : index.firstAtTop(y)
-  if (i >= 0 && blocks[i].el) return { block: i, kind: 'block' }
-  const b = fsBlock ?? index.containing(y, (bb) => !!bb.el)
-  if (!b?.el) return { block: -1, kind: 'tail' }
+  if (i >= 0 && blockSourceKind(blocks[i])) return { block: i, kind: 'block' }
+  const b = fsBlock ?? index.containing(y, (bb) => !!blockSourceKind(bb))
+  if (!b) return { block: -1, kind: 'tail' }
   const bi = blocks.indexOf(b)
   const cutOff = y - b.top - (b.spaceBeforePx ?? 0) - (fsBlock ? fsplit!.dyPx : 0)
   const rows = b.tableRows
@@ -455,7 +458,7 @@ export function buildPageCuts(
   const geomOf = (s: number) => geoms[Math.max(0, Math.min(s, geoms.length - 1))]
   const floats: number[][] = slices.map(() => [])
   blocks.forEach((b, i) => {
-    if (b.el && (b.floated || b.floatTable) && slices.length > 0)
+    if ((b.floated || b.floatTable) && blockSourceKind(b) && slices.length > 0)
       floats[pinnedFloatPage(slices, b.top)].push(i)
   })
   let prevNo = 0
