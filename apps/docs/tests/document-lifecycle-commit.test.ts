@@ -6,8 +6,13 @@ import { Editor } from '@tiptap/core'
 import { inlinePictureDrawingXml, parseDocx } from '@genoffice/docx-engine'
 import { buildDocx, TINY_PNG_BASE64 } from '../../../packages/docx-engine/tests/helpers/build-docx'
 import { editorExtensions } from '../src/renderer/editor/extensions'
+import { AuthoredDocument, AuthoredEditor } from '../src/renderer/editor/authored-document'
 import { collectRevisions } from '../src/renderer/editor/revisions'
 import {
+  canOutputDocument,
+  exportHtml,
+  exportImages,
+  exportPdf,
   loadFile,
   newFile,
   saveExplicit,
@@ -213,6 +218,130 @@ it('commits the saved baseline before the save promise resolves', async () => {
   expect(metadata().doc.parsed).not.toBe(before.parsed)
   expect(metadata().hfVariantsDirty).toEqual([])
   expect(metadata().sectionHfEdits).toEqual({})
+})
+
+it('edits, undoes and saves the complete prepared body while the native editor stays empty of its content', async () => {
+  const { ctx, editor, metadata, status } = await fixture()
+  const owner = new AuthoredEditor(editorExtensions)
+  cleanups.push(() => owner.destroy())
+  let documentOwner!: AuthoredDocument
+  const activate = vi.fn()
+  const discard = vi.fn()
+  ctx.prepareBody = ({ source, configure }) => {
+    configure(owner)
+    documentOwner = new AuthoredDocument(owner, owner.schema.nodeFromJSON(source), () => {})
+    return { editor: owner, activate, discard }
+  }
+  const bytes = await buildDocx({
+    bodyXml: ['First', 'Middle', 'Last']
+      .map((text) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`)
+      .join(''),
+  })
+  const result = await loadFile(ctx, {
+    path: '/source.docx',
+    name: 'Source.docx',
+    hash: '',
+    dataUrl: '',
+    data: bytes.slice().buffer as ArrayBuffer,
+    recovered: true,
+  })
+  expect(result, String(status())).toBe('ok')
+  expect(activate).toHaveBeenCalledOnce()
+  expect(discard).not.toHaveBeenCalled()
+  expect(ctx.editor).toBe(owner)
+  expect(ctx.dirtyRef.current).toBe(true)
+  expect(canOutputDocument(ctx)).toBe(true)
+  expect(await exportPdf(ctx)).toBe(false)
+  expect(await exportImages(ctx)).toBe(false)
+  expect(await exportHtml(ctx)).toBe(false)
+  expect(status()).toContain('complete paginated view')
+  expect(editor.getText()).toBe('Old body')
+  expect(owner.getText()).toBe('First\n\nMiddle\n\nLast')
+  documentOwner.dispatch(owner.state.tr.insertText(' edit', owner.state.doc.content.size - 1))
+  expect(documentOwner.read().revision).toBe(1)
+  expect(owner.commands.undo()).toBe(true)
+  expect(owner.state.doc.lastChild?.textContent).toBe('Last')
+  expect(owner.commands.redo()).toBe(true)
+  expect(documentOwner.read().revision).toBe(3)
+  const saved = await saveExplicit(ctx, { path: '/complete.docx', overwrite: true })
+  expect(saved, String(status())).toMatchObject({ ok: true, committed: true })
+  expect(
+    metadata()
+      .doc.parsed.blocks.filter((block) => !block.hidden)
+      .map((block) => block.runs?.map((run) => run.text).join('')),
+  ).toEqual(['First', 'Middle', 'Last edit'])
+  ctx.beforeDocumentReplace = () => editor
+  expect(await newFile(ctx)).toBe(true)
+  expect(ctx.editor).toBe(editor)
+  expect(editor.getText()).toBe('')
+})
+
+it('discards a late prepared owner when a new document supersedes the open', async () => {
+  const { ctx, editor } = await fixture()
+  const bytes = await buildDocx({ bodyXml: '<w:p><w:r><w:t>Stale</w:t></w:r></w:p>' })
+  let prepared!: () => void
+  let release!: () => void
+  const started = new Promise<void>((resolve) => {
+    prepared = resolve
+  })
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let signal!: AbortSignal
+  const activate = vi.fn()
+  const discard = vi.fn()
+  ctx.prepareBody = async (input) => {
+    signal = input.signal
+    prepared()
+    await held
+    return { editor, activate, discard }
+  }
+  const opening = loadFile(ctx, {
+    path: '/stale.docx',
+    name: 'Stale.docx',
+    hash: '',
+    dataUrl: '',
+    data: bytes.slice().buffer as ArrayBuffer,
+  })
+  await started
+  try {
+    expect(await newFile(ctx)).toBe(true)
+    expect(signal.aborted).toBe(true)
+  } finally {
+    release()
+  }
+  expect(await opening).toBe('superseded')
+  expect(activate).not.toHaveBeenCalled()
+  expect(discard).toHaveBeenCalledOnce()
+  expect(editor.getText()).toBe('')
+})
+
+it('keeps the previous document available when the new owner cannot activate', async () => {
+  const { ctx, editor, metadata } = await fixture()
+  const previous = metadata().doc
+  const candidate = new AuthoredEditor(editorExtensions)
+  const discard = vi.fn(() => candidate.destroy())
+  ctx.prepareBody = () => ({
+    editor: candidate,
+    discard,
+    activate() {
+      throw new Error('layout initialization failed')
+    },
+  })
+  const bytes = await buildDocx({ bodyXml: '<w:p/>' })
+  expect(
+    await loadFile(ctx, {
+      path: '/rejected.docx',
+      name: 'Rejected.docx',
+      hash: '',
+      dataUrl: '',
+      data: bytes.slice().buffer as ArrayBuffer,
+    }),
+  ).toBe('failed')
+  expect(discard).toHaveBeenCalledOnce()
+  expect(ctx.editor).toBe(editor)
+  expect(metadata().doc).toBe(previous)
+  expect(editor.getText()).toBe('Old body')
 })
 
 it('keeps immediate media references current across completed saves', async () => {

@@ -314,31 +314,32 @@ export function hoistWindow(
   return null
 }
 
-/** page number of each heading element: its block by element identity, else
- *  by data-idx (a pagination pass can restamp the node, like the caret-page
- *  lookup); a heading with no block counts as a miss and takes the first page */
+/** Source positions identify retained headings across view windows. Native
+ * headings use their current element or the imported index after a restamp. */
 export function headingPagesOf(
   blocks: readonly BlockBox[],
   cuts: readonly PageCut[],
-  headings: ReadonlyArray<HTMLElement | null>,
-): { pages: number[]; misses: number } {
+  headings: ReadonlyArray<HTMLElement | number | null>,
+): { pages: Array<number | undefined>; misses: number } {
   const byEl = new Map<HTMLElement, BlockBox>()
+  const byPos = new Map<number, BlockBox>()
   const byIdx = new Map<string, BlockBox>()
   for (const b of blocks) {
     if (!blockSourceKind(b)) continue
     if (b.el) byEl.set(b.el, b)
+    if (b.sourcePos !== undefined) byPos.set(b.sourcePos, b)
     if (b.docxIndex !== undefined && !byIdx.has(String(b.docxIndex)))
       byIdx.set(String(b.docxIndex), b)
   }
   let misses = 0
-  const pages = headings.map((el) => {
-    const idx = el?.dataset.idx
-    const block = el
-      ? (byEl.get(el) ?? (idx !== undefined ? byIdx.get(idx) : undefined))
-      : undefined
-    if (!block) {
+  const pages = headings.map((heading) => {
+    const block =
+      typeof heading === 'number'
+        ? byPos.get(heading)
+        : heading && (byEl.get(heading) ?? byIdx.get(heading.dataset.idx ?? ''))
+    if (!block || !cuts.length) {
       misses++
-      return cuts[0].pageNo
+      return undefined
     }
     const i = pageOfY(cuts as PageCut[], block.top)
     return cuts[Math.min(Math.max(i, 0), cuts.length - 1)].pageNo

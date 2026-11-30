@@ -142,8 +142,9 @@ describe('model measurement window', () => {
       const { view } = window.render(1, 2)
       expect(view.dom.querySelector('p.center .marked')?.textContent).toBe('middle')
       expect(view.dom.textContent).toBe('[middle]')
-      window.render(0, 1)
-      expect(view.dom.textContent).toBe('leftoutside-left')
+      const next = window.render(0, 1)
+      expect(next.view.dom.textContent).toBe('leftoutside-left')
+      expect(view.isDestroyed).toBe(true)
       expect(decorations).toHaveBeenCalledTimes(1)
       expect(pluginView).not.toHaveBeenCalled()
     } finally {

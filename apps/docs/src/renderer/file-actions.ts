@@ -12,6 +12,8 @@ import type { DocsHostedIdentity } from '../shared/document-host'
  */
 import type { Editor } from '@tiptap/core'
 import { commentEndpoints } from './editor/comment-endpoints'
+import { mountedDocumentPresentation, setBodyLanguage } from './editor/document-presentation'
+import { AuthoredEditor } from './editor/authored-document'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { history } from '@tiptap/pm/history'
 import { modelTextOf, type RedactableNode } from './ai/redact-view'
@@ -137,9 +139,21 @@ export type PendingPdfExport = {
   closePreview: boolean
 }
 
-/** The App state the file actions need; built fresh per call. */
+/** Complete incoming model with a prepared foreground editing surface. */
+export interface PreparedBody {
+  editor: Editor
+  activate(): void
+  discard(): void
+}
+
 export interface FileActionContext {
-  beforeDocumentReplace?(): void
+  beforeDocumentReplace?(prepared?: boolean): Editor | void
+  prepareBody?(input: {
+    source: PmNode
+    parsed: ParsedDocFull
+    signal: AbortSignal
+    configure(editor: Editor): void
+  }): PreparedBody | null | Promise<PreparedBody | null>
   /** Publish a replacement or saved baseline and its authored stores before lifecycle completion. */
   commitDocumentState?(operation: () => void): void
   editor: Editor | null
@@ -466,7 +480,6 @@ export function restoreMarksAfterDocRewrite(editor: Editor, snapshot: string | n
 /** doc-level layout inputs living outside CSS: default tab grid + hyphenation lang */
 function applyDocLayoutSettings(editor: Editor, parsed: ParsedDocFull): void {
   editor.storage.balancedSpacing.enabled = parsed.balanceDbcsSpacing === true
-  setNoteNumFmts({ footnote: parsed.footnoteProps, endnote: parsed.endnoteProps })
   editor.storage.tabStops.defaultTabStopTwips = parsed.defaultTabStopTwips ?? null
   editor.storage.listNumbering.defaultTabTwips = parsed.defaultTabStopTwips ?? 720
   editor.storage.listNumbering.indentNotTabStop = parsed.indentNotNumberingTabStop === true
@@ -476,20 +489,31 @@ function applyDocLayoutSettings(editor: Editor, parsed: ParsedDocFull): void {
   // Word stretches a justified line that ends in a line break (w:br / w:cr)
   // unless the document opts out with doNotExpandShiftReturn
   editor.storage.justifyShrink.expandBreakLines = parsed.doNotExpandShiftReturn !== true
-  setAdditiveParagraphSpacing(parsed.doNotUseHTMLParagraphAutoSpacing === true)
   editor.storage.cjkPunctShrink.enabled = parsed.compressPunctuation === true
   editor.storage.cjkPunctShrink.hangPunct = parsed.compressPunctuation !== true
   editor.storage.cjkPunctShrink.legacyLayout = (parsed.compatibilityMode ?? 0) < 15
   editor.storage.cjkPunctShrink.docEastAsiaLang = parsed.docDefaults?.eastAsiaLang ?? null
+  // Chromium only hyphenates under an explicit lang (the app shell is zh-CN);
+  // scoped to autoHyphenation docs so CJK font fallback is untouched elsewhere
+  const lang = parsed.autoHyphenation ? parsed.docDefaults?.lang : undefined
+  setBodyLanguage(editor, lang)
+}
+
+/** Renderer-wide state switches only when the new document is committed. */
+function applyDocumentGlobals(editor: Editor, parsed: ParsedDocFull): void {
+  setNoteNumFmts({ footnote: parsed.footnoteProps, endnote: parsed.endnoteProps })
+  setAdditiveParagraphSpacing(parsed.doNotUseHTMLParagraphAutoSpacing === true)
   const textCtx = documentTextContext(parsed)
   setBalancedSpaceWidening(textCtx.balancedSpaces)
   setLatinViaEastAsiaSlot(textCtx.latinViaEaSlot, textCtx.bodyEaSlot)
   setStaticAsciiResolver(() => editor.storage.listNumbering)
-  // Chromium only hyphenates under an explicit lang (the app shell is zh-CN);
-  // scoped to autoHyphenation docs so CJK font fallback is untouched elsewhere
-  const lang = parsed.autoHyphenation ? parsed.docDefaults?.lang : undefined
-  if (lang) editor.view.dom.setAttribute('lang', lang)
-  else editor.view.dom.removeAttribute('lang')
+}
+
+function configureImportedEditor(editor: Editor, parsed: ParsedDocFull): void {
+  editor.storage.listNumbering.styles = parsed.styles
+  editor.storage.listNumbering.docDefaults = parsed.docDefaults
+  editor.storage.listNumbering.defs = parsed.numbering
+  applyDocLayoutSettings(editor, parsed)
 }
 
 /**
@@ -556,11 +580,13 @@ function focusDocumentStart(editor: Editor): void {
     if (editor.isDestroyed) return
     const active = document.activeElement
     if (active && active !== document.body) return
-    const dom = editor.view.dom as HTMLElement
+    const body = mountedDocumentPresentation(editor)
+    const dom = body?.dom ?? ('dom' in editor.view ? editor.view.dom : undefined)
     // behind the opening screen the editor is display:none and DOM focus
     // silently drops — wait for it to be laid out, then focus once
-    if (dom.isConnected && dom.offsetParent !== null) {
-      editor.commands.focus('start', { scrollIntoView: false })
+    if (dom?.isConnected && dom.offsetParent !== null) {
+      if (body) body.focus()
+      else editor.commands.focus('start', { scrollIntoView: false })
       if (document.activeElement !== document.body) return
     }
     if (performance.now() - startedAt < 10_000) requestAnimationFrame(attempt)
@@ -570,6 +596,7 @@ function focusDocumentStart(editor: Editor): void {
 
 /** bumped when a document replacement starts; a slower one still parsing must not land */
 let openGeneration = 0
+let preparingBody: AbortController | undefined
 
 function commitDocumentState(ctx: FileActionContext, operation: () => void): void {
   if (ctx.commitDocumentState) ctx.commitDocumentState(operation)
@@ -581,16 +608,17 @@ export async function loadFile(
   result: OpenDocxResult,
 ): Promise<LoadFileOutcome> {
   if (!result || !ctx.editor || ctx.editor.isDestroyed) return 'canceled'
+  preparingBody?.abort()
+  const generation = ++openGeneration
   if ('needsPassword' in result) {
     ctx.promptDocxPassword({ path: result.path, name: result.name })
     return 'password'
   }
-  const generation = ++openGeneration
+  let preparation: AbortController | undefined
+  let body: PreparedBody | null = null
   const openingHost = getDocsDocumentHost()
-  const currentOpen = () =>
-    generation === openGeneration &&
-    !ctx.editor!.isDestroyed &&
-    openingHost === getDocsDocumentHost()
+  const currentIntent = () => generation === openGeneration && openingHost === getDocsDocumentHost()
+  const currentOpen = () => currentIntent() && !ctx.editor!.isDestroyed
   try {
     const bytes = result.data
       ? new Uint8Array(result.data)
@@ -624,17 +652,60 @@ export async function loadFile(
     await prefetchFaces(collectDocFonts(parsed))
     await loadBundledStandIns(collectDocFonts(parsed))
     if (!currentOpen()) return 'superseded'
-    ctx.beforeDocumentReplace?.()
-    if (!currentOpen()) return 'superseded'
+    let source: PmNode | undefined
+    if (
+      ctx.prepareBody &&
+      tier !== 'readOnly' &&
+      !result.hosted?.readOnly &&
+      !parsed.protection?.enforced &&
+      !parsed.writeProtection?.hash
+    ) {
+      source = blocksToPmDoc(parsed.blocks, readSections(parsed), pmDocOptions(parsed))
+      preparation = new AbortController()
+      preparingBody = preparation
+      const originalEditor = ctx.editor
+      const cancel = () => preparation?.abort()
+      originalEditor.on('destroy', cancel)
+      try {
+        body = await ctx.prepareBody({
+          source,
+          parsed,
+          signal: preparation.signal,
+          configure: (owner) => configureImportedEditor(owner, parsed),
+        })
+      } finally {
+        originalEditor.off('destroy', cancel)
+      }
+      if (!currentOpen() || preparation.signal.aborted) return 'superseded'
+      if (body?.editor.isDestroyed) {
+        body.discard()
+        body = null
+      }
+    }
+    const native = ctx.beforeDocumentReplace?.(!!body)
+    if (!currentIntent() || (body?.editor ?? native ?? ctx.editor!).isDestroyed) return 'superseded'
     commitDocumentState(ctx, () => {
-      ctx.editor!.storage.listNumbering.styles = parsed.styles
-      ctx.editor!.storage.listNumbering.docDefaults = parsed.docDefaults
-      ctx.editor!.storage.listNumbering.defs = parsed.numbering
-      applyDocLayoutSettings(ctx.editor!, parsed)
-      setContentPhased(
-        phasedHostFor(ctx),
-        blocksToPmDoc(parsed.blocks, readSections(parsed), pmDocOptions(parsed)),
-      )
+      const incoming = body?.editor ?? native ?? ctx.editor!
+      configureImportedEditor(incoming, parsed)
+      applyDocumentGlobals(incoming, parsed)
+      if (body) {
+        try {
+          body.activate()
+        } catch (error) {
+          if (ctx.doc && ctx.editor) applyDocumentGlobals(ctx.editor, ctx.doc.parsed)
+          throw error
+        }
+        cancelPhasedContent()
+        body = null
+        ctx.setDocLoading(false)
+        ctx.editor = incoming
+      } else {
+        ctx.editor = incoming
+        setContentPhased(
+          phasedHostFor(ctx),
+          source ?? blocksToPmDoc(parsed.blocks, readSections(parsed), pmDocOptions(parsed)),
+        )
+      }
       commentEndpoints(ctx.editor!.view, parsed.blocks)
       resetEditorHistory(ctx.editor!)
       if (tier !== 'readOnly') focusDocumentStart(ctx.editor!)
@@ -746,11 +817,14 @@ export async function loadFile(
     void getDocsHost().getRecentFiles().then(ctx.setRecent)
     return 'ok'
   } catch (err) {
-    if (generation !== openGeneration) return 'superseded'
+    if (!currentIntent() || preparation?.signal.aborted) return 'superseded'
     // visible failure: the status-bar line alone is easy to miss under the start screen
     ctx.setStatus(t('appOpenFailed', { error: String(err) }))
     showToast(t('appOpenFailed', { error: String(err) }), 'error')
     return 'failed'
+  } finally {
+    if (preparingBody === preparation) preparingBody = undefined
+    body?.discard()
   }
 }
 
@@ -772,6 +846,7 @@ async function blankDocxBytes(): Promise<Uint8Array> {
 /** new document from the built-in blank template (AI can then generate into it) */
 export async function newFile(ctx: FileActionContext): Promise<boolean | undefined> {
   if (!ctx.editor || ctx.editor.isDestroyed) return
+  preparingBody?.abort()
   const generation = ++openGeneration
   const host = getDocsDocumentHost()
   const currentNew = () =>
@@ -801,13 +876,12 @@ export async function newFile(ctx: FileActionContext): Promise<boolean | undefin
     if (!currentNew()) return
     // a tail still streaming for the previous document must never land in this one
     cancelPhasedContent()
-    ctx.beforeDocumentReplace?.()
+    const native = ctx.beforeDocumentReplace?.()
+    if (native) ctx.editor = native
     if (!currentNew()) return
     commitDocumentState(ctx, () => {
-      ctx.editor!.storage.listNumbering.styles = parsed.styles
-      ctx.editor!.storage.listNumbering.docDefaults = parsed.docDefaults
-      ctx.editor!.storage.listNumbering.defs = parsed.numbering
-      applyDocLayoutSettings(ctx.editor!, parsed)
+      configureImportedEditor(ctx.editor!, parsed)
+      applyDocumentGlobals(ctx.editor!, parsed)
       ctx.editor!.commands.setContent(
         blocksToPmDoc(parsed.blocks, readSections(parsed), pmDocOptions(parsed)) as never,
       )
@@ -1595,10 +1669,8 @@ async function saveOnce(
       // Reload from saved bytes so docxIndex anchors point at the new file.
       setLazyMediaHashes(reparsed.extras.lazyMediaHashes)
       setDocFontTable(reparsed.fontTable)
-      editor.storage.listNumbering.styles = reparsed.styles
-      editor.storage.listNumbering.docDefaults = reparsed.docDefaults
-      editor.storage.listNumbering.defs = reparsed.numbering
-      applyDocLayoutSettings(editor, reparsed)
+      configureImportedEditor(editor, reparsed)
+      applyDocumentGlobals(editor, reparsed)
       const rebasedPm = blocksToPmDoc(
         reparsed.blocks,
         readSections(reparsed),
@@ -1750,7 +1822,7 @@ async function saveOnce(
  * preview is mounted (visually hidden behind the dialog) as its print source.
  */
 export function printDoc(ctx: FileActionContext): void {
-  if (!ctx.doc || !canOutputDocument(ctx)) return
+  if (!ctx.doc || !canOutputDocument(ctx, 'appPrintFailed')) return
   // the print sheet prints the live preview pages: needs the whole document mounted
   if (isPhasedContentPending()) {
     void waitForFullContent().then(() => printDoc(ctx))
@@ -1850,7 +1922,15 @@ function deferExportToPreview(ctx: FileActionContext, outPath?: string): Promise
 // in the meantime, and the resume call claims (clears) it before re-entering.
 let printJobActive = false
 
-export function canOutputDocument(ctx: FileActionContext): boolean {
+export function canOutputDocument(
+  ctx: FileActionContext,
+  viewOutput?:
+    'appExportPdfFailed' | 'appExportHtmlFailed' | 'appExportImagesFailed' | 'appPrintFailed',
+): boolean {
+  if (viewOutput && ctx.editor instanceof AuthoredEditor) {
+    ctx.setStatus(t(viewOutput, { error: 'This output requires the complete paginated view' }))
+    return false
+  }
   if (!ctx.editor || !hasActiveDocumentDraft(ctx.editor)) return true
   ctx.setStatus(t('appDocumentDraftPending'))
   return false
@@ -1859,7 +1939,7 @@ export function canOutputDocument(ctx: FileActionContext): boolean {
 /** Resolves true only when a PDF was written to disk. */
 export async function exportPdf(ctx: FileActionContext, outPath?: string): Promise<boolean> {
   const { doc } = ctx
-  if (!doc || !canOutputDocument(ctx)) return false
+  if (!doc || !canOutputDocument(ctx, 'appExportPdfFailed')) return false
   await waitForFullContent()
   if (!canOutputDocument(ctx)) return false
   if (printJobActive || ctx.pendingMixedExportRef.current) {
@@ -1954,7 +2034,7 @@ const IMAGE_EXPORT_DPI = 192
     the picked folder. Resolves true only when every page was written. */
 export async function exportImages(ctx: FileActionContext): Promise<boolean> {
   const { doc } = ctx
-  if (!doc || !canOutputDocument(ctx)) return false
+  if (!doc || !canOutputDocument(ctx, 'appExportImagesFailed')) return false
   const target = await getDocsHost().pickExportImagesTarget()
   if (!target) return false
   ctx.setStatus(t('appExportingImages'))
@@ -2032,7 +2112,7 @@ export async function exportImages(ctx: FileActionContext): Promise<boolean> {
 /** Resolves true only when an HTML file was written to disk. */
 export async function exportHtml(ctx: FileActionContext, outPath?: string): Promise<boolean> {
   const { doc, editor } = ctx
-  if (!doc || !editor || !canOutputDocument(ctx)) return false
+  if (!doc || !editor || !canOutputDocument(ctx, 'appExportHtmlFailed')) return false
   await waitForFullContent()
   if (!canOutputDocument(ctx)) return false
   ctx.setStatus(t('appExportingHtml'))

@@ -3,6 +3,7 @@ import { buildPageCuts, type PageCutOptions } from './pagination-cuts'
 import { documentFlowExtent } from './pagination-flow'
 import { MAX_FOLLOW_UP_PASSES } from './pagination-loop'
 import { measureModelFlow, sliceModelFlow, type ModelFlowSource } from './pagination-model'
+import { remeasureModelParagraph, type ModelLayoutSeed } from './pagination-model-edit'
 import {
   changedRowFillTables,
   modelRowFills,
@@ -25,9 +26,20 @@ export interface ModelPageSettings {
 /** Each publication belongs to the immutable model and page settings supplied
  * by the caller. Row fill targets are keyed by source position across passes:
  * page coordinates of all later tables may shift after any fill. */
-export async function paginateModelDocument(source: ModelFlowSource, settings: ModelPageSettings) {
+export async function paginateModelDocument(
+  source: ModelFlowSource,
+  settings: ModelPageSettings,
+  reuse?: { previous?: ModelLayoutSeed; remember(seed: ModelLayoutSeed): void },
+) {
   let previousFills: ModelRowFills = source.rowFills ?? new Map()
-  let flow = await measureModelFlow(source)
+  const canRetain = reuse && !previousFills.size
+  const natural =
+    (canRetain && reuse.previous
+      ? await remeasureModelParagraph(source, reuse.previous)
+      : undefined) ?? (await measureModelFlow(source))
+  // The solver attaches capacity-specific samples and section attribution.
+  // Keep those mutable fields out of the unsliced seed for the next revision.
+  let flow = canRetain ? { ...natural, blocks: natural.blocks.map((b) => ({ ...b })) } : natural
   if (settings.sections.length) assignSections(flow.blocks, settings.sections)
   for (let pass = 0; pass <= MAX_FOLLOW_UP_PASSES; pass++) {
     const blocks = flow.blocks.slice()
@@ -66,6 +78,7 @@ export async function paginateModelDocument(source: ModelFlowSource, settings: M
     source.signal.throwIfAborted()
     if (next === flow) {
       if (out.iterationsCapped) throw new Error('Page line sampling did not converge')
+      if (canRetain) reuse.remember({ document: source.doc, flow: natural })
       return {
         document: source.doc,
         blocks,

@@ -319,7 +319,18 @@ describe('headingPagesOf', () => {
     restamped.dataset.idx = '7'
     const stray = document.createElement('p')
     expect(headingPagesOf(blocks, cuts, [h1.el!, restamped])).toEqual({ pages: [1, 2], misses: 0 })
-    expect(headingPagesOf(blocks, cuts, [stray, null])).toEqual({ pages: [1, 1], misses: 2 })
+    expect(headingPagesOf(blocks, cuts, [stray, null])).toEqual({
+      pages: [undefined, undefined],
+      misses: 2,
+    })
+    const retained = blocks.map((block, i) => ({
+      ...retainBlockGeometry(block),
+      sourcePos: i * 10,
+    }))
+    expect(headingPagesOf(retained, cuts, [0, 20, 71])).toEqual({
+      pages: [1, 2, undefined],
+      misses: 1,
+    })
   })
 })
 

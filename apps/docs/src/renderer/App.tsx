@@ -34,7 +34,13 @@ import { EditorContent, useEditor } from '@tiptap/react'
 import type { Editor } from '@tiptap/core'
 import { handleDocsControl, type ControlRequest } from './control'
 import { DOMParser as PmDOMParser, type Mark as PmMark, Slice as PmSlice } from '@tiptap/pm/model'
-import { NodeSelection, TextSelection, type Command, type Transaction } from '@tiptap/pm/state'
+import {
+  EditorState,
+  NodeSelection,
+  TextSelection,
+  type Command,
+  type Transaction,
+} from '@tiptap/pm/state'
 import {
   Dropdown,
   ImageViewer,
@@ -48,6 +54,13 @@ import { setFieldInstr, toggleAllFieldCodes, type FieldRange } from './editor/fi
 import { linkTarget } from './editor/link-actions'
 import { FieldDialog } from './components/FieldDialog'
 import { DocumentCanvas } from './components/DocumentCanvas'
+import { locatePageLead } from './editor/page-lead-anchor'
+import { AuthoredDocument, AuthoredEditor } from './editor/authored-document'
+import { createModelMeasureWindow } from './editor/model-measure-window'
+import { createModelMeasurePreparation } from './editor/model-measure-presentation'
+import { modelPageStories } from './editor/model-viewport-stories'
+import { startModelViewport } from './editor/model-viewport-session'
+import type { ModelPageSettings } from './pagination-model-layout'
 import { markdownPasteHtml } from './editor/markdown-paste'
 import { pasteTextSlice, singleCellPasteText } from './editor/paste-text'
 import {
@@ -170,6 +183,7 @@ import type { NoteKind } from './note-format'
 import { PaginationPreview } from './components/PaginationPreview'
 import { imageParaPaginationMeta, paraPaginationMeta, tableWidowOff } from './editor/para-flags'
 import {
+  buildBlockPlan,
   comparePlanToBlocks,
   planByElement,
   planDiffHistogram,
@@ -181,18 +195,14 @@ import { PrintDialog } from './components/PrintDialog'
 import {
   hfVariantOf,
   hfVariantReservedPx,
-  appendEndnotesBlock,
-  appendFloatSpillBlock,
   assignSections,
   bumpLineSampleFontEpoch,
   carryStreamedSamples,
   endnotesAnchorY,
   createLineRectsCache,
   anchorElement,
-  lineStartAnchor,
   liveSectionsForDocument,
   sourceSectionIndex,
-  nextLineAnchor,
   measureBlocks,
   alignJoinedParagraphs,
   docGridPitchPt,
@@ -251,6 +261,7 @@ import {
   formatPageNumber,
   sectionPageCounts,
   visiblePageCount,
+  sliceStartsVisiblePage,
   type SectionGeom,
   type SectionHfHeights,
   isResumePage,
@@ -343,7 +354,8 @@ import {
   trackChangesOptionsState,
   type TrackChangesOptions,
 } from './editor/track-changes-options'
-import type { PageLayout } from './editor/goto'
+import { physicalPagePositions, type PageLayout } from './editor/goto'
+import { documentFlowExtent } from './pagination-flow'
 import { Ribbon, type ConvertFormat } from './components/Ribbon'
 import {
   AdjustListIndentsDialog,
@@ -630,32 +642,6 @@ const EMPTY_BLOCKS: Block[] = []
 // state updates reuse the last result instead of re-walking the whole document
 const wordCountOfDoc = cachedByDoc((d) => countWords(documentTextForWordCount(d)))
 const revisionsOfDoc = cachedByDoc((d) => collectRevisions(d))
-
-/**
- * Document position of a measured line-start DOM anchor. posAtDOM works from the DOM
- * tree, unlike posAtCoords whose viewport hit-testing returns degenerate positions for
- * lines scrolled off-screen (which misplaced page-break markers into table bodies,
- * inflating the canvas table by a phantom anonymous row and skewing pagination).
- */
-function posFromAnchor(view: Editor['view'], anchor: LineAnchor): number | undefined {
-  try {
-    // element anchors (picture-only lines): address the position before the
-    // element via its parent + child index (offset semantics inside an atom
-    // leaf's own DOM are undefined)
-    const pos =
-      anchor.node instanceof Element
-        ? anchor.node.parentNode
-          ? view.posAtDOM(
-              anchor.node.parentNode,
-              Array.prototype.indexOf.call(anchor.node.parentNode.childNodes, anchor.node),
-            )
-          : -1
-        : view.posAtDOM(anchor.node, anchor.charOffset)
-    return pos >= 0 ? pos : undefined
-  } catch {
-    return undefined
-  }
-}
 
 /** Clean pasted Word/web HTML: mso conditional comments, <o:p>, and unwrapping <li><p>x</p></li>;
  *  foreign fragments also get block-level font/size/color pushed down onto
@@ -1357,7 +1343,18 @@ export function App({
 
   const editorRef = useRef<Editor | null>(null)
   const zoteroControllerRef = useRef<ZoteroDocumentController | null>(null)
-  const editor = useEditor({
+  const [modelOwner, setModelOwner] = useState<AuthoredDocument | null>(null)
+  const [modelPending, setModelPending] = useState(false)
+  const [modelViewportEnabled] = useState(() => {
+    try {
+      return window.sessionStorage.getItem('foraoffice.docs.modelViewport') === '1'
+    } catch {
+      return false
+    }
+  })
+  const modelSession = useRef<ReturnType<typeof startModelViewport> | null>(null)
+  const modelHost = useRef<HTMLDivElement>(null)
+  const nativeEditor = useEditor({
     extensions: editorExtensions,
     content: { type: 'doc', content: [{ type: 'docParagraph' }] },
     editorProps: {
@@ -1610,6 +1607,8 @@ export function App({
       forceRender()
     },
   })
+  const editor = modelOwner?.editor ?? nativeEditor
+  useEffect(() => () => modelOwner?.destroy(), [modelOwner])
   useEffect(() => {
     saveTrackChangesOptions(tcOptions)
     trackChangesOptionsState.current = tcOptions
@@ -2262,7 +2261,7 @@ export function App({
 
   // Split pane: keep the read-only bottom copy in sync with the editor (debounced)
   useEffect(() => {
-    if (!splitView || !editor) return
+    if (!splitView || !editor || modelOwner) return
     const sync = () => setSplitHtml(scriptFontHtml(editor.getHTML()))
     sync()
     let timer = 0
@@ -2275,7 +2274,7 @@ export function App({
       window.clearTimeout(timer)
       editor.off('update', onUpdate)
     }
-  }, [splitView, editor])
+  }, [splitView, editor, modelOwner])
 
   // Mixed-paper menu export: after the preview mounts and renders, the merge export resumes automatically
   const pendingMixedExportRef = useRef<PendingPdfExport | false>(false)
@@ -2298,6 +2297,52 @@ export function App({
   )
   fileCtxRef.current = {
     commitDocumentState: (operation) => flushSync(operation),
+    prepareBody:
+      modelViewportEnabled && nativeEditor
+        ? ({ source, configure, signal }) => {
+            signal.throwIfAborted()
+            const owner = new AuthoredEditor(editorExtensions)
+            try {
+              configure(owner)
+              owner.setOptions({ editorProps: nativeEditor.options.editorProps })
+              const sourceDocument = owner.schema.nodeFromJSON(source)
+              owner.on('update', nativeEditor.options.onUpdate)
+              owner.on('focus', nativeEditor.options.onFocus)
+              owner.on('selectionUpdate', nativeEditor.options.onSelectionUpdate)
+              return {
+                editor: owner,
+                activate: () => {
+                  // Layout plugins derive their initial decorations from this
+                  // document's committed typography and spacing settings.
+                  const body = new AuthoredDocument(owner, sourceDocument, (accepted) => {
+                    if (accepted.some((tr) => tr.docChanged)) {
+                      pageLayoutRef.current = null
+                      setModelPending(true)
+                    }
+                    modelSession.current?.refresh(accepted)
+                  })
+                  if (!modelOwner) {
+                    // React detaches the old EditorContent. Retain a blank
+                    // native editor for New and for files using that surface.
+                    nativeEditor.view.updateState(
+                      EditorState.create({
+                        schema: nativeEditor.schema,
+                        plugins: nativeEditor.state.plugins,
+                      }),
+                    )
+                  }
+                  setModelPending(true)
+                  setPageInfo({ current: 1, total: 1 })
+                  setModelOwner(body)
+                },
+                discard: () => owner.destroy(),
+              }
+            } catch (error) {
+              owner.destroy()
+              throw error
+            }
+          }
+        : undefined,
     editor,
     doc,
     dirtyRef,
@@ -3191,17 +3236,19 @@ export function App({
   )
   const exportImages = useCallback(() => exportImagesImpl(fileCtxRef.current), [])
   const printDoc = useCallback(() => printDocImpl(fileCtxRef.current), [])
+  const showPreview = useCallback(() => {
+    if (canOutputDocument(fileCtxRef.current, 'appPrintFailed')) setShowPagePreview(true)
+  }, [])
 
   // for real-device verification: trigger export directly via CDP (same as __pageDebug)
   useEffect(() => {
     ;(window as unknown as Record<string, unknown>).__exportPdf = exportPdf
     ;(window as unknown as Record<string, unknown>).__exportImages = exportImages
-    ;(window as unknown as Record<string, unknown>).__openPagePreview = () =>
-      setShowPagePreview(true)
+    ;(window as unknown as Record<string, unknown>).__openPagePreview = showPreview
     ;(window as unknown as Record<string, unknown>).__setRevisionDisplay = (
       mode: RevisionDisplayMode,
     ) => setRevisionDisplay(mode)
-  }, [exportPdf, exportImages])
+  }, [exportPdf, exportImages, showPreview])
 
   // Headless export mode (--headless-export): this renderer lives in a hidden
   // window whose only job is to run the File menu's PDF or HTML export against
@@ -4087,27 +4134,194 @@ export function App({
     [colMode, viewMode],
   )
 
+  useLayoutEffect(() => {
+    const host = modelHost.current
+    const scroller = scrollContainerRef.current
+    if (!modelOwner || !host || !scroller || !doc || !section || !planProps) return
+    const hfHeights = hfSections.length ? hfHeightsOf(hfSections) : [singleHfPx]
+    const geoms = hfSections.length
+      ? colGeomsFor(sectionGeoms(hfSections, hfHeights, evenOddHf))
+      : [
+          {
+            contentHeight: twipsToPx(section.pageHeight) - effTopSingle - effBottomSingle,
+            forceBreak: false,
+            ...singleVariantGeom,
+          },
+        ]
+    const last = hfSections.at(-1)?.settings ?? section
+    const settings: ModelPageSettings = {
+      sections: hfSections,
+      geoms,
+      hfHeights,
+      endnotes: endnoteItems,
+      noteSeparatorHeight: FOOTNOTE_SEPARATOR_H,
+      bottomOverhang: geoms.at(-1)?.marginBottomPx ?? twipsToPx(last.marginBottom),
+      cuts: {
+        evenOddHf,
+        titlePgOf: (i) => (hfSections.length > 1 ? hfSections[i]?.titlePg : titlePg),
+        pageNumberFmtOf: (i) => hfSections[i]?.pageNumberFmt,
+      },
+    }
+    let frames: readonly { top: number; height: number }[] = []
+    const locate = () => {
+      if (!frames.length) return
+      const scale = host.getBoundingClientRect().width / host.offsetWidth || 1
+      const y = (scroller.getBoundingClientRect().top - host.getBoundingClientRect().top) / scale
+      let first = 0
+      let end = frames.length
+      while (first < end) {
+        const mid = (first + end) >>> 1
+        if (frames[mid].top + frames[mid].height <= y) first = mid + 1
+        else end = mid
+      }
+      const current = Math.min(frames.length, first + 1)
+      setPageInfo((prev) =>
+        prev.current === current && prev.total === frames.length
+          ? prev
+          : { current, total: frames.length },
+      )
+    }
+    const session = startModelViewport({
+      paintPaper: (page, cut, total, sectionPages) =>
+        modelPageStories({
+          page,
+          cut,
+          total,
+          sectionPages,
+          sections: hfSections,
+          mirrorMargins,
+          legacyBands,
+          resolve: hfResolveAt,
+          watermarkDirty,
+          pendingWatermark: pendingWatermarkImage,
+        }),
+      owner: modelOwner,
+      host,
+      scroller,
+      fallback: section,
+      mirrorMargins,
+      settings: () => settings,
+      source: (state, measureHost, signal) => {
+        const plans = buildBlockPlan(state.doc, planProps, floatShiftsOf(state))
+        const editor = modelOwner.editor
+        const lang = doc.parsed.autoHyphenation && doc.parsed.docDefaults?.lang
+        const window = createModelMeasureWindow(measureHost, state, {
+          attributes: { class: 'doc-page', ...(lang ? { lang } : {}) },
+          nodeViews: editor.extensionManager.nodeViews,
+          markViews: editor.extensionManager.markViews,
+        })
+        const prepare = createModelMeasurePreparation({
+          source: state,
+          sections: hfSections,
+          geoms,
+          plans,
+          balanced: doc.parsed.balanceDbcsSpacing === true,
+          signal,
+        })
+        return {
+          doc: state.doc,
+          signal,
+          plans,
+          marginTopPx: canvasTop,
+          hasVertical,
+          metaOf: blockMetaOf,
+          prepare,
+          window,
+        }
+      },
+      onPrefix: (pages) => {
+        frames = pages
+        locate()
+      },
+      onLayout: (layout, pages) => {
+        if (layout.document !== modelOwner.read().state.doc) return
+        const positions = new Map<number, number>()
+        for (const { cutIndex } of pages) {
+          const lead = layout.cuts[cutIndex].lead
+          if (lead.kind === 'block') {
+            const pos = layout.blocks[lead.block]?.sourcePos
+            if (pos !== undefined) positions.set(cutIndex, pos)
+          }
+        }
+        pageLayoutRef.current = {
+          blocks: layout.blocks,
+          slices: layout.slices,
+          cuts: layout.cuts,
+          sections: hfSections,
+          geoms,
+          hfHeights,
+          rowSplits: layout.out.rowSplits ?? [],
+          carries: [],
+          pageStarts: {
+            document: layout.document,
+            positions: physicalPagePositions(layout.slices, positions),
+          },
+        }
+        frames = pages
+        locate()
+        setModelPending(false)
+        setLayoutRev((value) => value + 1)
+      },
+      onError: (error) => setStatus(t('appOpenFailed', { error: String(error) })),
+    })
+    modelSession.current = session
+    scroller.addEventListener('scroll', locate, { passive: true })
+    return () => {
+      scroller.removeEventListener('scroll', locate)
+      session.destroy()
+      modelSession.current = null
+      pageLayoutRef.current = null
+    }
+  }, [
+    modelOwner,
+    doc,
+    section,
+    planProps,
+    hfSections,
+    hfHeightsOf,
+    singleHfPx,
+    colGeomsFor,
+    evenOddHf,
+    effTopSingle,
+    effBottomSingle,
+    singleVariantGeom,
+    endnoteItems,
+    titlePg,
+    mirrorMargins,
+    canvasTop,
+    hasVertical,
+    blockMetaOf,
+    docCss,
+    liveLineFactor,
+    legacyBands,
+    hfResolveAt,
+    watermarkDirty,
+    pendingWatermarkImage,
+  ])
+
   // real TOC page-number backfill: each heading's (docHeading) page from the
   // current pass's PageCut list. Returns page numbers matching docHeadings in
   // document order 1:1; null when not computable (page numbers left blank).
-  const headingPages = useCallback((): number[] | null => {
+  const headingPages = useCallback((): Array<number | undefined> | null => {
     if (!editor || !section) return null
     const layout = layoutNow()
     if (!layout || layout.cuts.length === 0) return null
+    if (modelOwner && layout.pageStarts?.document !== editor.state.doc) return null
     const { pages, misses } = headingPagesOf(
       layout.blocks,
       layout.cuts,
-      collectHeadings(editor.state.doc, editor.storage.listNumbering?.styles).map(
-        (h) => editor.view.nodeDOM(h.pos) as HTMLElement | null,
+      collectHeadings(editor.state.doc, editor.storage.listNumbering?.styles).map((h) =>
+        modelOwner ? h.pos : (editor.view.nodeDOM(h.pos) as HTMLElement | null),
       ),
     )
     const dbg = (window as unknown as { __pageDebug?: Record<string, unknown> }).__pageDebug
     if (dbg) dbg.headingPageMisses = ((dbg.headingPageMisses as number) ?? 0) + misses
     return pages
-  }, [editor, section, layoutNow])
+  }, [editor, section, layoutNow, modelOwner])
 
   // status-bar page number: real page slicing (same algorithm as the pagination preview). Edits remeasure with debounce; scrolling only relocates
   useEffect(() => {
+    if (modelOwner) return
     if (!doc || !section) {
       setPageInfo({ current: 1, total: 1 })
       setLastPageNo(null)
@@ -4458,6 +4672,7 @@ export function App({
       syncAnchorBands(pm, factor, (doc?.parsed.compatibilityMode ?? 0) >= 15)
       // later blocks were read before this pass's writes landed: one more
       // pass settles the chain (FollowUpChain refuses a repeating cause)
+      const measuredDocument = editor?.state.doc
       const planOf = blockPlans()
       const obstacleShadow = newObstacleShadow()
       pageReaderShadow.enabled =
@@ -4557,12 +4772,6 @@ export function App({
         lastSecListRef.current = secList
         if (secList) assignSections(blocks, secList)
         // the endnote area takes part in page slicing (placed together at the document end; overflows continue on later pages)
-        const withEndnotes = appendEndnotesBlock(
-          blocks,
-          totalHeight,
-          endnoteItems,
-          FOOTNOTE_SEPARATOR_H,
-        )
         // floating boxes below the flow end still need pages to land on; boxes
         // reaching only into the last page's bottom margin stay there (Word
         // draws anchored objects over the margin instead of opening a page)
@@ -4573,13 +4782,14 @@ export function App({
         const lastSec = secList?.[secList.length - 1]?.settings ?? section
         const spillOverhangPx =
           geoms[geoms.length - 1]?.marginBottomPx ?? (lastSec ? twipsToPx(lastSec.marginBottom) : 0)
-        const flowWithFloats = appendFloatSpillBlock(
+        const extent = documentFlowExtent(
           blocks,
-          withEndnotes?.totalHeight ?? totalHeight,
+          totalHeight,
           floats,
+          endnoteItems,
+          FOOTNOTE_SEPARATOR_H,
           spillOverhangPx,
         )
-        const flowH = flowWithFloats ?? withEndnotes?.totalHeight ?? totalHeight
         const secSig = secList
           ? secList
               .map((s) => `${s.firstBlockIndex}:${s.lastBlockIndex}:${s.startType ?? ''}`)
@@ -4603,32 +4813,16 @@ export function App({
         let s = sliceWithLineSplit(
           blocks,
           geoms,
-          flowH,
+          extent.height,
           factor,
           blockMetaOf,
           sliceOut,
           resume ?? undefined,
         )
-        const floatTops = floats.map((f) => f.top)
-        const pullFloats = () => {
-          floats.forEach((f, i) => (f.top = floatTops[i]))
-          for (const p of sliceOut.floatPullUps ?? [])
-            for (const f of floats)
-              if (!f.pinned && !f.pageRelV && Math.abs(f.anchorTop - p.blockTop) < 0.5)
-                f.top += p.dyPx
-        }
-        pullFloats()
-        // the spill block was sized from unpulled boxes: a box pulled up to the
-        // paper edge may no longer need the page it opened
-        if (flowWithFloats !== null && sliceOut.floatPullUps?.length) {
-          const spillAt = blocks.findIndex((b) => b.isFloatSpill)
-          if (spillAt >= 0) blocks.splice(spillAt, 1)
-          const base = withEndnotes?.totalHeight ?? totalHeight
-          const again = appendFloatSpillBlock(blocks, base, floats, spillOverhangPx)
-          if ((again ?? base) < flowH - 0.5) {
-            s = sliceWithLineSplit(blocks, geoms, again ?? base, factor, blockMetaOf, sliceOut)
-            pullFloats()
-          }
+        const reducedHeight = extent.afterFirstSlice(sliceOut)
+        if (reducedHeight !== undefined) {
+          s = sliceWithLineSplit(blocks, geoms, reducedHeight, factor, blockMetaOf, sliceOut)
+          extent.pull(sliceOut)
         }
         tSlice = performance.now() - t1
         const cuts = buildPageCuts(blocks, s, geoms, hfHs ?? [singleHfPx], {
@@ -4929,7 +5123,7 @@ export function App({
             // (leading/double w:br, even/odd parity): it needs its own gap band so the
             // blank sheet paints (pad below covers its full paper height); other
             // same-start duplicates draw only one band
-            if (slice.start === slices[k].start && slices[k].end > slices[k].start) return
+            if (!sliceStartsVisiblePage(slice, slices[k])) return
             // gap = previous page's (its section's) bottom margin + inter-page band + this page's (its section's) top margin
             const prevSec = secList?.[slices[k].section]?.settings ?? section
             const nextSec = secList?.[slice.section]?.settings ?? section
@@ -5177,15 +5371,16 @@ export function App({
               missCut(`${lead.kind} lead without element`)
               return
             }
-            const cutOff = lead.lineOffset ?? 0
+            const located = locatePageLead(editor.view, b.el, lead, factor, lineRectsOf)
             if (lead.kind === 'row' || lead.kind === 'cell') {
-              // the previous pass's gap rows and repeated headers are not rows of the
-              // measured table (domTableRows): index the same list
-              const realRows = outerTableRows(b.el)
               if (lead.kind === 'row') {
-                const tr = realRows[lead.row ?? -1]
+                const tr = located.row
                 if (!tr) {
-                  missCut(`row ${lead.row} beyond ${realRows.length} DOM rows`)
+                  missCut(`row ${lead.row} beyond ${located.rowCount ?? 0} DOM rows`)
+                  return
+                }
+                if (located.pos === undefined) {
+                  missCut(`row ${lead.row} has no ProseMirror position`)
                   return
                 }
                 // the I11 shadow of the row sampler: the measured row top must still be
@@ -5207,114 +5402,102 @@ export function App({
                 const fsplit = floatSplits.find((f) =>
                   f.cutYs.some((y) => Math.abs(y - slice.start) < 0.5),
                 )
-                try {
-                  const $pos = editor.view.state.doc.resolve(editor.view.posAtDOM(tr, 0))
-                  // w:tblHeader repetition: the engine reserved slice.repeatHeader.height
-                  // at the top of this page's column, so cloning the source header rows
-                  // below the gap fills exactly that space. Clones are decorations —
-                  // page-gap-inline keeps them out of the virtual coordinates.
-                  let repeatHeaderEls: HTMLElement[] | undefined
-                  let repeatHeaderPx = 0
-                  if (slice.repeatHeader) {
-                    const tableEl = tr.closest('table')
-                    const srcRows = tableEl
-                      ? (Array.from(tableEl.querySelectorAll(':scope > tbody > tr')).filter(
-                          (r) =>
-                            !r.classList.contains('page-gap') &&
-                            !r.classList.contains('page-repeat-header'),
-                        ) as HTMLElement[])
-                      : []
-                    const els: HTMLElement[] = []
-                    let acc = 0
-                    for (const row of srcRows) {
-                      if (acc >= slice.repeatHeader.height - 1.5) break
-                      const clone = row.cloneNode(true) as HTMLElement
-                      clone.classList.add('page-gap-inline', 'page-repeat-header')
-                      clone.setAttribute('contenteditable', 'false')
-                      els.push(clone)
-                      acc += row.getBoundingClientRect().height / factor
-                    }
-                    if (els.length > 0) {
-                      repeatHeaderEls = els
-                      repeatHeaderPx = acc
-                    }
-                  }
-                  // the spanning gap cell must cover exactly the table's column
-                  // grid: a wider colSpan adds phantom columns, which collapses
-                  // colgroup-less fixed-layout tables to ~1px columns (makeGapEl)
-                  const gridCols = Math.max(
-                    1,
-                    ...Array.from(
-                      tr
-                        .closest('table')
-                        ?.querySelectorAll<HTMLTableRowElement>(':scope > tbody > tr') ?? [],
-                    )
-                      .filter(
+                // w:tblHeader repetition: the engine reserved slice.repeatHeader.height
+                // at the top of this page's column, so cloning the source header rows
+                // below the gap fills exactly that space. Clones are decorations —
+                // page-gap-inline keeps them out of the virtual coordinates.
+                let repeatHeaderEls: HTMLElement[] | undefined
+                let repeatHeaderPx = 0
+                if (slice.repeatHeader) {
+                  const tableEl = tr.closest('table')
+                  const srcRows = tableEl
+                    ? (Array.from(tableEl.querySelectorAll(':scope > tbody > tr')).filter(
                         (r) =>
                           !r.classList.contains('page-gap') &&
                           !r.classList.contains('page-repeat-header'),
-                      )
-                      .map((r) => Array.from(r.cells).reduce((s, c) => s + c.colSpan, 0)),
-                  )
-                  for (let d = $pos.depth; d > 0; d--) {
-                    if ($pos.node(d).type.name === 'docTableRow') {
-                      // no notes area in table gaps: pad the full remainder
-                      const tablePad = Math.round(remaining)
-                      gaps.push({
-                        pos: $pos.before(d),
-                        kind: 'table',
-                        cols: gridCols,
-                        page: k + 1,
-                        boundaryY: slice.start,
-                        ...(fsplit ? { floatGap: true } : {}),
-                        ...(repeatHeaderPx > 0 ? { repeatHeaderPx } : {}),
-                        metrics:
-                          tablePad > 0
-                            ? {
-                                ...metrics,
-                                marginBottom: metrics.marginBottom + tablePad,
-                                bodyMarginBottom: metrics.marginBottom,
-                              }
-                            : metrics,
-                        ...hfProps,
-                        ...(repeatHeaderEls
-                          ? {
-                              repeatHeaderEls,
-                              // content signature: header edits with unchanged height
-                              // must still rebuild the widgets (same rule as hfKey)
-                              repeatHeaderKey: `${repeatHeaderEls.length}-${Math.round(slice.repeatHeader!.height)}-${hashStr(repeatHeaderEls.map((e) => e.innerHTML).join('§'))}`,
-                            }
-                          : {}),
-                      })
-                      if (fsplit) {
-                        const gapH = metrics.marginBottom + tablePad + GAP_BAND + metrics.marginTop
-                        carryGaps.set(fsplit.blockTop, (carryGaps.get(fsplit.blockTop) ?? 0) + gapH)
-                      }
-                      break
-                    }
+                      ) as HTMLElement[])
+                    : []
+                  const els: HTMLElement[] = []
+                  let acc = 0
+                  for (const row of srcRows) {
+                    if (acc >= slice.repeatHeader.height - 1.5) break
+                    const clone = row.cloneNode(true) as HTMLElement
+                    clone.classList.add('page-gap-inline', 'page-repeat-header')
+                    clone.setAttribute('contenteditable', 'false')
+                    els.push(clone)
+                    acc += row.getBoundingClientRect().height / factor
                   }
-                } catch {
-                  // posAtDOM failed: skip decorating this round
-                  missCut(`row ${lead.row} has no ProseMirror position`)
+                  if (els.length > 0) {
+                    repeatHeaderEls = els
+                    repeatHeaderPx = acc
+                  }
+                }
+                // the spanning gap cell must cover exactly the table's column
+                // grid: a wider colSpan adds phantom columns, which collapses
+                // colgroup-less fixed-layout tables to ~1px columns (makeGapEl)
+                const gridCols = Math.max(
+                  1,
+                  ...Array.from(
+                    tr
+                      .closest('table')
+                      ?.querySelectorAll<HTMLTableRowElement>(':scope > tbody > tr') ?? [],
+                  )
+                    .filter(
+                      (r) =>
+                        !r.classList.contains('page-gap') &&
+                        !r.classList.contains('page-repeat-header'),
+                    )
+                    .map((r) => Array.from(r.cells).reduce((s, c) => s + c.colSpan, 0)),
+                )
+                // no notes area in table gaps: pad the full remainder
+                const tablePad = Math.round(remaining)
+                gaps.push({
+                  pos: located.pos,
+                  kind: 'table',
+                  cols: gridCols,
+                  page: k + 1,
+                  boundaryY: slice.start,
+                  ...(fsplit ? { floatGap: true } : {}),
+                  ...(repeatHeaderPx > 0 ? { repeatHeaderPx } : {}),
+                  metrics:
+                    tablePad > 0
+                      ? {
+                          ...metrics,
+                          marginBottom: metrics.marginBottom + tablePad,
+                          bodyMarginBottom: metrics.marginBottom,
+                        }
+                      : metrics,
+                  ...hfProps,
+                  ...(repeatHeaderEls
+                    ? {
+                        repeatHeaderEls,
+                        // content signature: header edits with unchanged height
+                        // must still rebuild the widgets (same rule as hfKey)
+                        repeatHeaderKey: `${repeatHeaderEls.length}-${Math.round(slice.repeatHeader!.height)}-${hashStr(repeatHeaderEls.map((e) => e.innerHTML).join('§'))}`,
+                      }
+                    : {}),
+                })
+                if (fsplit) {
+                  const gapH = metrics.marginBottom + tablePad + GAP_BAND + metrics.marginTop
+                  carryGaps.set(fsplit.blockTop, (carryGaps.get(fsplit.blockTop) ?? 0) + gapH)
                 }
                 return
               }
               // in-row cut point (page break between a cell's lines): anchor at the first line after it
-              const cutRow =
-                lead.row !== undefined && lead.row >= 0 ? (realRows[lead.row] ?? null) : null
-              const anchor = nextLineAnchor(b.el, cutOff, factor, lineRectsOf)
+              const cutRow = located.row ?? null
+              const anchor = located.anchor
               if (anchor == null) {
                 missCut(`no line anchor after the cut in row ${lead.row}`)
                 return
               }
               // anchors inside the read-only nested-table NodeView have no distinct PM
               // position (posAtDOM collapses them all to the node start): overlay markers
-              if (anchorElement(anchor)?.closest('.doc-nested-table')) {
+              if (located.overlay) {
                 overlayCutAnchors.push(anchor)
                 overlayPages.push(k + 1)
                 return
               }
-              const pos = posFromAnchor(editor.view, anchor)
+              const pos = located.pos
               if (pos == null) {
                 missCut(`cell lead has no ProseMirror position`)
                 return
@@ -5349,10 +5532,7 @@ export function App({
             // mid-paragraph page break (line-level cut point): insert an inline gap at the
             // broken line. Fallback: font-load reflow can leave lineStartAnchor's exact-offset
             // match just outside tolerance; the first line after the cut still gets the gap
-            const anchor =
-              lineStartAnchor(b.el, cutOff, factor, lineRectsOf) ??
-              nextLineAnchor(b.el, cutOff, factor, lineRectsOf)
-            const pos = anchor ? posFromAnchor(editor.view, anchor) : undefined
+            const pos = located.pos
             if (pos == null) {
               console.warn('[pagination] no line anchor at page boundary', slice.start)
               missCut('no line anchor at the cut')
@@ -5439,13 +5619,7 @@ export function App({
         for (const f of rowFills) {
           const b = blocks[blockIndex.firstAtTop(f.blockTop, (bb) => !!bb.tableRows)]
           if (!b?.el) continue
-          const trs = Array.from(b.el.querySelectorAll('tr')).filter(
-            (tr) =>
-              !tr.closest('.doc-nested-table') &&
-              !tr.classList.contains('page-gap') &&
-              !tr.classList.contains('page-repeat-header'),
-          )
-          const tr = trs[f.row]
+          const tr = outerTableRows(b.el)[f.row]
           if (tr)
             rowFillEls.push({
               el: tr,
@@ -5545,7 +5719,7 @@ export function App({
         setFloatVShifts(editor.view, floatVEls, layoutBatch)
         stage('floatV')
         pm.classList.remove('measuring-natural')
-        setPageGaps(editor.view, gaps, firstPageFloats, layoutBatch)
+        const positionsByCut = setPageGaps(editor.view, gaps, firstPageFloats, layoutBatch)
         stage('pageGaps')
         // mixed-column canvas: paint the engine's regions via per-block width/translate decorations
         const colSpecs =
@@ -5624,6 +5798,17 @@ export function App({
         stage('columnLayout')
         const tCommit0 = performance.now()
         layoutBatch.commit()
+        if (
+          viewMode === 'print' &&
+          !readMode &&
+          measuredDocument === editor.state.doc &&
+          pageLayoutRef.current?.cuts === cuts
+        ) {
+          pageLayoutRef.current.pageStarts = {
+            document: measuredDocument,
+            positions: physicalPagePositions(slices, positionsByCut),
+          }
+        }
         tCommit = performance.now() - tCommit0
         stage('commit')
         // in-table gap bands live in the spanning cell's coordinate space:
@@ -6002,6 +6187,7 @@ export function App({
     sections,
     zoom,
     editor,
+    modelOwner,
     viewMode,
     readMode,
     blockMetaOf,
@@ -7909,9 +8095,13 @@ export function App({
     [docsInspection],
   )
   if (runtimeDocumentRef.current) runtimeDocumentRef.current.annotations = docsAnnotations
-  fileCtxRef.current.beforeDocumentReplace = () => {
+  fileCtxRef.current.beforeDocumentReplace = (prepared) => {
     docsCommands.releaseAll()
     docsAnnotations.reset()
+    if (!prepared && modelOwner && nativeEditor) {
+      setModelOwner(null)
+      return nativeEditor
+    }
   }
   useEffect(() => {
     if (runtimeDocumentRef.current) {
@@ -8150,7 +8340,7 @@ export function App({
     onReadMode: setReadMode,
     onShowGrid: setShowGrid,
     onSplitView: setSplitView,
-    onPagePreview: () => setShowPagePreview(true),
+    onPagePreview: showPreview,
   })
 
   // the panel closes; Contextual cards stay unless the panel was the List view itself
@@ -8351,7 +8541,7 @@ export function App({
   // differing paper widths keep the single column (their sheets are drawn per page)
   const mpUniform = !sections.some((s) => pageLeftPx(s.settings, mpPaperW) > 0.5)
   const mpCols =
-    doc && viewMode === 'print' && !readMode && mpUniform && multipageMode
+    doc && !modelOwner && viewMode === 'print' && !readMode && mpUniform && multipageMode
       ? multipageColumns(paneW, mpSlotW, zoom)
       : 1
   const mpWanted = mpCols >= 2
@@ -9010,6 +9200,9 @@ export function App({
                         />
                       )}
                       <div
+                        ref={modelHost}
+                        data-model-viewport={modelOwner ? '' : undefined}
+                        aria-busy={modelOwner ? modelPending : undefined}
                         className={`${mixedPaper ? 'page-wrap paper-mixed' : 'page-wrap'}${hfEditing ? ' hf-editing' : ''}`}
                         style={
                           multipage
@@ -9021,143 +9214,155 @@ export function App({
                         }
                       >
                         {/* Boolean(): a trailing 0 (empty non-floating image list) must not render as a literal "0" text node */}
-                        {Boolean(
-                          multiHf ||
-                          headerAreaView !== 'default' ||
-                          hfAreaEditRequest?.kind === 'header' ||
-                          hfHasVisibleContent(shownHeader, hfImagesOf('header')),
-                        ) && (
-                          <HeaderFooterArea
-                            kind="header"
-                            owner={editor ?? undefined}
-                            value={shownHeader ?? { text: '' }}
-                            images={hfImagesOf('header')}
-                            readOnly={isProtected || readMode}
-                            onCommit={(next) => {
-                              const target = edgeHfTarget('header', headerAreaView)
-                              commitHfAt(0, 'header', target.variant, next, target.owner)
-                            }}
-                            pageNo={firstPageNoText}
-                            pageTotal={pageInfo.total}
-                            sectionPages={edgeSectionPages?.first}
-                            sectionLabel={hfSectionLabel('header', 0)}
-                            editRequest={
-                              hfAreaEditRequest?.kind === 'header' ? hfAreaEditRequest.nonce : null
-                            }
-                            onEditingChange={(editing, handle) => {
-                              hfEditorRef.current = editing ? handle : null
-                              if (!editing) setHfAreaEditRequest(null)
-                              setHfEditing(
-                                editing
+                        {!modelOwner &&
+                          Boolean(
+                            multiHf ||
+                            headerAreaView !== 'default' ||
+                            hfAreaEditRequest?.kind === 'header' ||
+                            hfHasVisibleContent(shownHeader, hfImagesOf('header')),
+                          ) && (
+                            <HeaderFooterArea
+                              kind="header"
+                              owner={editor ?? undefined}
+                              value={shownHeader ?? { text: '' }}
+                              images={hfImagesOf('header')}
+                              readOnly={isProtected || readMode}
+                              onCommit={(next) => {
+                                const target = edgeHfTarget('header', headerAreaView)
+                                commitHfAt(0, 'header', target.variant, next, target.owner)
+                              }}
+                              pageNo={firstPageNoText}
+                              pageTotal={pageInfo.total}
+                              sectionPages={edgeSectionPages?.first}
+                              sectionLabel={hfSectionLabel('header', 0)}
+                              editRequest={
+                                hfAreaEditRequest?.kind === 'header'
+                                  ? hfAreaEditRequest.nonce
+                                  : null
+                              }
+                              onEditingChange={(editing, handle) => {
+                                hfEditorRef.current = editing ? handle : null
+                                if (!editing) setHfAreaEditRequest(null)
+                                setHfEditing(
+                                  editing
+                                    ? {
+                                        kind: 'header',
+                                        section: 0,
+                                        variant: headerAreaView,
+                                        pageIdx: 0,
+                                        owner: hfResolveAt(0, 'header', headerAreaView).owner,
+                                      }
+                                    : null,
+                                )
+                              }}
+                              style={edgeHeaderStyle}
+                              boxGeom={
+                                canvasSection && canvasBox
                                   ? {
-                                      kind: 'header',
-                                      section: 0,
-                                      variant: headerAreaView,
-                                      pageIdx: 0,
-                                      owner: hfResolveAt(0, 'header', headerAreaView).owner,
+                                      ...hfStripGeom(canvasSection, legacyBands),
+                                      stripLeft: edgeHeaderStyle
+                                        ? twipsToPx(firstPageMargins!.left)
+                                        : (paperW - canvasBox.contentWidth) / 2,
                                     }
-                                  : null,
-                              )
-                            }}
-                            style={edgeHeaderStyle}
-                            boxGeom={
-                              canvasSection && canvasBox
-                                ? {
-                                    ...hfStripGeom(canvasSection, legacyBands),
-                                    stripLeft: edgeHeaderStyle
-                                      ? twipsToPx(firstPageMargins!.left)
-                                      : (paperW - canvasBox.contentWidth) / 2,
-                                  }
-                                : undefined
-                            }
-                          />
-                        )}
-                        <EditorContent editor={editor} />
+                                  : undefined
+                              }
+                            />
+                          )}
+                        {!modelOwner && <EditorContent editor={nativeEditor} />}
                         {/* footnotes already shown per page in page gaps aren't repeated at the end (last page's footnotes still live here) */}
-                        <PageFootnotes
-                          notes={footnotes}
-                          skipIds={gapNoteIds}
-                          numberOf={(n, i) => noteNo('footnote', n.id, i)}
-                          onEdit={(id) => editNote('footnote', id)}
-                          onDelete={(id) => deleteNote('footnote', id)}
-                        />
-                        <PageEndnotes
-                          notes={endnotes}
-                          top={endnotesAreaTop}
-                          numberOf={(n, i) => noteNo('endnote', n.id, i)}
-                          onEdit={(id) => editNote('endnote', id)}
-                          onDelete={(id) => deleteNote('endnote', id)}
-                        />
-                        {Boolean(
-                          multiHf ||
-                          footerAreaView !== 'default' ||
-                          hfAreaEditRequest?.kind === 'footer' ||
-                          hfHasVisibleContent(shownFooter, hfImagesOf('footer')),
-                        ) && (
-                          <HeaderFooterArea
-                            kind="footer"
-                            owner={editor ?? undefined}
-                            value={shownFooter ?? { text: '' }}
-                            images={hfImagesOf('footer')}
-                            readOnly={isProtected || readMode}
-                            onCommit={(next) => {
-                              const target = edgeHfTarget('footer', footerAreaView)
-                              commitHfAt(
-                                lastSectionIdx,
-                                'footer',
-                                target.variant,
-                                next,
-                                target.owner,
-                              )
-                            }}
-                            pageNo={lastPageNoText}
-                            pageTotal={pageInfo.total}
-                            sectionPages={edgeSectionPages?.last}
-                            linked={hfLinkedAt(lastSectionIdx, 'footer', footerAreaView)}
-                            sectionLabel={hfSectionLabel('footer', lastSectionIdx)}
-                            editRequest={
-                              hfAreaEditRequest?.kind === 'footer' ? hfAreaEditRequest.nonce : null
-                            }
-                            onEditingChange={(editing, handle) => {
-                              hfEditorRef.current = editing ? handle : null
-                              if (!editing) setHfAreaEditRequest(null)
-                              setHfEditing(
-                                editing
+                        {!modelOwner && (
+                          <PageFootnotes
+                            notes={footnotes}
+                            skipIds={gapNoteIds}
+                            numberOf={(n, i) => noteNo('footnote', n.id, i)}
+                            onEdit={(id) => editNote('footnote', id)}
+                            onDelete={(id) => deleteNote('footnote', id)}
+                          />
+                        )}
+                        {!modelOwner && (
+                          <PageEndnotes
+                            notes={endnotes}
+                            top={endnotesAreaTop}
+                            numberOf={(n, i) => noteNo('endnote', n.id, i)}
+                            onEdit={(id) => editNote('endnote', id)}
+                            onDelete={(id) => deleteNote('endnote', id)}
+                          />
+                        )}
+                        {!modelOwner &&
+                          Boolean(
+                            multiHf ||
+                            footerAreaView !== 'default' ||
+                            hfAreaEditRequest?.kind === 'footer' ||
+                            hfHasVisibleContent(shownFooter, hfImagesOf('footer')),
+                          ) && (
+                            <HeaderFooterArea
+                              kind="footer"
+                              owner={editor ?? undefined}
+                              value={shownFooter ?? { text: '' }}
+                              images={hfImagesOf('footer')}
+                              readOnly={isProtected || readMode}
+                              onCommit={(next) => {
+                                const target = edgeHfTarget('footer', footerAreaView)
+                                commitHfAt(
+                                  lastSectionIdx,
+                                  'footer',
+                                  target.variant,
+                                  next,
+                                  target.owner,
+                                )
+                              }}
+                              pageNo={lastPageNoText}
+                              pageTotal={pageInfo.total}
+                              sectionPages={edgeSectionPages?.last}
+                              linked={hfLinkedAt(lastSectionIdx, 'footer', footerAreaView)}
+                              sectionLabel={hfSectionLabel('footer', lastSectionIdx)}
+                              editRequest={
+                                hfAreaEditRequest?.kind === 'footer'
+                                  ? hfAreaEditRequest.nonce
+                                  : null
+                              }
+                              onEditingChange={(editing, handle) => {
+                                hfEditorRef.current = editing ? handle : null
+                                if (!editing) setHfAreaEditRequest(null)
+                                setHfEditing(
+                                  editing
+                                    ? {
+                                        kind: 'footer',
+                                        section: lastSectionIdx,
+                                        variant: footerAreaView,
+                                        pageIdx: lastPageIdx,
+                                        owner: hfResolveAt(lastSectionIdx, 'footer', footerAreaView)
+                                          .owner,
+                                      }
+                                    : null,
+                                )
+                              }}
+                              style={edgeFooterStyle}
+                              boxGeom={
+                                lastSection && lastBox
                                   ? {
-                                      kind: 'footer',
-                                      section: lastSectionIdx,
-                                      variant: footerAreaView,
-                                      pageIdx: lastPageIdx,
-                                      owner: hfResolveAt(lastSectionIdx, 'footer', footerAreaView)
-                                        .owner,
+                                      ...hfStripGeom(lastSection, legacyBands),
+                                      stripLeft: edgeFooterStyle
+                                        ? twipsToPx(lastPageMargins!.left)
+                                        : (paperW - lastBox.contentWidth) / 2,
                                     }
-                                  : null,
-                              )
-                            }}
-                            style={edgeFooterStyle}
-                            boxGeom={
-                              lastSection && lastBox
-                                ? {
-                                    ...hfStripGeom(lastSection, legacyBands),
-                                    stripLeft: edgeFooterStyle
-                                      ? twipsToPx(lastPageMargins!.left)
-                                      : (paperW - lastBox.contentWidth) / 2,
-                                  }
-                                : undefined
-                            }
-                          />
-                        )}
-                        {(inkAnnotations.length > 0 || inkTool !== 'select') && !readMode && (
-                          <InkOverlay
-                            tool={isProtected ? 'select' : inkTool}
-                            color={inkActive.color}
-                            width={inkActive.width}
-                            zoom={zoom}
-                            annotations={inkAnnotations}
-                            onAdd={addInk}
-                            onRemove={removeInks}
-                          />
-                        )}
+                                  : undefined
+                              }
+                            />
+                          )}
+                        {!modelOwner &&
+                          (inkAnnotations.length > 0 || inkTool !== 'select') &&
+                          !readMode && (
+                            <InkOverlay
+                              tool={isProtected ? 'select' : inkTool}
+                              color={inkActive.color}
+                              width={inkActive.width}
+                              zoom={zoom}
+                              annotations={inkAnnotations}
+                              onAdd={addInk}
+                              onRemove={removeInks}
+                            />
+                          )}
                       </div>
                     </div>
                     {/* after the live editor in DOM order: first-match lookups of
@@ -9177,7 +9382,7 @@ export function App({
                   <div className="start-screen start-booting">{t('appStartOpening')}</div>
                 )}
               </main>
-              {doc && splitView && (
+              {doc && !modelOwner && splitView && (
                 <div className="split-pane">
                   <div className="split-pane-bar">
                     <span>{t('appSplitPaneLabel')}</span>
@@ -9278,7 +9483,10 @@ export function App({
                       setFindFocusGoTo((n) => n + 1)
                     }}
                   >
-                    {t('appPageOf', { current: pageInfo.current, total: pageInfo.total })}
+                    {t('appPageOf', {
+                      current: pageInfo.current,
+                      total: modelOwner && modelPending ? '…' : pageInfo.total,
+                    })}
                   </button>
                   <button
                     className="status-item status-btn status-wordcount"
@@ -9631,7 +9839,7 @@ export function App({
         />
       )}
 
-      {doc && editor && showPagePreview && section && (
+      {doc && editor && !modelOwner && showPagePreview && section && (
         <PaginationPreview
           documentView={editor.view}
           section={section}
@@ -9721,7 +9929,7 @@ export function App({
         <PrintDialog
           onClose={closePrintDialog}
           setStatus={setStatus}
-          canPrint={() => canOutputDocument(fileCtxRef.current)}
+          canPrint={() => canOutputDocument(fileCtxRef.current, 'appPrintFailed')}
         />
       )}
 

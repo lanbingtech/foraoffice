@@ -19,6 +19,7 @@ function indexDecorations(props: PresentationProps, source: EditorState) {
   props.decorations?.(source)?.forEachSet((set) => {
     for (const span of set.find()) entries.push({ span, through: span.to })
   })
+  if (!entries.length) return undefined
   entries.sort((a, b) => a.span.from - b.span.from)
   for (let i = 1; i < entries.length; i++)
     entries[i].through = Math.max(entries[i].through, entries[i - 1].through)
@@ -71,13 +72,32 @@ export function createModelMeasureWindow(
   const presentation = source.plugins
     .filter((plugin) => plugin !== gaps && plugin !== sourceRows)
     .map((plugin) => plugin.props)
-  const providers = [props, ...presentation].map((provider) => ({
-    attributes:
-      typeof provider.attributes === 'function' ? provider.attributes(source) : provider.attributes,
-    nodeViews: provider.nodeViews,
-    markViews: provider.markViews,
-    project: indexDecorations(provider, source),
-  }))
+  const prepareDecorations: Array<
+    (doc: PmNode, from: number, to: number, mapping: Mapping) => void
+  > = []
+  // Editing commands, input rules and empty decoration providers have no
+  // presentation in this immutable revision. Static props and plugin identities
+  // can be shared by every range of the revision.
+  const plugins: Plugin[] = []
+  for (const provider of [props, ...presentation]) {
+    const attributes =
+      typeof provider.attributes === 'function' ? provider.attributes(source) : provider.attributes
+    const project = indexDecorations(provider, source)
+    if (!attributes && !provider.nodeViews && !provider.markViews && !project) continue
+    const viewProps: PresentationProps = {
+      attributes,
+      nodeViews: provider.nodeViews,
+      markViews: provider.markViews,
+    }
+    if (project) {
+      const sets = new WeakMap<PmNode, DecorationSet>()
+      prepareDecorations.push((doc, from, to, mapping) =>
+        sets.set(doc, project(doc, from, to, mapping)),
+      )
+      viewProps.decorations = (state) => sets.get(state.doc)
+    }
+    plugins.push(new Plugin({ props: viewProps }))
+  }
   let view: EditorView | undefined
 
   return {
@@ -100,25 +120,24 @@ export function createModelMeasureWindow(
       if (sourceTo < source.doc.content.size)
         mapping.appendMap(new StepMap([sourceTo, source.doc.content.size - sourceTo, 0]))
       if (sourceFrom > 0) mapping.appendMap(new StepMap([0, sourceFrom, 0]))
-      const plugins = providers.map(({ project, ...presentation }) => {
-        const decorations = project(doc, sourceFrom, sourceTo, mapping)
-        return new Plugin({ props: { ...presentation, decorations: () => decorations } })
-      })
+      for (const prepare of prepareDecorations) prepare(doc, sourceFrom, sourceTo, mapping)
       // Start from the owner revision's row fills, then let the solver replace
       // them in the window's own state without dispatching to the owner.
-      plugins.push(rowFillPlugin(projectRows(doc, sourceFrom, sourceTo, mapping)))
-      const state = EditorState.create({ doc, plugins })
-      if (view) view.updateState(state)
-      else
-        view = new EditorView(host, {
-          state,
-          editable: () => false,
-          attributes: { inert: '', 'aria-hidden': 'true', spellcheck: 'false' },
-          dispatchTransaction(this: EditorView, tr) {
-            if (!tr.docChanged && !tr.selectionSet && !tr.storedMarksSet)
-              this.updateState(this.state.apply(tr))
-          },
-        })
+      const rows = rowFillPlugin(projectRows?.(doc, sourceFrom, sourceTo, mapping))
+      const state = EditorState.create({ doc, plugins: [...plugins, rows] })
+      // These are distinct source ranges, never editor transactions. Replacing
+      // a view's configuration and document together makes PM reset scrollTop,
+      // forcing layout of the newly built table tree before typography is ready.
+      view?.destroy()
+      view = new EditorView(host, {
+        state,
+        editable: () => false,
+        attributes: { inert: '', 'aria-hidden': 'true', spellcheck: 'false' },
+        dispatchTransaction(this: EditorView, tr) {
+          if (!tr.docChanged && !tr.selectionSet && !tr.storedMarksSet)
+            this.updateState(this.state.apply(tr))
+        },
+      })
       return { view, sourceFrom, sourceTo }
     },
     destroy() {

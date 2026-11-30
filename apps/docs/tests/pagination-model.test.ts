@@ -9,6 +9,11 @@ import {
 } from '../src/renderer/pagination-model'
 import { sliceWithLineSplit } from '../src/renderer/pagination-lines'
 import { measureBlocks } from '../src/renderer/pagination-measure'
+import {
+  remeasureModelParagraph,
+  type ModelLayoutSeed,
+} from '../src/renderer/pagination-model-edit'
+import { paginateModelDocument } from '../src/renderer/pagination-model-layout'
 
 const originalRects = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects')
 beforeEach(() => {
@@ -81,6 +86,77 @@ function setup(
 }
 
 describe('model-backed pagination', () => {
+  it.each([0, 14])(
+    'remeasures fresh paragraph ink and rebases its suffix after a %ipx height change',
+    async (growth) => {
+      const { source, host } = setup(18)
+      const changed = EditorState.create({ doc: source.doc }).tr.insertText('new', 17).doc
+      const windows: number[] = []
+      source.prepare = async ({ view }) => {
+        let y = 0
+        windows.push(view.state.doc.childCount)
+        for (const el of view.dom.children) {
+          const height = 20 + (el.textContent?.includes('new') ? growth : 0)
+          const rect = new DOMRect(0, y, 400, height)
+          el.getBoundingClientRect = () => rect
+          el.getClientRects = () => [rect] as unknown as DOMRectList
+          y += height + 5
+        }
+      }
+      Range.prototype.getClientRects = function () {
+        const element = this.startContainer.parentElement!
+        const y = element.getBoundingClientRect().top
+        const dy = element.textContent?.includes('new') ? 9 : 2
+        return [new DOMRect(0, y + dy, 80, 8)] as unknown as DOMRectList
+      }
+      let baseline: ModelLayoutSeed | undefined
+      const settings = {
+        sections: [],
+        geoms: [{ contentHeight: 54, forceBreak: false }],
+        hfHeights: [{ headerPx: 0, footerPx: 0 }],
+        endnotes: [],
+        noteSeparatorHeight: 0,
+        bottomOverhang: 0,
+        cuts: {},
+      }
+      await paginateModelDocument(source, settings, {
+        remember: (seed) => {
+          baseline = seed
+        },
+      })
+      const flow = baseline!.flow
+      const revised = {
+        ...source,
+        doc: changed,
+        window: createModelMeasureWindow(host, EditorState.create({ doc: changed })),
+      }
+      const full = await measureModelFlow(revised)
+      windows.length = 0
+      expect(await remeasureModelParagraph(revised, { document: source.doc, flow })).toEqual(full)
+      expect(windows).toEqual([5])
+      expect(host.childElementCount).toBe(0)
+      windows.length = 0
+      let next: ModelLayoutSeed | undefined
+      const warm = await paginateModelDocument(revised, settings, {
+        previous: baseline,
+        remember: (seed) => {
+          next = seed
+        },
+      })
+      expect(windows).toEqual([5])
+      expect(next?.flow).toEqual(full)
+      const cold = await paginateModelDocument(revised, settings)
+      expect(warm).toEqual({
+        ...cold,
+        out: { ...cold.out, fillMs: expect.any(Number), sliceRunMs: expect.any(Number) },
+      })
+      const structural = { ...revised, doc: EditorState.create({ doc: changed }).tr.split(17).doc }
+      expect(
+        await remeasureModelParagraph(structural, { document: source.doc, flow }),
+      ).toBeUndefined()
+    },
+  )
+
   it('uses retained browser lines only when a page requests them, at the current capacity', async () => {
     const { source, windows } = setup(3)
     Range.prototype.getClientRects = function () {
