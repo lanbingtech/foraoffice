@@ -570,87 +570,239 @@ test('full document output includes offscreen pages and unsaved edits in the pag
 
 // The isolated editor measures in another renderer. Make its completed one-page
 // layout disagree with the actual output layout in a small, deterministic fixture.
-test('paged TOC uses the pages printed for this revision', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'docs-output-toc-'))
-  const source = join(dir, 'toc.docx')
-  const path = join(dir, 'pages.pdf')
-  const title = 'Output destination'
-  const toc = generateTocFieldXml([{ level: 1, text: title, pageNo: 19 }]).join('')
-  await writeFile(
-    source,
-    await buildDocx({
-      bodyXml:
-        toc +
-        Array.from({ length: 6 }, (_, i) => `<w:p><w:r><w:t>Spacer ${i}</w:t></w:r></w:p>`).join(
-          '',
-        ) +
-        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>${title}</w:t></w:r></w:p><w:p><w:r><w:t>ENDMARKER</w:t></w:r></w:p>`,
-    }),
-  )
-  const userDataDir = join(dir, 'profile')
-  await mkdir(userDataDir)
-  const launched = await launchShell({
-    userDataDir,
-    onboardingSeen: true,
-    recordVideo: false,
-    videoDir: 'docs-output-toc',
-  })
-  try {
-    await launched.app.context().addInitScript(() => {
-      if (location.hostname === 'docs')
-        sessionStorage.setItem('foraoffice.docs.modelViewport', 'isolated')
-    })
-    await launched.page.evaluate(
-      (p) =>
-        (
-          window as unknown as { aiOffice: { openPath(p: string): Promise<void> } }
-        ).aiOffice.openPath(p),
+for (const authored of [true, false]) {
+  test(`${authored ? 'paged' : 'default'} TOC uses the pages printed for this revision`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'docs-output-toc-'))
+    const source = join(dir, 'toc.docx')
+    const path = join(dir, 'pages.pdf')
+    const title = 'Output destination'
+    const fieldXml = generateTocFieldXml([{ level: 1, text: title, pageNo: 19 }]).join('')
+    // Default mode's bookmark field can update its displayed page independently
+    // of the untitled bookmark's stored TOC result in the model.
+    const toc = authored
+      ? fieldXml
+      : fieldXml.replace(
+          `<w:t xml:space="preserve">${title}</w:t></w:r>`,
+          `<w:t xml:space="preserve">${title}</w:t></w:r><w:hyperlink w:anchor="OutputTarget"><w:r><w:t/></w:r></w:hyperlink>`,
+        )
+    const table = (content: string) =>
+      `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr>${content}</w:tc></w:tr></w:tbl>`
+    const nested = table(table('<w:p><w:r><w:t>Cell value</w:t></w:r></w:p>') + '<w:p/>')
+    await writeFile(
       source,
+      await buildDocx({
+        bodyXml:
+          toc +
+          (authored ? '' : nested) +
+          Array.from({ length: 6 }, (_, i) => `<w:p><w:r><w:t>Spacer ${i}</w:t></w:r></w:p>`).join(
+            '',
+          ) +
+          (authored
+            ? `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>${title}</w:t></w:r></w:p>`
+            : '<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:bookmarkStart w:id="1" w:name="OutputTarget"/><w:r><w:t>Bookmarked item</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>') +
+          '<w:p><w:r><w:t>ENDMARKER</w:t></w:r></w:p>',
+      }),
     )
-    const page = await waitForPageWithUrl(launched.app, '://docs/index')
-    const viewport = page.locator('[data-model-viewport][aria-busy="false"]')
-    await expect(viewport.locator('.doc-toc-page').first()).toHaveText('19')
-    await launched.app.evaluate(({ dialog }, filePath) => {
-      dialog.showSaveDialog = async () => ({ canceled: false, filePath })
-    }, path)
-    await page.addStyleTag({
-      content: `
+    const userDataDir = join(dir, 'profile')
+    await mkdir(userDataDir)
+    const launched = await launchShell({
+      userDataDir,
+      onboardingSeen: true,
+      recordVideo: false,
+      videoDir: 'docs-output-toc',
+    })
+    try {
+      if (authored)
+        await launched.app.context().addInitScript(() => {
+          if (location.hostname === 'docs')
+            sessionStorage.setItem('foraoffice.docs.modelViewport', 'isolated')
+        })
+      await launched.page.evaluate(
+        (p) =>
+          (
+            window as unknown as { aiOffice: { openPath(p: string): Promise<void> } }
+          ).aiOffice.openPath(p),
+        source,
+      )
+      const page = await waitForPageWithUrl(launched.app, '://docs/index')
+      const viewport = page.locator(
+        authored ? '[data-model-viewport][aria-busy="false"]' : '.editor-scroll',
+      )
+      await expect(viewport.locator('.doc-toc-page').first()).toHaveText('19')
+      const htmlPath = join(dir, 'document.html')
+      await launched.app.evaluate(
+        ({ dialog }, files) => {
+          dialog.showSaveDialog = async (_window, opts) => ({
+            canceled: false,
+            filePath: String(opts?.defaultPath).endsWith('.html') ? files.htmlPath : files.path,
+          })
+        },
+        { htmlPath, path },
+      )
+      const htmlToc = async () => {
+        expect(await page.evaluate(() => (window as OutputWindow).__aidocs.exportHtmlTo())).toBe(
+          true,
+        )
+        return page.evaluate(
+          async (source) => {
+            const frame = document.createElement('iframe')
+            frame.style.cssText = 'position:fixed;left:-10000px;width:1100px;height:760px'
+            const ready = new Promise<void>((resolve) =>
+              frame.addEventListener('load', () => resolve(), { once: true }),
+            )
+            frame.srcdoc = source
+            document.body.append(frame)
+            try {
+              await ready
+              const body = frame.contentDocument!.body
+              const title = [...body.querySelectorAll('span')].find(
+                (el) => !el.childElementCount && el.textContent === 'Output destination',
+              )!
+              const dots = title.nextElementSibling!.firstElementChild!
+              const number = dots.nextElementSibling!
+              const a = title.getBoundingClientRect(),
+                b = number.getBoundingClientRect()
+              return {
+                buffered: body.textContent?.includes('Cell value buffered'),
+                display: number.textContent,
+                gap: dots.getBoundingClientRect().width,
+                overflow: frame.contentWindow!.getComputedStyle(dots).overflowX,
+                sameLine: a.top < b.bottom && b.top < a.bottom,
+              }
+            } finally {
+              frame.remove()
+            }
+          },
+          await readFile(htmlPath, 'utf8'),
+        )
+      }
+      const storedToc = () =>
+        page.evaluate(() => {
+          const editor = (
+            window as unknown as {
+              __aidocs: {
+                editor: {
+                  getJSON(): {
+                    content: { attrs?: { fieldDisplay?: { kind?: string; right?: string } } }[]
+                  }
+                }
+              }
+            }
+          ).__aidocs.editor
+          return editor
+            .getJSON()
+            .content.map((n) => n.attrs?.fieldDisplay)
+            .find((f) => f?.kind === 'tocLine')?.right
+        })
+      if (authored)
+        await page.addStyleTag({
+          content: `
       [data-model-measure] p:is([data-idx="1"],[data-idx="2"],[data-idx="3"],[data-idx="4"],[data-idx="5"],[data-idx="6"]),
       .pagination-preview p:is([data-idx="1"],[data-idx="2"],[data-idx="3"],[data-idx="4"],[data-idx="5"],[data-idx="6"]) { min-height: 240px }
     `,
-    })
-    const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs')
-    for (const dirty of [false, true]) {
-      if (dirty) {
-        const first = viewport.locator('[contenteditable=true] p', { hasText: 'Spacer 0' }).first()
-        await first.click()
-        await page.keyboard.press('End')
-        await page.keyboard.insertText(' edited')
-        await expect(viewport).toContainText('edited')
-      }
-      await expect(page.locator('.status-page')).toHaveText('Page 1 of 1')
-      expect(await page.evaluate(() => (window as OutputWindow).__exportPdf())).toBe(true)
-      const pdf = getDocument({ data: new Uint8Array(await readFile(path)) })
-      try {
-        const document = await pdf.promise
-        expect(document.numPages).toBeGreaterThan(1)
-        const texts: string[][] = []
-        for (let i = 1; i <= document.numPages; i++) {
-          const text = await (await document.getPage(i)).getTextContent()
-          texts.push(text.items.flatMap((v) => ('str' in v ? [v.str.trim()] : [])))
+        })
+      const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs')
+      for (const dirty of [false, true]) {
+        if (dirty && !authored) {
+          const cell = viewport.locator('.doc-nested-table td[contenteditable=true]').first()
+          await cell.focus()
+          await page.keyboard.press('End')
+          await page.keyboard.insertText(' buffered')
+          await expect(cell).toContainText('Cell value buffered')
+          expect(
+            await cell.evaluate(
+              (el) => el === document.activeElement || el.contains(document.activeElement),
+            ),
+          ).toBe(true)
+          expect(
+            await page.evaluate(() =>
+              JSON.stringify(
+                (
+                  window as unknown as { __aidocs: { editor: { getJSON(): unknown } } }
+                ).__aidocs.editor.getJSON(),
+              ).includes('Cell value buffered'),
+            ),
+          ).toBe(false)
+        } else if (dirty) {
+          const first = viewport
+            .locator('[contenteditable=true] p', { hasText: 'Spacer 0' })
+            .first()
+          await first.click()
+          await page.keyboard.press('End')
+          await page.keyboard.insertText(' edited')
+          await expect(viewport).toContainText('edited')
         }
-        const headingPage =
-          texts.findIndex((lines) => lines.some((s) => s.includes('ENDMARKER'))) + 1
-        expect(headingPage).toBeGreaterThan(1)
-        expect(texts[0].join('')).toMatch(
-          new RegExp(`Output destination\\.+${dirty ? headingPage : 19}(?:\\D|$)`),
-        )
-      } finally {
-        await pdf.destroy()
+        if (authored) await expect(page.locator('.status-page')).toHaveText('Page 1 of 1')
+        const before = await storedToc()
+        const coldHtml = await htmlToc()
+        expect(await storedToc()).toBe(before)
+        if (!authored) expect(coldHtml.buffered).toBe(dirty)
+        expect(await page.evaluate(() => (window as OutputWindow).__exportPdf())).toBe(true)
+        const pdf = getDocument({ data: new Uint8Array(await readFile(path)) })
+        try {
+          const document = await pdf.promise
+          expect(document.numPages).toBeGreaterThan(1)
+          const texts: string[][] = []
+          for (let i = 1; i <= document.numPages; i++) {
+            const text = await (await document.getPage(i)).getTextContent()
+            texts.push(text.items.flatMap((v) => ('str' in v ? [v.str.trim()] : [])))
+          }
+          const headingPage =
+            texts.findIndex((lines) => lines.some((s) => s.includes('ENDMARKER'))) + 1
+          expect(headingPage).toBeGreaterThan(1)
+          expect(coldHtml.display).toBe(String(dirty ? headingPage : 19))
+          expect(coldHtml.gap).toBeGreaterThan(24)
+          expect(coldHtml.sameLine).toBe(true)
+          expect(['clip', 'hidden']).toContain(coldHtml.overflow)
+          expect(await htmlToc()).toEqual(coldHtml)
+          expect(texts[0].join('')).toMatch(
+            new RegExp(`Output destination\\.+${dirty ? headingPage : 19}(?:\\D|$)`),
+          )
+        } finally {
+          await pdf.destroy()
+        }
       }
+      if (!authored) {
+        await page.evaluate(() => (window as OutputWindow).__openPagePreview())
+        const sheets = page.locator('.pagination-preview .pv-sheet')
+        await expect(sheets.first()).toBeVisible()
+        await page.evaluate(() => {
+          const editor = (
+            window as unknown as {
+              __aidocs: {
+                editor: {
+                  state: { doc: { content: { size: number } } }
+                  commands: { insertContentAt(pos: number, content: string): boolean }
+                }
+              }
+            }
+          ).__aidocs.editor
+          editor.commands.insertContentAt(
+            editor.state.doc.content.size,
+            '<p>Revision after opening preview</p>',
+          )
+        })
+        expect(await page.evaluate(() => (window as OutputWindow).__exportPdf())).toBe(true)
+        await expect(sheets.last()).toContainText('Revision after opening preview')
+        const capture = await sheets.first().elementHandle()
+        expect(await page.evaluate(() => (window as OutputWindow).__exportPdf())).toBe(true)
+        expect(
+          await sheets.first().evaluate((sheet, previous) => sheet === previous, capture),
+        ).toBe(true)
+        const printed = getDocument({ data: new Uint8Array(await readFile(path)) })
+        try {
+          const document = await printed.promise
+          const last = await (await document.getPage(document.numPages)).getTextContent()
+          expect(last.items.flatMap((item) => ('str' in item ? item.str : [])).join('')).toContain(
+            'Revision after opening preview',
+          )
+        } finally {
+          await printed.destroy()
+        }
+      }
+    } finally {
+      await closeAndSaveVideo(launched, 'docs-output-toc')
+      await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
     }
-  } finally {
-    await closeAndSaveVideo(launched, 'docs-output-toc')
-    await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
-  }
-})
+  })
+}

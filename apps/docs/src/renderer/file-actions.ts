@@ -258,6 +258,7 @@ export interface FileActionContext {
   getDocumentStateVersion?: () => unknown
   /** Non-body inputs to printed pages, read live across a native output dialog. */
   getOutputLayoutVersion?: () => unknown
+  previewIsStale?: () => boolean
   styleUpserts: Record<string, StyleUpsert>
   setStyleUpserts: (value: Record<string, StyleUpsert>) => void
   comments: CommentInfo[]
@@ -1860,6 +1861,29 @@ function authoredOutputState(ctx: FileActionContext): EditorState | undefined {
   return ctx.editor.state
 }
 
+function nativeTocOutputState(ctx: Pick<FileActionContext, 'editor' | 'dirtyRef'>) {
+  const editor = ctx.editor
+  if (
+    !editor ||
+    editor instanceof AuthoredEditor ||
+    !editor.view.dom.querySelector('.doc-toc-page')
+  )
+    return
+  // An active protected cell can still hold the first edit outside the PM model.
+  window.dispatchEvent(new Event('ai-docs-commit-tables'))
+  if (
+    ctx.dirtyRef.current ||
+    Array.from(editor.view.dom.querySelectorAll('.doc-toc-page')).some(
+      (page) => !page.textContent?.trim() || page.closest('[data-toc-live]'),
+    )
+  )
+    return editor.state
+}
+
+function pagedOutputState(ctx: FileActionContext) {
+  return authoredOutputState(ctx) ?? nativeTocOutputState(ctx)
+}
+
 export async function openPagePreview(ctx: FileActionContext, print = false): Promise<void> {
   if (!ctx.doc || !canOutputDocument(ctx)) return
   if (print && document.querySelector('.print-dialog')) return
@@ -1873,8 +1897,9 @@ export async function openPagePreview(ctx: FileActionContext, print = false): Pr
     return
   }
   const alreadyOpen = !!document.querySelector('.pagination-preview')
-  const state = authoredOutputState(ctx)
-  if (!alreadyOpen || state) ctx.setShowPagePreview(true, state, print && !alreadyOpen)
+  const state = pagedOutputState(ctx)
+  if (!alreadyOpen || state || ctx.previewIsStale?.())
+    ctx.setShowPagePreview(true, state, print && !alreadyOpen)
   if (print) {
     if (!alreadyOpen) ctx.printAutoOpenedPreviewRef.current = true
     ctx.setShowPrintDialog(true)
@@ -2077,8 +2102,9 @@ export async function exportPdf(
     ctx.setStatus(t('appExportingPdf'))
     // Independent commands capture current authored content, including story edits.
     // The preview toolbar and deferred export both own the sheets already displayed.
-    const state = source === 'preview' ? undefined : (source ?? authoredOutputState(ctx))
-    if (state) return deferExportToPreview(ctx, outPath, state)
+    const state = source === 'preview' ? undefined : (source ?? pagedOutputState(ctx))
+    if (state || (source !== 'preview' && ctx.previewIsStale?.()))
+      return deferExportToPreview(ctx, outPath, state)
     // with the pagination preview open: group by actual pv-page size. Mixed paper →
     // print group by group (other pages hidden for printing), then merge in page order
     // with pdf-lib; each page keeps its section's paper size
@@ -2192,7 +2218,7 @@ export async function exportImages(ctx: FileActionContext): Promise<boolean> {
   const generation = currentDocGeneration()
   let state: EditorState | undefined
   commitDocumentState(ctx, () => {
-    state = authoredOutputState(ctx)
+    state = pagedOutputState(ctx)
   })
   const layoutVersion = state && ctx.getOutputLayoutVersion?.()
   const host = getDocsHost()
@@ -2286,9 +2312,11 @@ export async function exportHtml(ctx: FileActionContext, outPath?: string): Prom
   let captured: CapturedOutputBody | undefined
   let html: string
   try {
-    if (state) {
+    const outputState = state ?? nativeTocOutputState(ctx)
+    const revision = outputState ?? editor.state
+    if (outputState) {
       if (!ctx.captureOutputBody) throw new Error('Document layout is unavailable')
-      captured = await ctx.captureOutputBody(new AbortController().signal, state)
+      captured = await ctx.captureOutputBody(new AbortController().signal, revision)
       if (
         generation !== currentDocGeneration() ||
         captured.view.isDestroyed ||
@@ -2312,7 +2340,7 @@ export async function exportHtml(ctx: FileActionContext, outPath?: string): Prom
       flow && (rules?.enabled || rules?.hangPunct)
         ? await exportWithNaturalTypography(
             view,
-            state ?? editor.state,
+            revision,
             options,
             flow,
             outputResourcesSignal(),

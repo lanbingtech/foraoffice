@@ -1022,26 +1022,267 @@ interface PreviewProps {
   closeDisabled?: boolean
 }
 
-export function PaginationPreview(props: PreviewProps) {
-  // Keep section, note and header/footer edits on the captured body's revision.
-  const initial = useRef(props)
+export type OutputPaperSettings = Pick<
+  PreviewProps,
+  | 'section'
+  | 'canvasTop'
+  | 'sections'
+  | 'delSectBreaks'
+  | 'blockPlans'
+  | 'endnoteItems'
+  | 'blockMetaOf'
+  | 'hfParts'
+  | 'colMode'
+  | 'colFlow'
+  | 'hf'
+  | 'legacyBands'
+  | 'resolveHf'
+>
+
+function neutralizeOutputPaper(pm: HTMLElement, settings: OutputPaperSettings) {
+  // Measure at zoom 1: CSS zoom rounds every box to device pixels, so dividing
+  // zoomed rects by the factor drifts from the zoom-1 clones the pages render
+  // (a long table accumulates rows of error — repeated headers overprint the
+  // first data row and page cuts land mid-row). Neutralizing the canvas zoom
+  // for the snapshot makes measurement and clone layout share one geometry.
+  const zoomHost = pm.closest<HTMLElement>('.doc-zoom')
+  const scaleProperty = zoomHost?.style.scale ? 'scale' : 'zoom'
+  const savedZoom = zoomHost?.style[scaleProperty] ?? ''
+  if (zoomHost) zoomHost.style[scaleProperty] = '1'
+  // switch the columned canvas to the single-flow measuring state (uniform: CSS columns
+  // off, width = column width; mixed: block translates off), matching engine column-flow
+  // coordinates. vAlign documents carry the same visual translates on the canvas
+  // (vAlignShiftSpecs) and the preview applies its own vOffset, so they must be
+  // neutralized here too or the shifted rects double-apply.
+  const { colMode, section, sections } = settings
+  const measureNeutralize =
+    colMode !== 'none' ||
+    section.vAlign === 'center' ||
+    section.vAlign === 'bottom' ||
+    sections.some(
+      (s) =>
+        s.settings.vAlign === 'center' ||
+        s.settings.vAlign === 'bottom' ||
+        sectionVertical(s.settings),
+    )
+  if (measureNeutralize) pm.classList.add('measuring-columns')
+  return () => {
+    if (measureNeutralize) pm.classList.remove('measuring-columns')
+    if (zoomHost) zoomHost.style[scaleProperty] = savedZoom
+  }
+}
+
+function measureOutputPaper(
+  view: EditorView,
+  settings: OutputPaperSettings,
+  pass: PageLayout | null | undefined,
+  solveRows: boolean,
+  refreshToc?: CapturedOutputBody['refreshToc'],
+) {
   const {
-    documentView,
-    captureOutputBody,
     section,
     canvasTop,
     sections,
+    delSectBreaks,
+    blockPlans,
+    endnoteItems,
+    blockMetaOf,
+    hfParts,
+    colMode,
+    colFlow,
+    hf,
+    legacyBands,
+    resolveHf,
+  } = settings
+  const pm = view.dom
+  const factor = 1
+  const origin = pm.getBoundingClientRect().top + canvasTop * factor
+  const { blocks, totalHeight, floats } = measureBlocks(pm, origin, factor, blockPlans?.(view))
+  const live = liveSectionsForDocument(sections, view.state.doc, delSectBreaks)
+  if (live.length > 0) assignSections(blocks, live)
+  const withEndnotes = appendEndnotesBlock(
+    blocks,
+    totalHeight,
+    endnoteItems ?? [],
+    FOOTNOTE_SEPARATOR_H,
+  )
+  // floating boxes below the flow end still need pages to land on; bottom-
+  // margin overhang stays on the page (same allowance as the canvas)
+  const lastSec = live.length > 0 ? live[live.length - 1].settings : section
+  const flowWithFloats = appendFloatSpillBlock(
+    blocks,
+    withEndnotes?.totalHeight ?? totalHeight,
+    floats,
+    lastSec ? twipsToPx(lastSec.marginBottom) : 0,
+  )
+  const flowH = flowWithFloats ?? withEndnotes?.totalHeight ?? totalHeight
+  const splitOut: SliceOutputs = {
+    rowSplits: [],
+    floatSplits: [],
+    ...(solveRows ? { rowFills: [] } : {}),
+  }
+  /** the preview's own slicing of this snapshot: the fallback without a
+   *  canvas pass, and the dev / e2e shadow of the canvas cuts */
+  const sliceHere = (): {
+    cuts: PageCut[]
+    geoms: SectionGeom[]
+    hfHs: SectionHfHeights[]
+    rowSplits: RowSplitPatch[]
+  } => {
+    if (live.length > 0) {
+      // each section's header/footer variant heights → body push-down (matching the canvas)
+      const refs = effectiveHfRefs(live)
+      const partOf = (i: number, kind: 'header' | 'footer', variant: HfVariant) => {
+        const rId = refs[i]?.[kind]?.[variant]
+        return rId ? hfParts[rId] : undefined
+      }
+      const hfHs = sectionHfHeights(
+        live,
+        resolveHf
+          ? (i, kind, variant) => resolveHf(live, i, kind, variant)
+          : (i, kind, variant) => {
+              const part = partOf(i, kind, variant)
+              const value = part
+                ? { text: part.text, pageNumber: part.hasPageNumber, paras: part.paras }
+                : null
+              if (variant !== 'default') return { value, images: part?.images }
+              // the parsed set carries the last section's default strips
+              const last = i === live.length - 1
+              return {
+                value: last ? (kind === 'header' ? hf.header : hf.footer) : value,
+                images: part?.images?.length ? part.images : last ? hf.images?.[kind] : undefined,
+              }
+            },
+        { titlePg: hf.titlePg, evenOddHf: hf.evenOddHf, legacyBands },
+      )
+      const geoms = sectionGeoms(live, hfHs, hf.evenOddHf)
+      // when the canvas column layout is inactive, measure as full-width single flow; the geometry drops column flow to match
+      if (colMode === 'none') for (const g of geoms) if (g.cols) g.cols = undefined
+      const computed = sliceWithLineSplit(blocks, geoms, flowH, factor, blockMetaOf, splitOut)
+      const cuts = buildPageCuts(blocks, computed, geoms, hfHs, {
+        evenOddHf: hf.evenOddHf,
+        titlePgOf:
+          live.length > 1 ? (si) => live[Math.min(si, live.length - 1)].titlePg : () => hf.titlePg,
+        pageNumberFmtOf: (si) => live[Math.min(si, live.length - 1)]?.pageNumberFmt,
+        floatSplits: splitOut.floatSplits,
+      })
+      return { cuts, geoms, hfHs, rowSplits: splitOut.rowSplits ?? [] }
+    }
+    const hfPx = hfVariantHeightsPx(
+      (kind, variant) => {
+        const strips = pageHfStrips(variant, undefined, hf)
+        return kind === 'header'
+          ? { value: strips.header, images: strips.headerImages }
+          : { value: strips.footer, images: strips.footerImages }
+      },
+      () => twipsToPx(section.pageWidth - section.marginLeft - section.marginRight),
+      hfStripGeom(section, legacyBands),
+      hf.titlePg,
+      hf.evenOddHf,
+    )
+    const singleGeom: SectionGeom = {
+      contentHeight:
+        twipsToPx(section.pageHeight) -
+        effectiveTopPx(section, hfPx.headerPx) -
+        effectiveBottomPx(section, hfPx.footerPx),
+      forceBreak: false,
+      ...singleVariantGeomOf(section, hfPx),
+      ...(sections[0]?.pageNumberStart !== undefined
+        ? { pageNumberStart: sections[0].pageNumberStart }
+        : {}),
+      ...(colFlow ? { cols: colFlow.cols } : {}),
+    }
+    const computed = sliceWithLineSplit(blocks, [singleGeom], flowH, factor, blockMetaOf, splitOut)
+    const cuts = buildPageCuts(blocks, computed, [singleGeom], [hfPx], {
+      evenOddHf: hf.evenOddHf,
+      titlePgOf: () => hf.titlePg,
+      pageNumberFmtOf: () => sections[0]?.pageNumberFmt,
+      floatSplits: splitOut.floatSplits,
+    })
+    return { cuts, geoms: [singleGeom], hfHs: [hfPx], rowSplits: splitOut.rowSplits ?? [] }
+  }
+  // the sheets print the canvas pass's cuts; the preview measures only for
+  // clone geometry. The shadow re-slices this snapshot and counts where it
+  // disagrees (previewCutMismatch, asserted 0 by the invariants e2e).
+  const shadow =
+    import.meta.env.DEV ||
+    (window as unknown as { __previewShadow?: boolean }).__previewShadow === true
+  let computed: PageCut[]
+  let liveGeoms: SectionGeom[]
+  let liveHfHs: SectionHfHeights[]
+  let rowSplits: RowSplitPatch[]
+  let previewCutDiag: string[] = []
+  let shadowed = false
+  if (pass && pass.cuts.length > 0) {
+    ;({ cuts: computed, geoms: liveGeoms, hfHeights: liveHfHs, rowSplits } = pass)
+    if (shadow) {
+      previewCutDiag = pageCutDiffs(computed, sliceHere().cuts)
+      shadowed = true
+    }
+  } else {
+    ;({ cuts: computed, geoms: liveGeoms, hfHs: liveHfHs, rowSplits } = sliceHere())
+  }
+  // A fresh edit can reach Print before the viewport has solved its split
+  // table rows. Apply their heights to this output view and measure again.
+  const fills = splitOut.rowFills && modelRowFills(blocks, splitOut.rowFills)
+  if (fills) {
+    const before = view.state
+    applyModelRowFills({ view, sourceFrom: 0, sourceTo: before.doc.content.size }, fills)
+    if (view.state !== before) return undefined
+  }
+  if (!computed.length) throw new Error('Pagination preview produced no pages')
+  // Render fields from the final cuts used to print these very same blocks.
+  if (refreshToc?.({ blocks, cuts: computed }, fills)) return undefined
+  return {
+    origin,
+    blocks,
+    floats,
+    live,
+    endnotesTop: withEndnotes?.top ?? null,
+    computed,
+    liveGeoms,
+    liveHfHs,
+    rowSplits,
+    previewCutDiag,
+    shadowed,
+  }
+}
+
+/** Refresh HTML's field values against the same paper and converged row heights as PDF and print. */
+export function settleHtmlPaperFields(
+  view: EditorView,
+  settings: OutputPaperSettings,
+  refreshToc: NonNullable<CapturedOutputBody['refreshToc']>,
+) {
+  const restore = neutralizeOutputPaper(view.dom, settings)
+  try {
+    for (let pass = 0; pass <= MAX_FOLLOW_UP_PASSES; pass++) {
+      if (measureOutputPaper(view, settings, undefined, true, refreshToc)) return
+    }
+    throw new Error('Output pagination did not converge')
+  } finally {
+    restore()
+  }
+}
+
+export function PaginationPreview(props: PreviewProps) {
+  // Keep section, note and header/footer edits on the captured body's revision.
+  const initial = useRef(props)
+  const settings =
+    initial.current.captureOutputBody || initial.current.backgroundOutput ? initial.current : props
+  const {
+    documentView,
+    captureOutputBody,
+    blockMetaOf,
+    section,
+    sections,
     legacyBands,
     mirrorMargins = false,
-    delSectBreaks,
     hfParts,
     colFlow,
-    colMode,
     hf,
     watermarkDirty,
     pendingWatermark,
-    blockMetaOf,
-    blockPlans,
     layout,
     pageFootnotesOf,
     footnotesBeneathText,
@@ -1052,9 +1293,7 @@ export function PaginationPreview(props: PreviewProps) {
     anchorBlocks,
     revisionBalloons,
     balloonKinds,
-  } = initial.current.captureOutputBody || initial.current.backgroundOutput
-    ? initial.current
-    : props
+  } = settings
   const { onExportPdf, onClose, suppressEscape, onReady, onError } = props
   const { t } = useI18n()
   const [slices, setSlices] = useState<PageCut[]>([])
@@ -1092,193 +1331,41 @@ export function PaginationPreview(props: PreviewProps) {
     sectionPageBox(secs[Math.min(sectionIdx, Math.max(secs.length - 1, 0))]?.settings ?? section)
       .contentWidth
 
-  function snapshot(view: EditorView, refreshToc?: CapturedOutputBody['refreshToc']) {
+  function snapshot(
+    view: EditorView,
+    refreshToc?: CapturedOutputBody['refreshToc'],
+    blockPlans?: CapturedOutputBody['blockPlans'],
+  ) {
     const pm = view.dom
     // before the gaps go: a pending canvas pass runs now and rebuilds its
     // widgets, which the clones below must not carry
     const pass = layout?.()
     clearPageGaps?.()
-    // Measure at zoom 1: CSS zoom rounds every box to device pixels, so dividing
-    // zoomed rects by the factor drifts from the zoom-1 clones the pages render
-    // (a long table accumulates rows of error — repeated headers overprint the
-    // first data row and page cuts land mid-row). Neutralizing the canvas zoom
-    // for the snapshot makes measurement and clone layout share one geometry.
-    const zoomHost = pm.closest<HTMLElement>('.doc-zoom')
-    const scaleProperty = zoomHost?.style.scale ? 'scale' : 'zoom'
-    const savedZoom = zoomHost?.style[scaleProperty] ?? ''
-    if (zoomHost) zoomHost.style[scaleProperty] = '1'
+    const restore = neutralizeOutputPaper(pm, settings)
     const factor = 1
-    // switch the columned canvas to the single-flow measuring state (uniform: CSS columns
-    // off, width = column width; mixed: block translates off), matching engine column-flow
-    // coordinates. vAlign documents carry the same visual translates on the canvas
-    // (vAlignShiftSpecs) and the preview applies its own vOffset, so they must be
-    // neutralized here too or the shifted rects double-apply.
-    const measureNeutralize =
-      colMode !== 'none' ||
-      section.vAlign === 'center' ||
-      section.vAlign === 'bottom' ||
-      sections.some(
-        (s) =>
-          s.settings.vAlign === 'center' ||
-          s.settings.vAlign === 'bottom' ||
-          sectionVertical(s.settings),
-      )
-    if (measureNeutralize) pm.classList.add('measuring-columns')
     try {
-      const origin = pm.getBoundingClientRect().top + canvasTop * factor
-      const { blocks, totalHeight, floats } = measureBlocks(pm, origin, factor, blockPlans?.(view))
-      const live = liveSectionsForDocument(sections, view.state.doc, delSectBreaks)
-      setSecs(live)
-      if (live.length > 0) assignSections(blocks, live)
-      const withEndnotes = appendEndnotesBlock(
-        blocks,
-        totalHeight,
-        endnoteItems ?? [],
-        FOOTNOTE_SEPARATOR_H,
+      const paper = measureOutputPaper(
+        view,
+        blockPlans ? { ...settings, blockPlans } : settings,
+        pass,
+        !!captureOutputBody,
+        refreshToc,
       )
-      // floating boxes below the flow end still need pages to land on; bottom-
-      // margin overhang stays on the page (same allowance as the canvas)
-      const lastSec = live.length > 0 ? live[live.length - 1].settings : section
-      const flowWithFloats = appendFloatSpillBlock(
+      if (!paper) return false
+      const {
+        origin,
         blocks,
-        withEndnotes?.totalHeight ?? totalHeight,
         floats,
-        lastSec ? twipsToPx(lastSec.marginBottom) : 0,
-      )
-      const flowH = flowWithFloats ?? withEndnotes?.totalHeight ?? totalHeight
-      setEndnotesTop(withEndnotes?.top ?? null)
-      const splitOut: SliceOutputs = {
-        rowSplits: [],
-        floatSplits: [],
-        ...(captureOutputBody ? { rowFills: [] } : {}),
-      }
-      /** the preview's own slicing of this snapshot: the fallback without a
-       *  canvas pass, and the dev / e2e shadow of the canvas cuts */
-      const sliceHere = (): {
-        cuts: PageCut[]
-        geoms: SectionGeom[]
-        hfHs: SectionHfHeights[]
-        rowSplits: RowSplitPatch[]
-      } => {
-        if (live.length > 0) {
-          // each section's header/footer variant heights → body push-down (matching the canvas)
-          const refs = effectiveHfRefs(live)
-          const partOf = (i: number, kind: 'header' | 'footer', variant: HfVariant) => {
-            const rId = refs[i]?.[kind]?.[variant]
-            return rId ? hfParts[rId] : undefined
-          }
-          const hfHs = sectionHfHeights(
-            live,
-            resolveHf
-              ? (i, kind, variant) => resolveHf(live, i, kind, variant)
-              : (i, kind, variant) => {
-                  const part = partOf(i, kind, variant)
-                  const value = part
-                    ? { text: part.text, pageNumber: part.hasPageNumber, paras: part.paras }
-                    : null
-                  if (variant !== 'default') return { value, images: part?.images }
-                  // the parsed set carries the last section's default strips
-                  const last = i === live.length - 1
-                  return {
-                    value: last ? (kind === 'header' ? hf.header : hf.footer) : value,
-                    images: part?.images?.length
-                      ? part.images
-                      : last
-                        ? hf.images?.[kind]
-                        : undefined,
-                  }
-                },
-            { titlePg: hf.titlePg, evenOddHf: hf.evenOddHf, legacyBands },
-          )
-          const geoms = sectionGeoms(live, hfHs, hf.evenOddHf)
-          // when the canvas column layout is inactive, measure as full-width single flow; the geometry drops column flow to match
-          if (colMode === 'none') for (const g of geoms) if (g.cols) g.cols = undefined
-          const computed = sliceWithLineSplit(blocks, geoms, flowH, factor, blockMetaOf, splitOut)
-          const cuts = buildPageCuts(blocks, computed, geoms, hfHs, {
-            evenOddHf: hf.evenOddHf,
-            titlePgOf:
-              live.length > 1
-                ? (si) => live[Math.min(si, live.length - 1)].titlePg
-                : () => hf.titlePg,
-            pageNumberFmtOf: (si) => live[Math.min(si, live.length - 1)]?.pageNumberFmt,
-            floatSplits: splitOut.floatSplits,
-          })
-          return { cuts, geoms, hfHs, rowSplits: splitOut.rowSplits ?? [] }
-        }
-        const hfPx = hfVariantHeightsPx(
-          (kind, variant) => {
-            const strips = pageHfStrips(variant, undefined, hf)
-            return kind === 'header'
-              ? { value: strips.header, images: strips.headerImages }
-              : { value: strips.footer, images: strips.footerImages }
-          },
-          () => canvasContentW,
-          hfStripGeom(section, legacyBands),
-          hf.titlePg,
-          hf.evenOddHf,
-        )
-        const singleGeom: SectionGeom = {
-          contentHeight:
-            twipsToPx(section.pageHeight) -
-            effectiveTopPx(section, hfPx.headerPx) -
-            effectiveBottomPx(section, hfPx.footerPx),
-          forceBreak: false,
-          ...singleVariantGeomOf(section, hfPx),
-          ...(sections[0]?.pageNumberStart !== undefined
-            ? { pageNumberStart: sections[0].pageNumberStart }
-            : {}),
-          ...(colFlow ? { cols: colFlow.cols } : {}),
-        }
-        const computed = sliceWithLineSplit(
-          blocks,
-          [singleGeom],
-          flowH,
-          factor,
-          blockMetaOf,
-          splitOut,
-        )
-        const cuts = buildPageCuts(blocks, computed, [singleGeom], [hfPx], {
-          evenOddHf: hf.evenOddHf,
-          titlePgOf: () => hf.titlePg,
-          pageNumberFmtOf: () => sections[0]?.pageNumberFmt,
-          floatSplits: splitOut.floatSplits,
-        })
-        return { cuts, geoms: [singleGeom], hfHs: [hfPx], rowSplits: splitOut.rowSplits ?? [] }
-      }
-      // the sheets print the canvas pass's cuts; the preview measures only for
-      // clone geometry. The shadow re-slices this snapshot and counts where it
-      // disagrees (previewCutMismatch, asserted 0 by the invariants e2e).
-      const shadow =
-        import.meta.env.DEV ||
-        (window as unknown as { __previewShadow?: boolean }).__previewShadow === true
-      let computed: PageCut[]
-      let liveGeoms: SectionGeom[]
-      let liveHfHs: SectionHfHeights[]
-      let rowSplits: RowSplitPatch[]
-      let previewCutDiag: string[] = []
-      let shadowed = false
-      if (pass && pass.cuts.length > 0) {
-        ;({ cuts: computed, geoms: liveGeoms, hfHeights: liveHfHs, rowSplits } = pass)
-        if (shadow) {
-          previewCutDiag = pageCutDiffs(computed, sliceHere().cuts)
-          shadowed = true
-        }
-      } else {
-        ;({ cuts: computed, geoms: liveGeoms, hfHs: liveHfHs, rowSplits } = sliceHere())
-      }
-      // A fresh edit can reach Print before the viewport has solved its split
-      // table rows. Apply their heights to this output view and measure again.
-      if (splitOut.rowFills) {
-        const before = view.state
-        applyModelRowFills(
-          { view, sourceFrom: 0, sourceTo: before.doc.content.size },
-          modelRowFills(blocks, splitOut.rowFills),
-        )
-        if (view.state !== before) return false
-      }
-      if (!computed.length) throw new Error('Pagination preview produced no pages')
-      // Render fields from the final cuts used to print these very same blocks.
-      if (refreshToc?.({ blocks, cuts: computed })) return false
+        live,
+        computed,
+        liveGeoms,
+        liveHfHs,
+        rowSplits,
+        previewCutDiag,
+        shadowed,
+      } = paper
+      setSecs(live)
+      setEndnotesTop(paper.endnotesTop)
       const lastIdx = computed.length - 1
       /** flow-coordinate bottom of page i's clip window (the last page opens to full capacity unless vertically aligned) */
       const winEndOf = (s: PageCut, i: number) => {
@@ -1593,8 +1680,7 @@ export function PaginationPreview(props: PreviewProps) {
       }
       return true
     } finally {
-      if (measureNeutralize) pm.classList.remove('measuring-columns')
-      if (zoomHost) zoomHost.style[scaleProperty] = savedZoom
+      restore()
     }
   }
 
@@ -1610,7 +1696,7 @@ export function PaginationPreview(props: PreviewProps) {
       try {
         if (controller.signal.aborted) return
         for (let pass = 0; pass <= MAX_FOLLOW_UP_PASSES; pass++) {
-          if (snapshot(body.view, body.refreshToc)) return
+          if (snapshot(body.view, body.refreshToc, body.blockPlans)) return
         }
         throw new Error('Output pagination did not converge')
       } finally {

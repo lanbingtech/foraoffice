@@ -1,4 +1,5 @@
 import type { Block, SectionSettings } from '@genoffice/docx-engine'
+import type { Editor } from '@tiptap/core'
 import type { EditorState, Transaction } from '@tiptap/pm/state'
 import type { EditorView } from '@tiptap/pm/view'
 import { sectionPageCounts } from '../pagination-slices'
@@ -8,6 +9,8 @@ import { connectModelLayout, layoutAppearance } from '../model-layout-client'
 import type { ModelLayoutEnvironment } from '../model-layout-environment'
 import type { ModelLayoutSeed } from '../pagination-model-edit'
 import type { ModelFlowSource } from '../pagination-model'
+import { mapPlanElements, type PlanOf } from '../pagination-plan'
+import type { ModelRowFills } from '../pagination-model-tables'
 import { paginateModelDocument, type ModelPageSettings } from '../pagination-model-layout'
 import type { AuthoredDocument } from './authored-document'
 import { refreshOutputToc, type TocGeometry } from './toc-refresh'
@@ -102,7 +105,8 @@ export interface ModelViewportOptions {
 
 export interface CapturedOutputBody {
   view: EditorView
-  refreshToc?: (geometry: TocGeometry) => boolean
+  blockPlans?(view: EditorView): PlanOf
+  refreshToc?: (geometry: TocGeometry, fills?: ModelRowFills) => boolean
   destroy(): void
 }
 
@@ -143,14 +147,15 @@ export function measurementHost(host: HTMLElement, scroller: HTMLElement) {
 /** Materialize this revision in document order, with the same node views,
  * section widths and typography used to measure the editable document. */
 export async function captureModelOutputBody(
-  options: Pick<ModelViewportOptions, 'owner' | 'host' | 'scroller' | 'source' | 'firstPageFloats'>,
+  options: Pick<ModelViewportOptions, 'host' | 'scroller' | 'source' | 'firstPageFloats'> & {
+    editor: Editor
+  },
   state: EditorState,
   signal: AbortSignal,
   fills?: ModelFlowSource['rowFills'],
   toc?: {
     dirty: boolean
     source: NonNullable<ModelViewportOptions['tocSource']>
-    layout?(source: ModelFlowSource): Promise<Layout>
   },
 ): Promise<CapturedOutputBody> {
   signal.throwIfAborted()
@@ -159,7 +164,7 @@ export async function captureModelOutputBody(
   paper.root.style.removeProperty('visibility')
   // Chromium supplies inherited line breaking on editing hosts. Reproduce it
   // on the inert parent so the projected ProseMirror view itself stays read-only.
-  paper.host.contentEditable = String(options.owner.editor.options.editable)
+  paper.host.contentEditable = String(options.editor.options.editable)
   let source: ModelFlowSource | undefined
   const destroy = () => {
     signal.removeEventListener('abort', destroy)
@@ -168,8 +173,6 @@ export async function captureModelOutputBody(
   }
   try {
     source = options.source(state, paper.host, signal, 'output')
-    const layout = await toc?.layout?.(source)
-    signal.throwIfAborted()
     const mounted = source.window.render(0, state.doc.childCount)
     const floats = options.firstPageFloats?.()
     const gaps = paginationGapsKey.get(state)
@@ -178,18 +181,25 @@ export async function captureModelOutputBody(
       view.updateState(view.state.reconfigure({ plugins: [...view.state.plugins, gaps] }))
       setPageGaps(view, [], { els: floats, key: 'output' })
     }
-    await source.prepare(mounted, layout?.rowFills ?? fills)
+    await source.prepare(mounted, fills)
     signal.throwIfAborted()
     mounted.view.dom.classList.remove('measuring-natural', 'measuring-columns')
     alignJoinedParagraphs(mounted.view.dom, 1, mounted.view)
-    const styles = options.owner.editor.storage.listNumbering?.styles
+    const styles = options.editor.storage.listNumbering?.styles
     const refreshToc =
       toc &&
       ((geometry: TocGeometry) =>
-        refreshOutputToc(mounted.view, geometry, toc.source, styles, toc.dirty, !layout))
-    if (layout) refreshToc?.(layout)
+        refreshOutputToc(mounted.view, geometry, toc.source, styles, toc.dirty, true))
     signal.addEventListener('abort', destroy, { once: true })
-    return { view: mounted.view, refreshToc, destroy }
+    // Float placement belongs to the source revision. The projection carries
+    // its decorations but does not own the editable float-position plugin.
+    const plans = source.plans
+    return {
+      view: mounted.view,
+      blockPlans: plans && ((view) => mapPlanElements(plans, view)),
+      refreshToc,
+      destroy,
+    }
   } catch (error) {
     destroy()
     throw error
@@ -226,7 +236,13 @@ export function startModelViewport(options: ModelViewportOptions) {
   let pending = false
   let scheduled = 0
   let result: Publication | undefined
-  let nextLayout: Promise<Layout | undefined> | undefined
+  let printedPaper:
+    | {
+        layout: { document: EditorState['doc']; geometry: TocGeometry; fills?: ModelRowFills }
+        signal: AbortSignal
+        partial: false
+      }
+    | undefined
   const mounts = new Map<number, PageMount>()
   let dispatching: number | undefined
   let active: number | undefined
@@ -467,11 +483,6 @@ export function startModelViewport(options: ModelViewportOptions) {
     const nextController = new AbortController()
     controller = nextController
     const { signal } = nextController
-    let finish!: (layout?: Layout) => void
-    nextLayout = new Promise((resolve) => {
-      finish = resolve
-    })
-    signal.addEventListener('abort', () => finish(), { once: true })
     const calculate = async () => {
       const settings = options.settings()
       const reader = foreground
@@ -504,7 +515,6 @@ export function startModelViewport(options: ModelViewportOptions) {
         canvas.style.height = `${last.top + last.height}px`
         if (partial) options.onPrefix?.(pages)
         else {
-          finish(layout)
           options.onLayout(layout, pages)
         }
         schedule()
@@ -547,11 +557,9 @@ export function startModelViewport(options: ModelViewportOptions) {
     }
     win.clearTimeout(editTimer)
     const start = () => {
-      void calculate()
-        .catch((error) => {
-          if (!signal.aborted && !disposed) options.onError(error)
-        })
-        .finally(() => finish())
+      void calculate().catch((error) => {
+        if (!signal.aborted && !disposed) options.onError(error)
+      })
     }
     if (result) editTimer = win.setTimeout(start, 80)
     else start()
@@ -587,11 +595,16 @@ export function startModelViewport(options: ModelViewportOptions) {
   return {
     refresh,
     reconfigure,
-    captureOutputBody(
+    async captureOutputBody(
       caller: AbortSignal,
       state = owner.read().state,
       dirty = false,
       purpose: 'html' | 'paged' = 'html',
+      settleHtml?: (
+        view: EditorView,
+        refresh: NonNullable<CapturedOutputBody['refreshToc']>,
+        blockPlans: CapturedOutputBody['blockPlans'],
+      ) => void,
     ) {
       const signal = AbortSignal.any([caller, lifetime.signal])
       let needsToc = false
@@ -600,45 +613,57 @@ export function startModelViewport(options: ModelViewportOptions) {
         if (field?.kind === 'tocLine' && (dirty || (field.anchor && !field.right?.trim())))
           needsToc = true
       })
-      if (purpose === 'paged') {
-        // The paper snapshot solves its own table fills and TOC from the complete
-        // body. Start at the natural row heights even if the owner has fills.
-        return captureModelOutputBody(
-          options,
-          state,
-          signal,
-          new Map(),
-          needsToc && options.tocSource ? { source: options.tocSource, dirty } : undefined,
-        )
-      }
-      const layout = completedOutputLayout(result, state.doc)
-      const pending = owner.read().state.doc === state.doc ? nextLayout : undefined
-      const settings = options.settings()
-      const toc =
-        needsToc && options.tocSource
-          ? {
-              source: options.tocSource,
-              dirty,
-              async layout(source: ModelFlowSource) {
-                if (layout) return layout
-                // Reuse the current layout job. If a later edit supersedes it, measure
-                // the click revision with its own frozen paper settings.
-                const complete =
-                  pending &&
-                  (await new Promise<Layout | undefined>((resolve, reject) => {
-                    const abort = () => reject(signal.reason)
-                    signal.addEventListener('abort', abort, { once: true })
-                    void pending.then((value) => {
-                      signal.removeEventListener('abort', abort)
-                      resolve(value)
-                    })
-                  }))
-                signal.throwIfAborted()
-                return complete ?? paginateModelDocument(source, settings)
+      const cached = purpose === 'html' ? completedOutputLayout(printedPaper, state.doc) : undefined
+      const toc = needsToc && options.tocSource ? { source: options.tocSource, dirty } : undefined
+      const generation = controller?.signal
+      const fills =
+        cached?.fills ??
+        (purpose === 'html' && !toc
+          ? completedOutputLayout(result, state.doc)?.rowFills
+          : new Map())
+      const body = await captureModelOutputBody(
+        { ...options, editor: owner.editor },
+        state,
+        signal,
+        fills,
+        toc,
+      )
+      const refresh = body.refreshToc
+      if (!refresh) return body
+      try {
+        if (cached && !refresh(cached.geometry)) return body
+        body.refreshToc = (geometry, rowFills) => {
+          if (refresh(geometry)) return true
+          if (generation && !generation.aborted && owner.read().state.doc === state.doc) {
+            // Keep only coordinates: a BlockBox retains the entire output DOM.
+            printedPaper = {
+              partial: false,
+              signal: generation,
+              layout: {
+                document: state.doc,
+                geometry: {
+                  blocks: geometry.blocks.map(({ top, docxIndex, sourcePos }) => ({
+                    top,
+                    docxIndex,
+                    sourcePos,
+                  })),
+                  cuts: geometry.cuts.map(({ start, display }) => ({ start, display })),
+                },
+                fills: rowFills,
               },
             }
-          : undefined
-      return captureModelOutputBody(options, state, signal, layout?.rowFills, toc)
+          }
+          return false
+        }
+        if (purpose === 'html') {
+          if (!settleHtml) throw new Error('Document paper geometry is unavailable')
+          settleHtml(body.view, body.refreshToc, body.blockPlans)
+        }
+        return body
+      } catch (error) {
+        body.destroy()
+        throw error
+      }
     },
     destroy() {
       disposed = true

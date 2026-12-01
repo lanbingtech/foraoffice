@@ -466,6 +466,9 @@ function serializeNode(
   }
   const leader = Object.keys(LEADER_BORDER).find((c) => el.classList.contains(c))
   if (leader) decls.push(`border-bottom:1px ${LEADER_BORDER[leader]} currentColor`)
+  // The field paints a long run of leader glyphs inside the measured tab width.
+  if (el.classList.contains('doc-toc-dots') && (cs.overflow === 'clip' || cs.overflow === 'hidden'))
+    decls.push(`overflow:${cs.overflow}`)
   const before = leader ? '' : pseudo(el, cs, '::before', win)
   const after = pseudo(el, cs, '::after', win)
   const attrs: string[] = []

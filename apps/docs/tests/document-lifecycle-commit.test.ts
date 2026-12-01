@@ -184,6 +184,42 @@ async function fixture() {
   }
 }
 
+it('exports native HTML with the current heading page without editing cached field results', async () => {
+  const { ctx, editor, writeHtml } = await fixture()
+  editor.commands.setContent({
+    type: 'doc',
+    content: [
+      {
+        type: 'docProtected',
+        attrs: { fieldDisplay: { kind: 'tocLine', left: 'Chapter', right: '19' } },
+      },
+      { type: 'docHeading', attrs: { level: 1 }, content: [{ type: 'text', text: 'Chapter' }] },
+    ],
+  })
+  ctx.captureOutputBody = vi.fn(async (_signal, revision = editor.state) => {
+    const paper = createModelMeasureWindow(document.createElement('div'), revision, {
+      nodeViews: editor.extensionManager.nodeViews,
+    })
+    const { view } = paper.render(0, revision.doc.childCount)
+    view.dom.querySelector('.doc-toc-page')!.textContent = 'ii'
+    return { view, destroy: () => paper.destroy() }
+  })
+  const before = editor.state.doc
+  for (const [dirty, expected] of [
+    [false, '19'],
+    [true, 'ii'],
+  ] as const) {
+    ctx.dirtyRef.current = dirty
+    expect(await exportHtml(ctx, '/chapter.html')).toBe(true)
+    const html = writeHtml.mock.lastCall![1]
+    const body = new DOMParser().parseFromString(html, 'text/html').body
+    expect(Array.from(body.querySelectorAll('span'), (el) => el.textContent)).toContain(expected)
+    expect(editor.view.dom.querySelector('.doc-toc-page')?.textContent).toBe('19')
+    expect(editor.state.doc).toBe(before)
+  }
+  expect(ctx.captureOutputBody).toHaveBeenCalledTimes(1)
+})
+
 it('commits opened body, identity and authored stores before its promise resolves', async () => {
   const { editor, ctx, runtime, assertCommitted, metadata, status } = await fixture()
   const bytes = await buildDocx({
@@ -478,7 +514,7 @@ it('edits, undoes and saves the complete prepared body while the native editor s
   ctx.captureOutputBody = (signal, state = owner.state) =>
     captureModelOutputBody(
       {
-        owner: documentOwner,
+        editor: owner,
         host,
         scroller,
         firstPageFloats: () => {
