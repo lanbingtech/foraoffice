@@ -17,6 +17,7 @@ import type { PrintDuplex, PrintPaper, PrinterInfo } from '../../shared/ipc'
 import { useI18n } from '../i18n/locale'
 import { parsePrintRange } from '../print-range'
 import { clearPrintZoom, setPrintZoom } from '../print-zoom'
+import { beginPrintCapture } from '../print-capture'
 
 type RangeMode = 'all' | 'current' | 'custom'
 
@@ -32,13 +33,12 @@ const pvPages = (): HTMLElement[] => [
   ...document.querySelectorAll<HTMLElement>('.pagination-preview .pv-page'),
 ]
 
-/** The document's own paper in twips, read off the first preview sheet: the
+/** The document's own paper in twips, read off the first selected sheet: the
  * pagination slices pages at the section geometry (96 px per inch), so the
  * sheet's layout box maps back 1:1. `offsetWidth`/`offsetHeight` ignore the
  * preview's visual zoom. Null when no sheet exists yet — the CUPS route then
  * keeps Chromium's default paper rather than printing a wrong size. */
-function paperOfPreview(): PrintPaper | undefined {
-  const page = pvPages()[0]
+function paperOfPreview(page: HTMLElement | undefined): PrintPaper | undefined {
   if (!page) return undefined
   const w = page.offsetWidth
   const h = page.offsetHeight
@@ -47,17 +47,19 @@ function paperOfPreview(): PrintPaper | undefined {
 }
 
 export function PrintDialog({
+  currentPage,
   onClose,
   setStatus,
   canPrint,
 }: {
+  currentPage: number
   onClose: () => void
   setStatus: (s: string) => void
   canPrint: () => boolean
 }) {
   const { t } = useI18n()
   const [pageCount, setPageCount] = useState(0)
-  const [page, setPage] = useState(0)
+  const [page, setPage] = useState(currentPage - 1)
   const [rangeMode, setRangeMode] = useState<RangeMode>('all')
   const [customRange, setCustomRange] = useState('')
   const [printing, setPrinting] = useState(false)
@@ -99,12 +101,12 @@ export function PrintDialog({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation()
-        onClose()
+        if (!printing) onClose()
       }
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [onClose])
+  }, [onClose, printing])
 
   const current = Math.min(page, Math.max(0, pageCount - 1))
   const ready = pageCount > 0
@@ -161,33 +163,41 @@ export function PrintDialog({
     if (!canPrint()) return
     const els = pvPages()
     if (!selected || selected.length === 0 || printing) return
+    const release = beginPrintCapture()
+    if (!release) return
     const sel = new Set(selected)
     setPrinting(true)
     // pv-print-skip only takes effect in the print stylesheet: the on-screen
     // (hidden) preview keeps its layout while unselected sheets don't print.
-    els.forEach((el, i) => el.classList.toggle('pv-print-skip', !sel.has(i)))
-    const scale = setPrintZoom('printer')
+    const last = selected[selected.length - 1]
+    els.forEach((el, i) => {
+      el.classList.toggle('pv-print-skip', !sel.has(i))
+      el.classList.toggle('pv-print-tail', i === last)
+    })
+    let printed = false
     try {
+      const scale = setPrintZoom('printer')
       const r = await getDocsHost().print(
         scale,
         systemDialog ? { deviceName: null } : { deviceName, copies, collate, duplex },
-        paperOfPreview(),
+        paperOfPreview(els[selected[0]]),
       )
-      if (r.ok) {
-        onClose()
-        return
-      }
+      printed = r.ok
       if (r.error) setStatus(t('appPrintFailed', { error: r.error }))
       // not ok without an error = canceled in the system dialog: keep the dialog open
+    } catch (error) {
+      setStatus(t('appPrintFailed', { error: String(error) }))
     } finally {
       clearPrintZoom()
-      els.forEach((el) => el.classList.remove('pv-print-skip'))
+      els.forEach((el) => el.classList.remove('pv-print-skip', 'pv-print-tail'))
       setPrinting(false)
+      release()
     }
+    if (printed) onClose()
   }
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={printing ? undefined : onClose}>
       <div className="modal print-dialog" onClick={(e) => e.stopPropagation()}>
         <h2>{t('appPrintTitle')}</h2>
         <div className="print-dialog-body">
@@ -331,7 +341,9 @@ export function PrintDialog({
           </div>
         </div>
         <div className="modal-actions">
-          <button onClick={onClose}>{t('appCancel')}</button>
+          <button onClick={onClose} disabled={printing}>
+            {t('appCancel')}
+          </button>
           <button
             className="primary"
             disabled={!ready || !selected || selected.length === 0 || printing}

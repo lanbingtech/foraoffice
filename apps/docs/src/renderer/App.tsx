@@ -61,10 +61,11 @@ import { FieldDialog } from './components/FieldDialog'
 import { DocumentCanvas } from './components/DocumentCanvas'
 import { locatePageLead } from './editor/page-lead-anchor'
 import { AuthoredDocument, AuthoredEditor } from './editor/authored-document'
+import { activePrintCapture, outputResourcesSignal } from './print-capture'
 import { createModelMeasureWindow } from './editor/model-measure-window'
 import { createModelMeasurePreparation } from './editor/model-measure-presentation'
 import { modelLayoutEnvironment } from './model-layout-environment'
-import { modelPageStories } from './editor/model-viewport-stories'
+import { modelPageStories, storyFloatImages } from './editor/model-viewport-stories'
 import { startModelViewport, type ModelViewportOptions } from './editor/model-viewport-session'
 import type { ModelPageSettings } from './pagination-model-layout'
 import { markdownPasteHtml } from './editor/markdown-paste'
@@ -540,6 +541,7 @@ import {
   exportImages as exportImagesImpl,
   loadFile as loadFileImpl,
   newFile as newFileImpl,
+  openPagePreview,
   printDoc as printDocImpl,
   save as saveImpl,
   saveExplicit,
@@ -996,7 +998,25 @@ export function App({
   const [readMode, setReadMode] = useState(false)
   const [showGrid, setShowGrid] = useState(false)
   const [splitView, setSplitView] = useState(false)
-  const [showPagePreview, setShowPagePreview] = useState(false)
+  // A model-backed preview keeps the immutable editing revision selected by its command.
+  const nextPreviewKey = useRef(0)
+  const [previewSource, setPreviewSource] = useState<{ key: number; state?: EditorState } | null>(
+    null,
+  )
+  const showPagePreview = !!previewSource
+  const [readyPreview, setReadyPreview] = useState<typeof previewSource>(null)
+  const previewReady = !!previewSource && previewSource === readyPreview
+  const onPreviewReady = useCallback(() => setReadyPreview(previewSource), [previewSource])
+  const setShowPagePreview = useCallback((show: boolean, state?: EditorState) => {
+    if (activePrintCapture()) return
+    if (!show) {
+      setReadyPreview(null)
+      setPreviewSource(null)
+      return
+    }
+    const next = { key: ++nextPreviewKey.current, state }
+    setPreviewSource((previous) => (state ? next : (previous ?? next)))
+  }, [])
   const [splitHtml, setSplitHtml] = useState('')
   const [showFind, setShowFind] = useState(false)
   const [imageDragOver, setImageDragOver] = useState(false)
@@ -2302,7 +2322,18 @@ export function App({
   const liveStylesRef = useRef<{ parsed: ParsedDocFull; styles: Map<string, StyleInfo> } | null>(
     null,
   )
+  const captureOutputBody = useCallback(
+    (signal: AbortSignal, state?: EditorState) => {
+      const session = modelSession.current
+      if (!session || fileCtxRef.current.editor !== modelOwner?.editor)
+        throw new DOMException('Document output session is no longer active', 'AbortError')
+      return session.captureOutputBody(AbortSignal.any([signal, outputResourcesSignal()]), state)
+    },
+    [modelOwner],
+  )
   fileCtxRef.current = {
+    getCommittedDocument: () => fileCtxRef.current.doc,
+    captureOutputBody: modelOwner ? captureOutputBody : undefined,
     commitDocumentState: (operation) => flushSync(operation),
     prepareBody:
       modelViewportEnabled && nativeEditor
@@ -2358,6 +2389,7 @@ export function App({
     pendingMixedExportRef,
     bumpPendingExportTick: () => setPendingExportTick((n) => n + 1),
     printAutoOpenedPreviewRef,
+    setExportLocksPreview,
     setShowPrintDialog,
     setStatus,
     setRecent,
@@ -3230,9 +3262,7 @@ export function App({
   )
   const exportImages = useCallback(() => exportImagesImpl(fileCtxRef.current), [])
   const printDoc = useCallback(() => printDocImpl(fileCtxRef.current), [])
-  const showPreview = useCallback(() => {
-    if (canOutputDocument(fileCtxRef.current, 'appPrintFailed')) setShowPagePreview(true)
-  }, [])
+  const showPreview = useCallback(() => openPagePreview(fileCtxRef.current), [])
 
   // for real-device verification: trigger export directly via CDP (same as __pageDebug)
   useEffect(() => {
@@ -3279,52 +3309,34 @@ export function App({
       setStatus(t('appExportPdfCanceled'))
       return
     }
-    // The ref keeps holding `pending` while the wait runs; every settle path
-    // must claim it (identity check + clear in one sync segment), so a loop
-    // superseded by a newer deferral dies silently instead of double-settling
-    // or exporting concurrently.
-    const claim = () => {
-      if (pendingMixedExportRef.current !== pending) return false
-      pendingMixedExportRef.current = false
-      return true
-    }
-    const timer = window.setTimeout(async () => {
-      // preview pages mount asynchronously; the export needs at least one.
-      // Never re-enter exportPdf without a page: the pageless paths would
-      // defer again (unbounded loop) or repeat an already-failed direct print.
-      for (let i = 0; i < 40 && !document.querySelector('.pv-page'); i++) {
-        await new Promise((r) => window.setTimeout(r, 250))
-        if (pendingMixedExportRef.current !== pending) return
-        if (!document.querySelector('.pagination-preview')) {
-          if (!claim()) return
-          pending.resolve(false)
-          setStatus(t('appExportPdfCanceled'))
-          return
-        }
-      }
-      if (!claim()) return
-      if (!document.querySelector('.pv-page')) {
-        pending.resolve(false)
-        setStatus(t('appExportPdfFailed', { error: 'pagination preview produced no pages' }))
-        return
-      }
-      setExportLocksPreview(true)
-      const ok = await exportPdf(pending.outPath).catch(() => false)
-      setExportLocksPreview(false)
-      // a Print the user started meanwhile owns the preview now
+    // Large output bodies can still be waiting for their fonts or images.
+    // Resume only after React has committed the complete set of preview sheets.
+    if (!previewReady) return
+    pendingMixedExportRef.current = false
+    void pending.resume().then((ok) => {
       if (pending.closePreview && !showPrintDialogRef.current) setShowPagePreview(false)
       pending.resolve(ok)
-    }, 1200)
-    return () => window.clearTimeout(timer)
-  }, [showPagePreview, pendingExportTick, exportPdf])
+    })
+  }, [showPagePreview, previewReady, pendingExportTick, setShowPagePreview])
+
+  const previewFailed = (error: unknown) => {
+    const pending = pendingMixedExportRef.current
+    pendingMixedExportRef.current = false
+    if (pending) pending.resolve(false)
+    printAutoOpenedPreviewRef.current = false
+    setShowPrintDialog(false)
+    setShowPagePreview(false)
+    setStatus(t(pending ? 'appExportPdfFailed' : 'appPrintFailed', { error: String(error) }))
+  }
 
   const closePrintDialog = useCallback(() => {
+    if (activePrintCapture()) return
     setShowPrintDialog(false)
     if (printAutoOpenedPreviewRef.current) {
       printAutoOpenedPreviewRef.current = false
       setShowPagePreview(false)
     }
-  }, [])
+  }, [setShowPagePreview])
 
   // ---- References: footnotes / endnotes ----
 
@@ -3964,9 +3976,9 @@ export function App({
   // the BlockPlan of the current editor state keyed by rendered element; built
   // per measure so a transaction between passes cannot leave it stale
   const blockPlans = useCallback(
-    (): PlanOf | undefined =>
-      editor && planProps
-        ? planByElement(editor.state.doc, editor.view, planProps, floatShiftsOf(editor.state))
+    (view = editor?.view): PlanOf | undefined =>
+      view && planProps
+        ? planByElement(view.state.doc, view, planProps, floatShiftsOf(view.state))
         : undefined,
     [editor, planProps],
   )
@@ -4193,6 +4205,37 @@ export function App({
     const pageLanguage = doc.parsed.autoHyphenation && doc.parsed.docDefaults?.lang
     const attributes = { class: 'doc-page', ...(pageLanguage ? { lang: pageLanguage } : {}) }
     const options: ModelViewportOptions = {
+      firstPageFloats: () => {
+        if (viewMode !== 'print' || readMode) return []
+        const first = hfSections[0]
+        const set = first?.settings ?? section
+        const pageNo = first?.pageNumberStart ?? 1
+        const variant = hfVariantOf(settings.cuts.titlePgOf?.(0), true, evenOddHf, pageNo)
+        const images = hfResolveAt(0, 'header', variant).images
+        const floats = storyFloatImages(images, watermarkDirty, pendingWatermarkImage)
+        const margins = pageMargins(set, pageNo, mirrorMargins)
+        const hf = hfVariantReservedPx(hfHeights[0], variant)
+        const box = sectionPageBox(set)
+        return floats.map((image) =>
+          makeHfFloatImgEl(
+            image,
+            {
+              pageW: box.width,
+              pageH: box.height,
+              marginLeft: twipsToPx(margins.left),
+              marginRight: twipsToPx(margins.right),
+              marginTop: effectiveTopPx(set, hf.headerPx),
+              marginBottom: effectiveBottomPx(set, hf.footerPx),
+              headerDist: box.headerDist,
+              sectMarginTop: twipsToPx(set.marginTop),
+              sectMarginBottom: twipsToPx(set.marginBottom),
+              paperX: pageLeftPx(set, paperWidthPx(hfSections, set)),
+              hostLeft: twipsToPx(set.marginLeft),
+            },
+            'lead',
+          ),
+        )
+      },
       isolated:
         modelViewportEnabled === 'isolated'
           ? { environment: modelLayoutEnvironment(doc.parsed), attributes, source: sourceData }
@@ -4302,6 +4345,8 @@ export function App({
     hfResolveAt,
     watermarkDirty,
     pendingWatermarkImage,
+    viewMode,
+    readMode,
   ])
 
   // real TOC page-number backfill: each heading's (docHeading) page from the
@@ -4991,15 +5036,11 @@ export function App({
             // row-anchored logos render inside the strip (off their anchor row), not on the float layer
             const split = (imgs?: HfImage[] | null) => ({
               images: imgs?.filter((img) => !img.floating || hfImageHangsOnPara(img)),
-              floats: [
-                ...(kind === 'header' && pendingWatermarkImage ? [pendingWatermarkImage] : []),
-                ...(imgs?.filter(
-                  (img) =>
-                    img.floating &&
-                    !hfImageHangsOnPara(img) &&
-                    !(watermarkDirty && (img.wordArt || img.watermark)),
-                ) ?? []),
-              ],
+              floats: storyFloatImages(
+                imgs,
+                watermarkDirty,
+                kind === 'header' ? pendingWatermarkImage : null,
+              ),
             })
             const si = secList ? Math.min(slices[pageIdx].section, secList.length - 1) : 0
             const variant: HfView = cuts[pageIdx].hf.variant
@@ -7932,6 +7973,29 @@ export function App({
   if (!authoredStores.every((value, index) => value === authoredStoresRef.current[index]))
     authoredStoresRef.current = authoredStores
   const runtimeStateVersion = authoredStoresRef.current
+  // The body is captured independently. A directory picker can stay open while
+  // host commands change a story, its page geometry or the print presentation.
+  const outputLayoutVersion = useRef<object>(null)
+  outputLayoutVersion.current = useMemo(
+    () => ({}),
+    [
+      runtimeStateVersion,
+      doc?.parsed,
+      header,
+      footer,
+      watermarkDirty,
+      docCss,
+      liveLineFactor,
+      revisionDisplay,
+      revisionFilter,
+      balloonMode,
+      commentsUi.cards,
+      tcOptions.balloonLines,
+      viewMode,
+      readMode,
+    ],
+  )
+  fileCtxRef.current.getOutputLayoutVersion = () => outputLayoutVersion.current
   const runtimeDocumentRef = useRef<RuntimeDocument | null>(null)
   runtimeDocumentRef.current =
     editor && doc && !tornDown
@@ -8101,6 +8165,9 @@ export function App({
   )
   if (runtimeDocumentRef.current) runtimeDocumentRef.current.annotations = docsAnnotations
   fileCtxRef.current.beforeDocumentReplace = (prepared) => {
+    setShowPagePreview(false)
+    setShowPrintDialog(false)
+    printAutoOpenedPreviewRef.current = false
     docsCommands.releaseAll()
     docsAnnotations.reset()
     if (!prepared && modelOwner && nativeEditor) {
@@ -9844,12 +9911,18 @@ export function App({
         />
       )}
 
-      {doc && editor && !modelOwner && showPagePreview && section && (
+      {doc && editor && showPagePreview && section && (
         <PaginationPreview
+          key={previewSource.key}
           documentView={editor.view}
+          captureOutputBody={
+            modelOwner ? (signal) => captureOutputBody(signal, previewSource.state) : undefined
+          }
+          onReady={onPreviewReady}
+          onError={previewFailed}
           section={section}
           canvasTop={canvasTop}
-          layout={layoutNow}
+          layout={modelOwner ? undefined : layoutNow}
           blockPlans={blockPlans}
           sections={sections}
           mirrorMargins={mirrorMargins}
@@ -9904,9 +9977,10 @@ export function App({
           }
           comments={commentsUi.cards ? comments : []}
           anchorBlocks={doc.parsed.blocks}
-          revisionView={balloonsActive && balloonMode !== 'inline' ? editor?.view : null}
+          revisionBalloons={balloonsActive && balloonMode !== 'inline'}
           balloonKinds={balloonRevKinds(balloonMode)}
           clearPageGaps={() => {
+            if (modelOwner) return
             // column-layout decorations stay: the preview measures with the block widths
             // (line boxes must keep column wrapping); transforms are neutralized by its
             // measuring-columns state. Row-fill heights stay too: a split declared-height
@@ -9922,7 +9996,7 @@ export function App({
               clearFloatShifts(wrap as HTMLElement)
             }
           }}
-          onExportPdf={() => void exportPdf()}
+          onExportPdf={() => void exportPdfImpl(fileCtxRef.current, undefined, 'preview')}
           onClose={() => {
             if (!exportLocksPreview) setShowPagePreview(false)
           }}
@@ -9932,9 +10006,11 @@ export function App({
 
       {doc && showPrintDialog && (
         <PrintDialog
+          key={previewSource?.key}
+          currentPage={pageInfo.current}
           onClose={closePrintDialog}
           setStatus={setStatus}
-          canPrint={() => canOutputDocument(fileCtxRef.current, 'appPrintFailed')}
+          canPrint={() => !exportLocksPreview && canOutputDocument(fileCtxRef.current)}
         />
       )}
 

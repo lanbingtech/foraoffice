@@ -394,6 +394,10 @@ function serializeNode(
   if (hasClass(el, SKIP_CLASSES) && !hasClass(el, KEEP_WIDGET_CLASSES)) return
   const cs = win.getComputedStyle(el)
   if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return
+  if (el.classList.contains('doc-field-pagebreak')) {
+    out.push('<div style="page-break-after:always"></div>')
+    return
+  }
   if (hasClass(el, UNWRAP_CLASSES)) {
     // diff children against the wrapper so its inherited review styling (e.g. insertion
     // color) is dropped rather than re-inlined on nested elements
@@ -420,6 +424,8 @@ function serializeNode(
     skipBorders: el.classList.contains('has-ppr-change'),
     positioned,
   })
+  if (el.classList.contains('page-break-before') && !decls.includes('page-break-before:always'))
+    decls.push('page-break-before:always')
   if (positioned) {
     const host = el.offsetParent as HTMLElement | null
     const side =
@@ -462,6 +468,13 @@ function pseudo(
   which: '::before' | '::after',
   win: Window,
 ): string {
+  // Chromium can resolve attr(data-page-break-label) to a quoted localized
+  // string. List paragraphs keep their number on ::before and the label on ::after.
+  if (
+    el.hasAttribute('data-page-break-label') &&
+    which === (el.classList.contains('doc-li') ? '::after' : '::before')
+  )
+    return ''
   const cs = win.getComputedStyle(el, which)
   if (!cs || cs.display === 'none' || cs.visibility === 'hidden') return ''
   if (CHROME_PSEUDO_CONTENT.test(cs.content)) return ''

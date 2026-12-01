@@ -1,5 +1,5 @@
 // Modified for ForaOffice: use the live document's section boundaries in print preview.
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type {
   CommentInfo,
   HeaderFooter,
@@ -64,11 +64,14 @@ import {
 import { bodyWindowHeight } from '../pagination-slices'
 export { bodyWindowHeight } from '../pagination-slices'
 import type { PlanOf } from '../pagination-plan'
+import { MAX_FOLLOW_UP_PASSES } from '../pagination-loop'
+import { applyModelRowFills, modelRowFills } from '../pagination-model-tables'
 import type { PageLayout } from '../editor/goto'
 import { hfVariantHeightsPx, sectionHfHeights } from '../hf-heights'
 import { pageMargins } from '../page-margins'
 import { cssFontFamily, FOOTNOTE_SEPARATOR_H } from '../line-metrics'
 import { syncPreviewLineNumbers } from '../editor/line-numbers'
+import type { CapturedOutputBody } from '../editor/model-viewport-session'
 import type { EditorView } from '@tiptap/pm/view'
 import {
   anchorPointFor,
@@ -929,38 +932,12 @@ function FloatHfImg({
   )
 }
 
-export function PaginationPreview({
-  documentView,
-  section,
-  canvasTop,
-  sections,
-  legacyBands,
-  mirrorMargins = false,
-  delSectBreaks,
-  hfParts,
-  colFlow,
-  colMode,
-  hf,
-  watermarkDirty,
-  pendingWatermark,
-  blockMetaOf,
-  blockPlans,
-  layout,
-  pageFootnotesOf,
-  footnotesBeneathText,
-  endnoteItems,
-  resolveHf,
-  clearPageGaps,
-  comments,
-  anchorBlocks,
-  revisionView,
-  balloonKinds,
-  onExportPdf,
-  onClose,
-  suppressEscape,
-}: {
+interface PreviewProps {
   /** Source document for pending and deleted section-boundary ownership. */
   documentView: EditorView
+  captureOutputBody?: (signal: AbortSignal) => Promise<CapturedOutputBody>
+  onReady: () => void
+  onError: (error: unknown) => void
   /** Canvas geometry (final section): clone width, single-section fallbacks */
   section: SectionSettings
   /** canvas content-area top (px): the first section's effective top margin, the paper's padding-top */
@@ -987,7 +964,7 @@ export function PaginationPreview({
   /** docxIndex → parse-layer pagination constraints (keepNext/widow/table-row flags) */
   blockMetaOf?: BlockMetaOf
   /** model-side block facts for measureBlocks (App builds them from the editor state) */
-  blockPlans?: () => PlanOf | undefined
+  blockPlans?: (view: EditorView) => PlanOf | undefined
   /** the canvas pass's layout (after any pending pass): the PageCut list the sheets print */
   layout?: () => PageLayout | null
   /** Per-page footnote collection (referencing page → entry list), for page-bottom rendering */
@@ -1016,14 +993,47 @@ export function PaginationPreview({
   /** parsed blocks: anchors for comment ranges that never produced a text mark (cross-paragraph / image / table ranges) */
   anchorBlocks?: AnchorBlock[]
   /** editor view while the canvas is in balloon mode (print view, All Markup): deletions / format changes print as margin balloons */
-  revisionView?: EditorView | null
+  revisionBalloons?: boolean
   /** revision balloon kinds of the current Show Markup → Balloons mode */
   balloonKinds?: ReadonlySet<RevSpot['kind']>
   onExportPdf: () => void
   onClose: () => void
   /** While true (e.g. the print dialog is stacked on top), Escape must not close the preview */
   suppressEscape?: boolean
-}) {
+}
+
+export function PaginationPreview(props: PreviewProps) {
+  // Keep section, note and header/footer edits on the captured body's revision.
+  const initial = useRef(props)
+  const {
+    documentView,
+    captureOutputBody,
+    section,
+    canvasTop,
+    sections,
+    legacyBands,
+    mirrorMargins = false,
+    delSectBreaks,
+    hfParts,
+    colFlow,
+    colMode,
+    hf,
+    watermarkDirty,
+    pendingWatermark,
+    blockMetaOf,
+    blockPlans,
+    layout,
+    pageFootnotesOf,
+    footnotesBeneathText,
+    endnoteItems,
+    resolveHf,
+    clearPageGaps,
+    comments,
+    anchorBlocks,
+    revisionBalloons,
+    balloonKinds,
+  } = props.captureOutputBody ? initial.current : props
+  const { onExportPdf, onClose, suppressEscape, onReady, onError } = props
   const { t } = useI18n()
   const [slices, setSlices] = useState<PageCut[]>([])
   const [splitCss, setSplitCss] = useState('')
@@ -1057,9 +1067,8 @@ export function PaginationPreview({
     sectionPageBox(secs[Math.min(sectionIdx, Math.max(secs.length - 1, 0))]?.settings ?? section)
       .contentWidth
 
-  useEffect(() => {
-    const pm = document.querySelector('.editor-scroll .ProseMirror') as HTMLElement | null
-    if (!pm) return
+  function snapshot(view: EditorView) {
+    const pm = view.dom
     // before the gaps go: a pending canvas pass runs now and rebuilds its
     // widgets, which the clones below must not carry
     const pass = layout?.()
@@ -1092,8 +1101,8 @@ export function PaginationPreview({
     if (measureNeutralize) pm.classList.add('measuring-columns')
     try {
       const origin = pm.getBoundingClientRect().top + canvasTop * factor
-      const { blocks, totalHeight, floats } = measureBlocks(pm, origin, factor, blockPlans?.())
-      const live = liveSectionsForDocument(sections, documentView.state.doc, delSectBreaks)
+      const { blocks, totalHeight, floats } = measureBlocks(pm, origin, factor, blockPlans?.(view))
+      const live = liveSectionsForDocument(sections, view.state.doc, delSectBreaks)
       setSecs(live)
       if (live.length > 0) assignSections(blocks, live)
       const withEndnotes = appendEndnotesBlock(
@@ -1113,6 +1122,11 @@ export function PaginationPreview({
       )
       const flowH = flowWithFloats ?? withEndnotes?.totalHeight ?? totalHeight
       setEndnotesTop(withEndnotes?.top ?? null)
+      const splitOut: SliceOutputs = {
+        rowSplits: [],
+        floatSplits: [],
+        ...(captureOutputBody ? { rowFills: [] } : {}),
+      }
       /** the preview's own slicing of this snapshot: the fallback without a
        *  canvas pass, and the dev / e2e shadow of the canvas cuts */
       const sliceHere = (): {
@@ -1121,7 +1135,6 @@ export function PaginationPreview({
         hfHs: SectionHfHeights[]
         rowSplits: RowSplitPatch[]
       } => {
-        const splitOut: SliceOutputs = { rowSplits: [], floatSplits: [] }
         if (live.length > 0) {
           // each section's header/footer variant heights → body push-down (matching the canvas)
           const refs = effectiveHfRefs(live)
@@ -1228,6 +1241,17 @@ export function PaginationPreview({
       } else {
         ;({ cuts: computed, geoms: liveGeoms, hfHs: liveHfHs, rowSplits } = sliceHere())
       }
+      // A fresh edit can reach Print before the viewport has solved its split
+      // table rows. Apply their heights to this output view and measure again.
+      if (splitOut.rowFills) {
+        const before = view.state
+        applyModelRowFills(
+          { view, sourceFrom: 0, sourceTo: before.doc.content.size },
+          modelRowFills(blocks, splitOut.rowFills),
+        )
+        if (view.state !== before) return false
+      }
+      if (!computed.length) throw new Error('Pagination preview produced no pages')
       const lastIdx = computed.length - 1
       /** flow-coordinate bottom of page i's clip window (the last page opens to full capacity unless vertically aligned) */
       const winEndOf = (s: PageCut, i: number) => {
@@ -1449,9 +1473,9 @@ export function PaginationPreview({
           : [],
       )
       setRevSpots(
-        revisionView
+        revisionBalloons
           ? measureRevisionSpots(
-              revisionView,
+              view,
               pm,
               anchorBlocks,
               origin,
@@ -1503,13 +1527,42 @@ export function PaginationPreview({
         setCloneKids(null)
         setHtml(Array.from(pm.children, (c) => cloneBlockHtml(c as HTMLElement)).join(''))
       }
+      return true
     } finally {
       if (measureNeutralize) pm.classList.remove('measuring-columns')
       if (zoomHost) zoomHost.style[scaleProperty] = savedZoom
     }
+  }
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const capture = async () => {
+      if (!captureOutputBody) {
+        snapshot(documentView)
+        return
+      }
+      const body = await captureOutputBody(controller.signal)
+      try {
+        if (controller.signal.aborted) return
+        for (let pass = 0; pass <= MAX_FOLLOW_UP_PASSES; pass++) {
+          if (snapshot(body.view)) return
+        }
+        throw new Error('Page table rows did not converge')
+      } finally {
+        body.destroy()
+      }
+    }
+    void capture().catch((error: unknown) => {
+      if (!controller.signal.aborted) onError(error)
+    })
+    return () => controller.abort()
     // snapshot: measure once on open; deps intentionally empty
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  useEffect(() => {
+    if (slices.length) onReady()
+  }, [slices, onReady])
 
   useEffect(() => {
     // stopPropagation cannot shield this window-level listener from the print

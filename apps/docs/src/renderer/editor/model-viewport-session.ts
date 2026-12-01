@@ -1,6 +1,9 @@
 import type { SectionSettings } from '@genoffice/docx-engine'
 import type { EditorState, Transaction } from '@tiptap/pm/state'
+import type { EditorView } from '@tiptap/pm/view'
 import { sectionPageCounts } from '../pagination-slices'
+import { alignJoinedParagraphs } from '../pagination-measure'
+import { paginationGapsKey, setPageGaps } from './pagination-gaps'
 import { connectModelLayout, layoutAppearance } from '../model-layout-client'
 import type { ModelLayoutEnvironment } from '../model-layout-environment'
 import type { ModelLayoutSeed } from '../pagination-model-edit'
@@ -65,6 +68,7 @@ export interface ModelViewportOptions {
   settings(): ModelPageSettings
   fallback: SectionSettings
   mirrorMargins: boolean
+  firstPageFloats?(): HTMLElement[]
   paintPaper?(
     page: ModelViewportPage,
     cut: Layout['cuts'][number],
@@ -74,6 +78,11 @@ export interface ModelViewportOptions {
   onPrefix?(pages: ModelViewportPage[]): void
   onLayout(layout: Layout, pages: ModelViewportPage[]): void
   onError(error: unknown): void
+}
+
+export interface CapturedOutputBody {
+  view: EditorView
+  destroy(): void
 }
 
 /** Reproduce the document CSS ancestry outside the scrollable flow. The visible
@@ -110,8 +119,49 @@ function measurementHost(host: HTMLElement, scroller: HTMLElement) {
   return { root, host: parent }
 }
 
+/** Materialize this revision in document order, with the same node views,
+ * section widths and typography used to measure the editable document. */
+export async function captureModelOutputBody(
+  options: Pick<ModelViewportOptions, 'host' | 'scroller' | 'source' | 'firstPageFloats'>,
+  state: EditorState,
+  signal: AbortSignal,
+  fills?: ModelFlowSource['rowFills'],
+): Promise<CapturedOutputBody> {
+  signal.throwIfAborted()
+  const paper = measurementHost(options.host, options.scroller)
+  // The serializer reads computed visibility. The paper is already offscreen.
+  paper.root.style.removeProperty('visibility')
+  let source: ModelFlowSource | undefined
+  const destroy = () => {
+    signal.removeEventListener('abort', destroy)
+    source?.window.destroy()
+    paper.root.remove()
+  }
+  try {
+    source = options.source(state, paper.host, signal)
+    const mounted = source.window.render(0, state.doc.childCount)
+    const floats = options.firstPageFloats?.()
+    const gaps = paginationGapsKey.get(state)
+    if (floats?.length && gaps) {
+      const view = mounted.view
+      view.updateState(view.state.reconfigure({ plugins: [...view.state.plugins, gaps] }))
+      setPageGaps(view, [], { els: floats, key: 'output' })
+    }
+    await source.prepare(mounted, fills)
+    signal.throwIfAborted()
+    mounted.view.dom.classList.remove('measuring-natural', 'measuring-columns')
+    alignJoinedParagraphs(mounted.view.dom, 1, mounted.view)
+    signal.addEventListener('abort', destroy, { once: true })
+    return { view: mounted.view, destroy }
+  } catch (error) {
+    destroy()
+    throw error
+  }
+}
+
 export function startModelViewport(options: ModelViewportOptions) {
   const { host, scroller, owner } = options
+  const lifetime = new AbortController()
   const win = host.ownerDocument.defaultView!
   const connect = () =>
     options.isolated
@@ -489,8 +539,17 @@ export function startModelViewport(options: ModelViewportOptions) {
   return {
     refresh,
     reconfigure,
+    captureOutputBody(caller: AbortSignal, state = owner.read().state) {
+      const signal = AbortSignal.any([caller, lifetime.signal])
+      const fills =
+        result?.layout.document === state.doc && !result.partial
+          ? result.layout.rowFills
+          : undefined
+      return captureModelOutputBody(options, state, signal, fills)
+    },
     destroy() {
       disposed = true
+      lifetime.abort()
       controller?.abort()
       resolution.removeEventListener('change', onScaleChanged)
       resize.disconnect()

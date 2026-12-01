@@ -4,7 +4,7 @@
  * output carries no app class names (jsdom resolves inline styles only, so
  * the cascade itself is exercised on the real app).
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { buildStandaloneHtml, resolveContent } from '../src/renderer/html-export'
 
 function mount(html: string): HTMLElement {
@@ -43,6 +43,37 @@ describe('buildStandaloneHtml', () => {
     expect(out).toMatch(/<td colspan="2" style="[^"]*width:200px/)
     expect(out).toContain('max-width:600px')
     expect(out).toMatch(/^<!DOCTYPE html>/)
+  })
+
+  it('writes authored page breaks and list numbers without the localized editing labels', () => {
+    const root = mount(
+      '<p class="page-break-before" data-page-break-label="分页符">Header</p>' +
+        '<p class="page-break-before doc-li" data-page-break-label="分页符">List item</p>' +
+        '<div class="doc-field-pagebreak"><span>分页符</span></div>',
+    )
+    const computed = window.getComputedStyle.bind(window)
+    const style = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+      if (!pseudo) return computed(el)
+      const marker = document.createElement('span')
+      marker.style.content =
+        el.hasAttribute('data-page-break-label') &&
+        pseudo === (el.classList.contains('doc-li') ? '::after' : '::before')
+          ? '"分页符"'
+          : el.classList.contains('doc-li') && pseudo === '::before'
+            ? '"1."'
+            : 'none'
+      return marker.style
+    })
+    try {
+      const html = buildStandaloneHtml(root, { title: '' })
+      expect(html).not.toContain('分页符')
+      expect(html).toContain('1.</span>List item')
+      expect(html.match(/page-break-before:always/g)).toHaveLength(2)
+      expect(html).toContain('page-break-after:always')
+    } finally {
+      style.mockRestore()
+      root.remove()
+    }
   })
 
   it('keeps the raised-run offset but drops the paragraph leading shift', () => {
