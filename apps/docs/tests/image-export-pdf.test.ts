@@ -121,6 +121,17 @@ it.each(['canceled', 'write failure', 'read failure', 'changed size', 'unexpecte
   },
 )
 
+it('reports both failures when an export fails and its temporary PDF cannot be released', async () => {
+  const take = vi.fn(async () => ({ ok: false, error: 'cleanup failure' }))
+  const result = takeImageExportPdf({ takeExportPdf: take }, target, async () => {
+    throw new Error('write failure')
+  })
+  await expect(result).rejects.toMatchObject({
+    errors: [new Error('write failure'), new Error('cleanup failure')],
+  })
+  expect(take.mock.calls).toEqual([[target.pdfPath, true]])
+})
+
 it('consumes base64 once from a legacy host and preserves binary bytes across decoding boundaries', async () => {
   const data = Buffer.alloc(128 * 1024 + 1)
   for (let i = 0; i < data.length; i++) data[i] = i % 253

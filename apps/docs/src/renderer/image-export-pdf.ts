@@ -18,6 +18,16 @@ function decodePdf(base64: string) {
   return bytes
 }
 
+async function releaseExportPdf(host: PdfReader, target: ImageExportTarget) {
+  if (target.chunkedPdf) {
+    const result = await host.takeExportPdf(target.pdfPath, true)
+    if (!result.ok) throw new Error(result.error ?? 'Could not release export PDF')
+  } else {
+    // Older hosts take just the path. A canceled job may not have written it yet.
+    await host.takeExportPdf(target.pdfPath)
+  }
+}
+
 /** Consume the authorized temp before rasterization, including failed or
  * canceled PDF production. The Electron result has one full byte buffer and
  * one bounded IPC slice at a time. */
@@ -53,16 +63,23 @@ export async function takeImageExportPdf(
       offset += data.length
     } while (offset < bytes.length)
     return bytes
-  } finally {
+  } catch (error) {
     if (!consumed) {
-      if (target.chunkedPdf) {
-        const released = await host.takeExportPdf(target.pdfPath, true)
-        if (!released.ok) throw new Error(released.error ?? 'Could not release export PDF')
-      } else {
-        // Older RPC hosts accept exactly the original path argument. A canceled
-        // job may never have created the file, so there are no bytes to consume.
-        await host.takeExportPdf(target.pdfPath)
+      consumed = true
+      try {
+        await releaseExportPdf(host, target)
+      } catch (cleanupError) {
+        throw new AggregateError(
+          [error, cleanupError],
+          'Image export and PDF cleanup both failed',
+          {
+            cause: cleanupError,
+          },
+        )
       }
     }
+    throw error
+  } finally {
+    if (!consumed) await releaseExportPdf(host, target)
   }
 }
