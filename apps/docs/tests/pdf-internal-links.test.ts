@@ -72,6 +72,46 @@ afterEach(() => {
 })
 
 describe('collectPdfInternalLinks', () => {
+  it('keeps a first-page link and its bookmark when the clip opens into the top margin', () => {
+    const pages = mount()
+    const body = pages[0].querySelector<HTMLElement>('[data-pv-body]')!
+    body.dataset.pvWin = '0.0'
+    body.dataset.pvCutInset = '96'
+    body.querySelector<HTMLElement>('h1')!.dataset.pvTargetFlowY = '30'
+    const link = body.querySelector<HTMLElement>('[data-toc-anchor]')!
+    link.getClientRects = () =>
+      [rect({ left: 10, top: 173, width: 80, height: 10 })] as unknown as DOMRectList
+    expect(
+      collectPdfInternalLinks(pages, [{ docxIndex: 5, hiddenBookmarks: ['_Toc1'] }]),
+    ).toContainEqual({
+      page: 0,
+      x: 0.1,
+      y: 0.865,
+      w: 0.8,
+      h: 0.05,
+      toPage: 0,
+      toY: 0.73,
+    })
+  })
+
+  it('uses the layout cut and sheet-local distances at a fractional width near the end of a long document', () => {
+    const pages = mount()
+    const body = pages[1].querySelector<HTMLElement>('[data-pv-body]')!
+    const clipTop = body.parentElement!.getBoundingClientRect().top
+    body.dataset.pvWin = '1000000.0'
+    // offsetWidth rounds the fractional CSS width. Extrapolating that ratio
+    // over a million pixels puts a bookmark hundreds of pixels before its sheet.
+    Object.defineProperty(body, 'offsetWidth', { value: 100 })
+    body.getBoundingClientRect = () =>
+      rect({ left: 0, top: clipTop - 1000000, width: 99.96, height: 1100000 })
+    for (const page of pages) {
+      page.querySelector<HTMLElement>('[data-pv-body] h1')!.dataset.pvTargetFlowY = '1000100'
+    }
+    const [link] = collectPdfInternalLinks(pages, [{ docxIndex: 5, hiddenBookmarks: ['_Toc1'] }])
+    expect(link.toPage).toBe(1)
+    expect(link.toY).toBeCloseTo(0.6, 3)
+  })
+
   it('places a bookmark on its measured source page when the first overscan clone lays it out earlier', () => {
     const pages = mount()
     for (const page of pages) {

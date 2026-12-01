@@ -26,8 +26,8 @@ interface PageBox {
 interface FlowWindow {
   page: PageBox
   start: number
-  /** viewport y of flow position 0 */
-  top: number
+  /** viewport y of the declared cut, including lifted or margin-opened clips */
+  cutTop: number
   /** rendered px per flow px (print-markup scale) */
   k: number
 }
@@ -50,7 +50,13 @@ function* flowWindows(pvPages: HTMLElement[]) {
       if (!clip) continue
       const cr = el.getBoundingClientRect()
       const k = el.offsetWidth > 0 && cr.width > 0 ? cr.width / el.offsetWidth : 1
-      yield { el, page, start: (clip.getBoundingClientRect().top - cr.top) / k, top: cr.top, k }
+      const clipTop = clip.getBoundingClientRect().top
+      // The slicer already records this cut in document coordinates. Inferring
+      // it from offsetWidth (integer pixels) compounds rounding across pages.
+      const start =
+        el.dataset.pvWin === undefined ? (clipTop - cr.top) / k : Number(el.dataset.pvWin)
+      const cutTop = clipTop + Number(el.dataset.pvCutInset ?? 0) * k
+      yield { el, page, start, cutTop, k }
     }
   }
 }
@@ -98,7 +104,9 @@ export function createPdfLinkCollector(blocks: BookmarkBlock[]) {
     if (prev && windowOrder(prev.win, win) <= 0) return
     const sourceY = el.dataset.pvTargetFlowY
     const flowY =
-      sourceY === undefined ? (el.getBoundingClientRect().top - win.top) / win.k : Number(sourceY)
+      sourceY === undefined
+        ? win.start + (el.getBoundingClientRect().top - win.cutTop) / win.k
+        : Number(sourceY)
     targets.set(key, { win, flowY, inset: Number(el.dataset.pvTargetInset ?? 0) })
   }
 
@@ -128,7 +136,7 @@ export function createPdfLinkCollector(blocks: BookmarkBlock[]) {
             win,
             idx,
             title,
-            flowY: ((r.top + r.bottom) / 2 - win.top) / win.k,
+            flowY: win.start + ((r.top + r.bottom) / 2 - win.cutTop) / win.k,
             rect: {
               page: page.index,
               x: x1 / page.width,
@@ -150,7 +158,7 @@ export function createPdfLinkCollector(blocks: BookmarkBlock[]) {
       const target = idx !== undefined ? byIdx.get(idx) : byTitle.get(title)
       if (!target || windowAt(windows, flowY) !== win) continue
       const dest = windowAt(windows, target.flowY)
-      const y = dest.top - dest.page.top + (target.flowY + target.inset) * dest.k
+      const y = dest.cutTop - dest.page.top + (target.flowY + target.inset - dest.start) * dest.k
       out.push({
         ...rect,
         toPage: dest.page.index,

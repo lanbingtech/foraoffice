@@ -2186,6 +2186,7 @@ export function PaginationPreview(props: PreviewProps) {
                         className="doc-page pv-content"
                         data-pv-body=""
                         data-pv-win={slice.start.toFixed(1)}
+                        data-pv-cut-inset={openTop + bodyLift || undefined}
                         dangerouslySetInnerHTML={{
                           __html: cloneKids
                             ? prunedCloneHtml(
