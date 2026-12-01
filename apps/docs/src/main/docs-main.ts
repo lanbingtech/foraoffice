@@ -2,6 +2,12 @@
 import { tDocsNative as tMain } from '../shared/native-i18n'
 import { createHash, randomUUID } from 'node:crypto'
 import { handOffBytes } from './byte-handoff'
+import {
+  cleanUpImageExportPdfs,
+  pdfOutputWriter,
+  readExportPdfChunk,
+  removeImageExportPdf,
+} from './image-export-pdf'
 import { disposeLayoutRenderer, registerLayoutRenderer } from './layout-renderer'
 import { RecoveryCopies } from '../services/recovery-copies'
 import { archiveOriginal as archiveDocxOriginal } from '../services/original-archive'
@@ -617,10 +623,6 @@ function canPdfWrite(wcId: number, filePath: string): boolean {
 const imageExportTemps = new Map<number, Set<string>>()
 const imageExportDirs = new Map<number, Set<string>>()
 
-function isImageExportTemp(wcId: number, filePath: string): boolean {
-  return imageExportTemps.get(wcId)?.has(filePath) === true
-}
-
 // Word's Ignore All lasts for the document session. Chromium has no
 // per-document skip list, so the word sits in the custom dictionary while a
 // renderer holds it and leaves when the last holder goes; the journal pulls
@@ -645,7 +647,8 @@ function dropDocWriter(wcId: number): void {
   docWritablePaths.delete(wcId)
   pdfWritablePaths.delete(wcId)
   openDocByWc.delete(wcId)
-  for (const p of imageExportTemps.get(wcId) ?? []) void rm(p, { force: true })
+  cleanUpImageExportPdfs(imageExportTemps.get(wcId))
+  imageExportTemps.get(wcId)?.clear()
   imageExportTemps.delete(wcId)
   imageExportDirs.delete(wcId)
   docDiskStates.delete(wcId)
@@ -2557,6 +2560,11 @@ export function registerDocsIpc(): void {
         filePath = result.filePath
         allowPdfWrite(event.sender.id, filePath)
       }
+      const writePdf = pdfOutputWriter(
+        filePath,
+        imageExportTemps.get(event.sender.id),
+        openGeneratedFile,
+      )
       try {
         const printed = await event.sender.printToPDF({
           printBackground: true,
@@ -2569,8 +2577,7 @@ export function registerDocsIpc(): void {
           ...pdfScale(scale),
         })
         const data = await withInternalLinks(printed, links)
-        await atomicWriteFile(filePath, data)
-        if (!isImageExportTemp(event.sender.id, filePath)) openGeneratedFile(filePath)
+        await writePdf(data)
         return { ok: true, path: filePath }
       } catch (err) {
         // path is already authorized, so the renderer can retry chunked to the same target
@@ -2588,6 +2595,7 @@ export function registerDocsIpc(): void {
   })
 
   ipcMain.handle('docs:pick-export-images-target', async (event) => {
+    cleanUpImageExportPdfs()
     let dir = testExportDir
     if (!dir) {
       const r = await openDialog(event, {
@@ -2596,28 +2604,34 @@ export function registerDocsIpc(): void {
       })
       dir = r.canceled ? null : (r.filePaths[0] ?? null)
     }
-    if (!dir) return null
+    if (!dir || event.sender.isDestroyed() || tornDownWcIds.has(event.sender.id)) return null
     const wcId = event.sender.id
     const pdfPath = join(tmpdir(), `genoffice-docs-images-${randomUUID()}.pdf`)
     allowPdfWrite(wcId, pdfPath)
     imageExportTemps.set(wcId, (imageExportTemps.get(wcId) ?? new Set()).add(pdfPath))
     imageExportDirs.set(wcId, (imageExportDirs.get(wcId) ?? new Set()).add(dir))
-    return { dir, pdfPath }
+    return { dir, pdfPath, chunkedPdf: true }
   })
 
-  ipcMain.handle('docs:take-export-pdf', async (event, pdfPath: string) => {
+  ipcMain.handle('docs:read-export-pdf-chunk', (event, path: unknown, offset: unknown) =>
+    readExportPdfChunk(imageExportTemps.get(event.sender.id), path, offset),
+  )
+
+  ipcMain.handle('docs:take-export-pdf', async (event, pdfPath: string, discardOnly?: boolean) => {
     const temps = imageExportTemps.get(event.sender.id)
     if (typeof pdfPath !== 'string' || !temps?.has(pdfPath)) {
       return { ok: false, error: 'not an image-export temp file' }
     }
     temps.delete(pdfPath)
+    pdfWritablePaths.get(event.sender.id)?.delete(pdfPath)
     try {
+      if (discardOnly === true) return { ok: true }
       const data = await readFile(pdfPath)
       return { ok: true, base64: data.toString('base64') }
     } catch (err) {
       return { ok: false, error: String(err) }
     } finally {
-      await rm(pdfPath, { force: true })
+      await removeImageExportPdf(pdfPath)
     }
   })
 
@@ -2768,6 +2782,11 @@ export function registerDocsIpc(): void {
         filePath = result.filePath
         allowPdfWrite(event.sender.id, filePath)
       }
+      const writePdf = pdfOutputWriter(
+        filePath,
+        imageExportTemps.get(event.sender.id),
+        openGeneratedFile,
+      )
       try {
         const { PDFDocument } = await import('pdf-lib')
         const merged = await PDFDocument.create()
@@ -2777,8 +2796,7 @@ export function registerDocsIpc(): void {
           for (const page of pages) merged.addPage(page)
         }
         if (Array.isArray(links) && links.length > 0) addPdfInternalLinks(merged, links)
-        await atomicWriteFile(filePath, Buffer.from(await merged.save()))
-        if (!isImageExportTemp(event.sender.id, filePath)) openGeneratedFile(filePath)
+        await writePdf(Buffer.from(await merged.save()))
         return { ok: true, path: filePath }
       } catch (err) {
         return { ok: false, error: String(err) }

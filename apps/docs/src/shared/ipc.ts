@@ -2,6 +2,13 @@
 import type { DocsErrorCode, DocsSaveOutcome } from './operation-result'
 import type { Lang } from '@genoffice/i18n'
 
+export interface ImageExportTarget {
+  dir: string
+  pdfPath: string
+  /** This host supports bounded binary reads and discard-only temp cleanup. */
+  chunkedPdf?: true
+}
+
 export interface OpenFileResult {
   path: string
   name: string
@@ -699,9 +706,16 @@ export interface DocsEditorApi {
   ): Promise<{ ok: boolean; path?: string; error?: string }>
   /** Export as images: the folder picker plus a pre-authorized temp PDF path the
    *  regular PDF export writes to silently (no reveal, no open) */
-  pickExportImagesTarget(): Promise<{ dir: string; pdfPath: string } | null>
+  pickExportImagesTarget(): Promise<ImageExportTarget | null>
+  readExportPdfChunk?(
+    pdfPath: string,
+    offset: number,
+  ): Promise<{ data: Uint8Array; fileSize: number }>
   /** Read back and delete the temp PDF written for an image export */
-  takeExportPdf(pdfPath: string): Promise<{ ok: boolean; base64?: string; error?: string }>
+  takeExportPdf(
+    pdfPath: string,
+    discardOnly?: boolean,
+  ): Promise<{ ok: boolean; base64?: string; error?: string }>
   /** Write one page PNG into the folder chosen by pickExportImagesTarget */
   writeExportImage(
     dir: string,

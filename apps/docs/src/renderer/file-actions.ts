@@ -130,6 +130,7 @@ import {
 } from './print-capture'
 import { collectPdfInternalLinks, createPdfLinkCollector } from './pdf-internal-links'
 import type { PdfInternalLink } from '../shared/ipc'
+import { takeImageExportPdf } from './image-export-pdf'
 import { showToast } from './components/toast-bus'
 import { buildStandaloneHtml } from './html-export'
 import { aiPanelInitiallyOpen } from '@genoffice/ui/editor'
@@ -2134,16 +2135,9 @@ export async function exportImages(ctx: FileActionContext): Promise<boolean> {
     state = authoredOutputState(ctx)
   })
   const layoutVersion = state && ctx.getOutputLayoutVersion?.()
-  const target = await getDocsHost().pickExportImagesTarget()
+  const host = getDocsHost()
+  const target = await host.pickExportImagesTarget()
   if (!target) return false
-  if (
-    generation !== currentDocGeneration() ||
-    (state && ctx.getOutputLayoutVersion?.() !== layoutVersion)
-  ) {
-    await getDocsHost().takeExportPdf(target.pdfPath)
-    return false
-  }
-  ctx.setStatus(t('appExportingImages'))
   const fail = (error: string) => {
     ctx.setStatus(t('appExportImagesFailed', { error }))
     return false
@@ -2164,21 +2158,24 @@ export async function exportImages(ctx: FileActionContext): Promise<boolean> {
       if (!pdfDone.some((re) => re.test(s))) ctx.setStatus(s)
     },
   }
-  if (!(await exportPdf(staged, target.pdfPath, state))) {
-    void getDocsHost().takeExportPdf(target.pdfPath)
-    return false
-  }
-  const pdf = await getDocsHost().takeExportPdf(target.pdfPath)
-  if (!pdf.ok || !pdf.base64) return fail(pdf.error ?? '')
   const baseName = doc.fileName.replace(/\.docx$/i, '')
   try {
+    const bytes = await takeImageExportPdf(host, target, async () => {
+      if (
+        generation !== currentDocGeneration() ||
+        (state && ctx.getOutputLayoutVersion?.() !== layoutVersion)
+      )
+        return false
+      ctx.setStatus(t('appExportingImages'))
+      return exportPdf(staged, target.pdfPath, state)
+    })
+    if (!bytes) return false
     const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
     const { default: workerUrl } = await import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url')
     pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
-    const bytes = Uint8Array.from(atob(pdf.base64), (c) => c.charCodeAt(0))
     const task = pdfjs.getDocument({ data: bytes, useWasm: false })
-    const pdfDoc = await task.promise
     try {
+      const pdfDoc = await task.promise
       const count = pdfDoc.numPages
       ctx.setStatus(t('appExportImagesProgress', { count }))
       const pad = count >= 100 ? 3 : 2
@@ -2198,7 +2195,7 @@ export async function exportImages(ctx: FileActionContext): Promise<boolean> {
         for (let o = 0; o < u8.length; o += 0x8000) {
           b64 += String.fromCharCode(...u8.subarray(o, o + 0x8000))
         }
-        const r = await getDocsHost().writeExportImage(
+        const r = await host.writeExportImage(
           target.dir,
           `${baseName}-${String(i).padStart(pad, '0')}.png`,
           btoa(b64),
