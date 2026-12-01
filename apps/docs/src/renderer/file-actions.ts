@@ -132,7 +132,8 @@ import {
 } from './print-capture'
 import { collectPdfInternalLinks, createPdfLinkCollector } from './pdf-internal-links'
 import type { PdfInternalLink, PrintPaper } from '../shared/ipc'
-import { takeImageExportPdf } from './image-export-pdf'
+import { takeImageExportPdf, releaseExportPdf } from './image-export-pdf'
+import { rasterPdfPages } from './raster-pdf-pages'
 import { showToast } from './components/toast-bus'
 import { buildStandaloneHtml } from './html-export'
 import { exportWithNaturalTypography, type HtmlFlowFactory } from './editor/model-html-typography'
@@ -1921,6 +1922,15 @@ function chunkPrintGroups(groups: PrintGroup[], size: number): PrintGroup[] {
 }
 
 type PageBatch = { w: number; h: number; indices: number[] }
+type ImageOutput = {
+  capture(
+    batch: PageBatch,
+    scale: number,
+    total: number,
+  ): Promise<{ ok: boolean; error?: string; base64?: never }>
+  finish(): Promise<void>
+  discard(): Promise<void>
+}
 
 async function capturePrintBatches(
   pages: HTMLElement[],
@@ -1928,6 +1938,7 @@ async function capturePrintBatches(
   scale: number,
   job?: { mount?: RenderPrintPages; signal: AbortSignal },
   record?: (sheets: HTMLElement[]) => void,
+  images?: ImageOutput,
 ): Promise<string[]> {
   const parts: string[] = []
   // every printToPDF flips the whole document between print and screen media;
@@ -1952,8 +1963,11 @@ async function capturePrintBatches(
       })
       if (job?.mount) await job.mount(indices, job.signal, activePrintCapture())
       job?.signal.throwIfAborted()
-      const part = await getDocsHost().printPdfBuffer(w, h, scale)
+      const part = images
+        ? await images.capture({ w, h, indices }, scale, pages.length)
+        : await getDocsHost().printPdfBuffer(w, h, scale)
       job?.signal.throwIfAborted()
+      if (part.ok && images) continue
       if (part.ok && part.base64) {
         record?.(indices.map((i) => pages[i]))
         parts.push(part.base64)
@@ -2057,13 +2071,14 @@ function deferExportToPreview(
   ctx: FileActionContext,
   outPath: string | undefined,
   state: EditorState | undefined,
+  images?: ImageOutput,
 ): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     const closePreview = !document.querySelector('.pagination-preview')
     const generation = currentDocGeneration()
     ctx.pendingMixedExportRef.current = {
       resume: async () =>
-        generation === currentDocGeneration() && exportPdf(ctx, outPath, 'preview'),
+        generation === currentDocGeneration() && exportPdf(ctx, outPath, 'preview', images),
       resolve,
       closePreview,
     }
@@ -2090,6 +2105,7 @@ export async function exportPdf(
   ctx: FileActionContext,
   outPath?: string,
   source?: EditorState | 'preview',
+  images?: ImageOutput,
 ): Promise<boolean> {
   const { doc } = ctx
   if (!doc || !canOutputDocument(ctx)) return false
@@ -2108,19 +2124,19 @@ export async function exportPdf(
     // The preview toolbar and deferred export both own the sheets already displayed.
     const state = source === 'preview' ? undefined : (source ?? pagedOutputState(ctx))
     if (state || (source !== 'preview' && ctx.previewIsStale?.()))
-      return deferExportToPreview(ctx, outPath, state)
+      return deferExportToPreview(ctx, outPath, state, images)
     // with the pagination preview open: group by actual pv-page size. Mixed paper →
     // print group by group (other pages hidden for printing), then merge in page order
     // with pdf-lib; each page keeps its section's paper size
     const pvPages = [...document.querySelectorAll<HTMLElement>('.pagination-preview .pv-page')]
     if (pvPages.length > 0) {
       const renderPages = ctx.getPreviewPageRenderer?.()
-      if (renderPages) groupJob = new AbortController()
+      if (renderPages || images) groupJob = new AbortController()
       release = beginPrintCapture(groupJob)
       if (!release) return false
-      ctx.setPreviewExportState?.(renderPages ? 'cancelable' : 'locked')
+      ctx.setPreviewExportState?.(groupJob ? 'cancelable' : 'locked')
       // measured before the print zoom: fractions of each page box
-      const links = renderPages ? [] : collectPdfInternalLinks(pvPages, doc.parsed.blocks)
+      const links = renderPages || images ? [] : collectPdfInternalLinks(pvPages, doc.parsed.blocks)
       const scale = setPrintZoom()
       const pxToTwips = (px: number) => Math.round((px / 96) * 1440)
       let groups: PrintGroup[] = []
@@ -2137,6 +2153,34 @@ export async function exportPdf(
       // group-merge path so each print job stays small.
       if (pvPages.length > PDF_PRINT_GROUP_PAGES)
         groups = chunkPrintGroups(groups, PDF_PRINT_GROUP_PAGES)
+      if (images && groupJob) {
+        ctx.setStatus(t('appExportImagesProgress', { count: pvPages.length }))
+        const signal = groupJob.signal
+        const discard = () => {
+          void images.discard().catch(() => {})
+        }
+        signal.addEventListener('abort', discard, { once: true })
+        try {
+          await capturePrintBatches(
+            pvPages,
+            groups.map(({ w, h, from, to }) => ({
+              w,
+              h,
+              indices: Array.from({ length: to - from + 1 }, (_, i) => from + i),
+            })),
+            scale,
+            { ...(renderPages && { mount: renderPages }), signal },
+            undefined,
+            images,
+          )
+          commitGroupedPrint(signal)
+          ctx.setPreviewExportState?.('locked')
+          await images.finish()
+          return true
+        } finally {
+          signal.removeEventListener('abort', discard)
+        }
+      }
       if (groups.length > 1) {
         return await printGroupsMerged(
           ctx,
@@ -2193,12 +2237,12 @@ export async function exportPdf(
       ).map((st) => `${st.pageWidth}x${st.pageHeight}`),
     )
     if (sizes.size > 1) ctx.setStatus(t('appMixedExportOpening'))
-    return deferExportToPreview(ctx, outPath, undefined)
+    return deferExportToPreview(ctx, outPath, undefined, images)
   } catch (error) {
     ctx.setStatus(
       groupJob?.signal.aborted
         ? t('appExportPdfCanceled')
-        : t('appExportPdfFailed', { error: String(error) }),
+        : t(images ? 'appExportImagesFailed' : 'appExportPdfFailed', { error: String(error) }),
     )
     return false
   } finally {
@@ -2209,9 +2253,6 @@ export async function exportPdf(
     }
   }
 }
-
-/** PNG resolution of "Export as Images" (2x the 96 dpi screen page) */
-const IMAGE_EXPORT_DPI = 192
 
 /** Export as images: the PDF export (same pagination, mixed paper and chunking)
     runs against a temp file, which pdf.js then rasterizes one page per PNG into
@@ -2249,54 +2290,73 @@ export async function exportImages(ctx: FileActionContext): Promise<boolean> {
     },
   }
   const baseName = doc.fileName.replace(/\.docx$/i, '')
+  const produce = async (images?: ImageOutput) => {
+    if (
+      generation !== currentDocGeneration() ||
+      (state && ctx.getOutputLayoutVersion?.() !== layoutVersion)
+    )
+      return false
+    ctx.setStatus(t('appExportingImages'))
+    return exportPdf(staged, target.pdfPath, state, images)
+  }
+  let count = 0
   try {
-    const bytes = await takeImageExportPdf(host, target, async () => {
-      if (
-        generation !== currentDocGeneration() ||
-        (state && ctx.getOutputLayoutVersion?.() !== layoutVersion)
-      )
-        return false
-      ctx.setStatus(t('appExportingImages'))
-      return exportPdf(staged, target.pdfPath, state)
-    })
-    if (!bytes) return false
-    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
-    const { default: workerUrl } = await import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url')
-    pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
-    const task = pdfjs.getDocument({ data: bytes, useWasm: false })
-    try {
-      const pdfDoc = await task.promise
-      const count = pdfDoc.numPages
-      ctx.setStatus(t('appExportImagesProgress', { count }))
-      const pad = count >= 100 ? 3 : 2
-      const canvas = document.createElement('canvas')
-      for (let i = 1; i <= count; i++) {
-        const page = await pdfDoc.getPage(i)
-        const viewport = page.getViewport({ scale: IMAGE_EXPORT_DPI / 72 })
-        canvas.width = Math.round(viewport.width)
-        canvas.height = Math.round(viewport.height)
-        await page.render({ canvas, viewport }).promise
-        page.cleanup()
-        const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/png'))
-        if (!blob) return fail('PNG encoding failed')
-        const png = await blob.arrayBuffer()
-        let b64 = ''
-        const u8 = new Uint8Array(png)
-        for (let o = 0; o < u8.length; o += 0x8000) {
-          b64 += String.fromCharCode(...u8.subarray(o, o + 0x8000))
-        }
-        const r = await host.writeExportImage(
-          target.dir,
-          `${baseName}-${String(i).padStart(pad, '0')}.png`,
-          btoa(b64),
-        )
-        if (!r.ok) return fail(r.error ?? '')
+    const writeBatch = target.rasterBatches && host.exportImageBatch
+    if (writeBatch) {
+      let released: Promise<void> | undefined
+      const discard = () => (released ??= releaseExportPdf(host, target))
+      try {
+        const ok = await produce({
+          capture: async ({ w, h, indices }, scale, total) => {
+            count = total
+            const result = await writeBatch.call(host, {
+              pdfPath: target.pdfPath,
+              baseName,
+              first: indices[0] + 1,
+              pages: indices.length,
+              total,
+              w,
+              h,
+              scale,
+            })
+            if (!result.ok && !result.retryCapture)
+              throw new Error(result.error ?? 'PNG encoding failed')
+            return result
+          },
+          finish: async () => {
+            const result = await writeBatch.call(host, { pdfPath: target.pdfPath, finish: true })
+            if (!result.ok) throw new Error(result.error ?? 'Image export failed')
+          },
+          discard,
+        })
+        if (!ok) return false
+      } finally {
+        await discard()
       }
-      ctx.setStatus(t('appExportImagesDone', { count, dir: target.dir }))
-      return true
-    } finally {
-      await task.destroy()
+    } else {
+      const bytes = await takeImageExportPdf(host, target, produce)
+      if (!bytes) return false
+      await rasterPdfPages(
+        bytes,
+        (pages) => {
+          count = pages
+          ctx.setStatus(t('appExportImagesProgress', { count }))
+        },
+        async (page, png) => {
+          let binary = ''
+          for (let offset = 0; offset < png.length; offset += 0x8000)
+            binary += String.fromCharCode(...png.subarray(offset, offset + 0x8000))
+          const result = await host.writeExportImage(
+            target.dir,
+            `${baseName}-${String(page).padStart(count >= 100 ? 3 : 2, '0')}.png`,
+            btoa(binary),
+          )
+          if (!result.ok) throw new Error(result.error ?? 'Image export failed')
+        },
+      )
     }
+    ctx.setStatus(t('appExportImagesDone', { count, dir: target.dir }))
+    return true
   } catch (err) {
     return fail(String(err))
   }

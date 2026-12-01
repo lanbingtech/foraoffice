@@ -2,12 +2,28 @@
 import type { DocsErrorCode, DocsSaveOutcome } from './operation-result'
 import type { Lang } from '@genoffice/i18n'
 
+export const PDF_PRINT_GROUP_PAGES = 10
+
 export interface ImageExportTarget {
+  rasterBatches?: true
   dir: string
   pdfPath: string
   /** This host supports bounded binary reads and discard-only temp cleanup. */
   chunkedPdf?: true
 }
+
+export type ImageExportBatch =
+  | { pdfPath: string; finish: true }
+  | {
+      pdfPath: string
+      baseName: string
+      first: number
+      pages: number
+      total: number
+      w: number
+      h: number
+      scale: number
+    }
 
 export interface OpenFileResult {
   path: string
@@ -713,6 +729,9 @@ export interface DocsEditorApi {
   /** Export as images: the folder picker plus a pre-authorized temp PDF path the
    *  regular PDF export writes to silently (no reveal, no open) */
   pickExportImagesTarget(): Promise<ImageExportTarget | null>
+  exportImageBatch?(
+    batch: ImageExportBatch,
+  ): Promise<{ ok: boolean; error?: string; retryCapture?: boolean }>
   readExportPdfChunk?(
     pdfPath: string,
     offset: number,

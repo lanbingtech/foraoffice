@@ -226,6 +226,7 @@ const api: DesktopApi = {
     links?: PdfInternalLink[],
   ) => ipcRenderer.invoke('docs:save-merged-pdf', defaultName, base64Parts, outPath, links),
   pickExportImagesTarget: () => ipcRenderer.invoke('docs:pick-export-images-target'),
+  exportImageBatch: (batch) => ipcRenderer.invoke('docs:export-image-batch', batch),
   readExportPdfChunk: (pdfPath: string, offset: number) =>
     ipcRenderer.invoke('docs:read-export-pdf-chunk', pdfPath, offset),
   takeExportPdf: (pdfPath: string, discardOnly?: boolean) =>

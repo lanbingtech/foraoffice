@@ -18,7 +18,7 @@ function decodePdf(base64: string) {
   return bytes
 }
 
-async function releaseExportPdf(host: PdfReader, target: ImageExportTarget) {
+export async function releaseExportPdf(host: PdfReader, target: ImageExportTarget) {
   if (target.chunkedPdf) {
     const result = await host.takeExportPdf(target.pdfPath, true)
     if (!result.ok) throw new Error(result.error ?? 'Could not release export PDF')

@@ -9,6 +9,13 @@ import {
   removeTempPdf,
 } from './image-export-pdf'
 import { disposeLayoutRenderer, registerLayoutRenderer } from './layout-renderer'
+import {
+  exportImageBatch,
+  grantImageRaster,
+  releaseImageRaster,
+  retryImageRasterCleanup,
+} from './image-raster'
+import type { ImageExportBatch } from '../shared/ipc'
 import { RecoveryCopies } from '../services/recovery-copies'
 import { archiveOriginal as archiveDocxOriginal } from '../services/original-archive'
 import {
@@ -644,15 +651,44 @@ function releaseSpellIgnores(wcId: number): void {
   if (changed) journalIgnoredWords()
 }
 
+function revokeImageExports(wcId: number): void {
+  cleanUpTempPdfs(imageExportTemps.get(wcId))
+  for (const path of imageExportTemps.get(wcId) ?? []) {
+    pdfWritablePaths.get(wcId)?.delete(path)
+    void releaseImageRaster(path).catch((error) =>
+      console.warn('[docs] Image export cleanup failed:', error),
+    )
+  }
+  imageExportTemps.get(wcId)?.clear()
+  imageExportTemps.delete(wcId)
+  imageExportDirs.delete(wcId)
+}
+
+const imageOwners = new WeakMap<WebContents, { epoch: number }>()
+function imageOwner(contents: WebContents) {
+  const existing = imageOwners.get(contents)
+  if (existing) return existing
+  const owner = { epoch: 0 }
+  imageOwners.set(contents, owner)
+  const id = contents.id
+  const revoke = () => {
+    owner.epoch++
+    revokeImageExports(id)
+  }
+  contents.on('did-start-navigation', (event) => {
+    if (event.isMainFrame && !event.isSameDocument) revoke()
+  })
+  contents.on('render-process-gone', revoke)
+  contents.once('destroyed', revoke)
+  return owner
+}
+
 function dropDocWriter(wcId: number): void {
   releaseSpellIgnores(wcId)
   docWritablePaths.delete(wcId)
   pdfWritablePaths.delete(wcId)
   openDocByWc.delete(wcId)
-  cleanUpTempPdfs(imageExportTemps.get(wcId))
-  imageExportTemps.get(wcId)?.clear()
-  imageExportTemps.delete(wcId)
-  imageExportDirs.delete(wcId)
+  revokeImageExports(wcId)
   docDiskStates.delete(wcId)
   forgetLazyMediaOwner(wcId)
   // Destroyed renderers count as torn down too: window-close paths never run
@@ -699,6 +735,7 @@ async function diskChangedExternally(wcId: number, filePath: string): Promise<bo
  * workaround), so the orphan must lose write access and stop its timers — otherwise
  * its 30s recovery loop resurrects content the user already discarded. */
 export function teardownDocsRenderer(contents: WebContents): void {
+  revokeImageExports(contents.id)
   disposeLayoutRenderer(contents)
   teardownZoteroIpc(contents)
   tornDownWcIds.add(contents.id)
@@ -1652,6 +1689,15 @@ const reissuedDoc = (
 ): { dataUrl?: string } => (encrypted && hashes.size > 0 ? { dataUrl: handOffBytes(plain) } : {})
 
 /** document/attachment/window IPC (everything except the AI proxy above) */
+function printPaper(contents: WebContents, w: number, h: number, scale?: number) {
+  return contents.printToPDF({
+    printBackground: true,
+    pageSize: { width: w / TWIPS_PER_INCH, height: h / TWIPS_PER_INCH },
+    margins: { top: 0, bottom: 0, left: 0, right: 0 },
+    ...printScaleOption(scale),
+  })
+}
+
 export function registerDocsIpc(): void {
   registerZoteroIpc()
   void app.whenReady().then(registerLazyMediaProtocol)
@@ -2604,6 +2650,11 @@ export function registerDocsIpc(): void {
   })
 
   ipcMain.handle('docs:pick-export-images-target', async (event) => {
+    if (event.senderFrame !== event.sender.mainFrame || tornDownWcIds.has(event.sender.id))
+      return null
+    const owner = imageOwner(event.sender)
+    const epoch = owner.epoch
+    retryImageRasterCleanup()
     cleanUpTempPdfs()
     let dir = testExportDir
     if (!dir) {
@@ -2613,13 +2664,37 @@ export function registerDocsIpc(): void {
       })
       dir = r.canceled ? null : (r.filePaths[0] ?? null)
     }
-    if (!dir || event.sender.isDestroyed() || tornDownWcIds.has(event.sender.id)) return null
+    if (
+      !dir ||
+      epoch !== owner.epoch ||
+      event.sender.isDestroyed() ||
+      tornDownWcIds.has(event.sender.id)
+    )
+      return null
     const wcId = event.sender.id
     const pdfPath = join(tmpdir(), `genoffice-docs-images-${randomUUID()}.pdf`)
     allowPdfWrite(wcId, pdfPath)
     imageExportTemps.set(wcId, (imageExportTemps.get(wcId) ?? new Set()).add(pdfPath))
     imageExportDirs.set(wcId, (imageExportDirs.get(wcId) ?? new Set()).add(dir))
-    return { dir, pdfPath, chunkedPdf: true }
+    grantImageRaster(wcId, pdfPath, dir)
+    return { dir, pdfPath, chunkedPdf: true, rasterBatches: true }
+  })
+
+  ipcMain.handle('docs:export-image-batch', (event, batch: ImageExportBatch) => {
+    if (
+      event.senderFrame !== event.sender.mainFrame ||
+      !imageExportTemps.get(event.sender.id)?.has(batch?.pdfPath) ||
+      (!('finish' in batch) && !validPrintGeometry(batch.w, batch.h, batch.scale))
+    )
+      return { ok: false, error: 'Invalid image export request' }
+    const entry = new URL('image-raster.html', rendererUrl(runtime.rendererUrl, 'docs')).href
+    return exportImageBatch(
+      event.sender,
+      batch,
+      (b) => printPaper(event.sender, b.w, b.h, b.scale),
+      entry,
+      join(dirname(runtime.preloadPath), 'image-raster.js'),
+    )
   })
 
   ipcMain.handle('docs:read-export-pdf-chunk', (event, path: unknown, offset: unknown) =>
@@ -2634,6 +2709,7 @@ export function registerDocsIpc(): void {
     temps.delete(pdfPath)
     pdfWritablePaths.get(event.sender.id)?.delete(pdfPath)
     try {
+      await releaseImageRaster(pdfPath)
       if (discardOnly === true) return { ok: true }
       const data = await readFile(pdfPath)
       return { ok: true, base64: data.toString('base64') }
@@ -2751,15 +2827,7 @@ export function registerDocsIpc(): void {
         return { ok: false, error: 'invalid page size or scale' }
       }
       try {
-        const data = await event.sender.printToPDF({
-          printBackground: true,
-          pageSize: {
-            width: pageWidthTwips / TWIPS_PER_INCH,
-            height: pageHeightTwips / TWIPS_PER_INCH,
-          },
-          margins: { top: 0, bottom: 0, left: 0, right: 0 },
-          ...pdfScale(scale),
-        })
+        const data = await printPaper(event.sender, pageWidthTwips, pageHeightTwips, scale)
         return { ok: true, base64: data.toString('base64') }
       } catch (err) {
         return { ok: false, error: String(err) }
