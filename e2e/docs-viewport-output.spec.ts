@@ -46,8 +46,49 @@ async function checkRepeatedPrint(
       )
     }
   }, page.url())
+  const grouped = process.platform === 'win32' && count > 10
+  if (grouped) {
+    await app.evaluate(({ ipcMain, webContents }, url) => {
+      const docs = webContents.getAllWebContents().find((wc) => wc.getURL() === url)!
+      const capture = docs.printToPDF.bind(docs)
+      const paper = { widthTwips: 11906, heightTwips: 16838 }
+      ipcMain.removeHandler('docs:get-print-paper')
+      ipcMain.handle('docs:get-print-paper', () => paper)
+      const mounted: number[][] = []
+      docs.printToPDF = async (options) => {
+        const batch = await docs.executeJavaScript(
+          "Array.from(document.querySelectorAll('.pagination-preview .pv-page:not(.pv-print-skip):has(> .pv-sheet)'), p => Number(p.dataset.pvPage))",
+        )
+        if (Reflect.get(globalThis, 'pausePhysicalBatch')) {
+          Reflect.deleteProperty(globalThis, 'pausePhysicalBatch')
+          await new Promise<void>((resolve) =>
+            Reflect.set(globalThis, 'releasePhysicalBatch', resolve),
+          )
+        }
+        mounted.push(batch)
+        return capture(options)
+      }
+      ipcMain.removeHandler('docs:print-pdf-parts')
+      ipcMain.handle('docs:print-pdf-parts', (_event, parts, job, capturedPaper) => {
+        Reflect.set(globalThis, 'testPrinterJob', {
+          parts,
+          job,
+          paper: capturedPaper,
+          mounted: mounted.splice(-parts.length),
+        })
+        return { ok: true }
+      })
+    }, page.url())
+  }
   for (const job of count > 10
-    ? ['cancel', 'current', 'sparse', 'range', 'all']
+    ? [
+        'cancel',
+        'current',
+        'sparse',
+        'range',
+        ...(grouped ? ['cancel-batch', 'long-sparse'] : []),
+        'all',
+      ]
     : ['cancel', 'range', 'all']) {
     await app.evaluate(({ webContents }, url) => {
       webContents
@@ -78,42 +119,88 @@ async function checkRepeatedPrint(
     } else {
       if (job === 'current') {
         await dialog.locator('input[name=print-range]').nth(1).check()
-      } else if (job === 'range' || job === 'sparse') {
+      } else if (job === 'range' || job === 'sparse' || job === 'long-sparse') {
         await dialog.locator('input[name=print-range]').nth(2).check()
-        await dialog.locator('.print-range-input').fill(job === 'sparse' ? `1,${count}` : '2-3')
+        await dialog
+          .locator('.print-range-input')
+          .fill(job === 'sparse' ? `1,${count}` : job === 'long-sparse' ? `1,3-${count}` : '2-3')
+      }
+      if (job === 'cancel-batch') {
+        await app.evaluate(() => Reflect.set(globalThis, 'pausePhysicalBatch', true))
       }
       await dialog.locator('.modal-actions button.primary').click()
+      if (job === 'cancel-batch') {
+        await expect
+          .poll(() => app.evaluate(() => typeof Reflect.get(globalThis, 'releasePhysicalBatch')))
+          .toBe('function')
+        await expect(activePages).toHaveCount(10)
+        await expect(dialog.locator('.modal-actions button').first()).toBeEnabled()
+        await page.keyboard.press('Escape')
+        await app.evaluate(() => Reflect.get(globalThis, 'releasePhysicalBatch')())
+      }
     }
     await expect(dialog).toHaveCount(0)
     await expect(page.locator('.pagination-preview')).toHaveCount(0)
-    if (job !== 'cancel') {
-      const encoded = await app.evaluate(() => Reflect.get(globalThis, 'testPrintedPdf') as string)
-      const printed = getDocument({ data: new Uint8Array(Buffer.from(encoded, 'base64')) })
-      try {
-        const indices =
-          job === 'current'
-            ? [1]
-            : job === 'range'
-              ? [1, 2]
-              : job === 'sparse'
-                ? [0, count - 1]
-                : Array.from({ length: count }, (_, i) => i)
-        const pdf = await printed.promise
-        expect(pdf.numPages).toBe(indices.length)
-        if (count > 10) {
+    if (job === 'cancel-batch') {
+      expect(await app.evaluate(() => Reflect.has(globalThis, 'testPrinterJob'))).toBe(false)
+    } else if (job !== 'cancel') {
+      const all = Array.from({ length: count }, (_, i) => i)
+      const indices =
+        job === 'current'
+          ? [1]
+          : job === 'range'
+            ? [1, 2]
+            : job === 'sparse'
+              ? [0, count - 1]
+              : job === 'long-sparse'
+                ? all.filter((i) => i !== 1)
+                : all
+      let encoded: string[]
+      if (grouped && indices.length > 10) {
+        const result = await app.evaluate(
+          () =>
+            Reflect.get(globalThis, 'testPrinterJob') as {
+              parts: string[]
+              mounted: number[][]
+              job: { deviceName: string }
+              paper: { widthTwips: number; heightTwips: number }
+            },
+        )
+        expect(result.mounted).toEqual([indices.slice(0, 10), indices.slice(10)])
+        expect(result.paper).toEqual({ widthTwips: 11906, heightTwips: 16838 })
+        expect(result.job.deviceName).toBe('')
+        encoded = result.parts
+      } else {
+        encoded = [await app.evaluate(() => Reflect.get(globalThis, 'testPrintedPdf') as string)]
+        if (count > 10)
           expect(
             await app.evaluate(() => Reflect.get(globalThis, 'testMountedPrintPages')),
           ).toEqual(indices)
-          for (const [i, index] of indices.entries()) {
-            const content = await (await pdf.getPage(i + 1)).getTextContent()
-            expect(
-              content.items.flatMap((item) => ('str' in item ? [item.str] : [])).join(''),
-            ).toContain(labels![index])
-          }
-        }
-      } finally {
-        await printed.destroy()
       }
+      let pageIndex = 0
+      for (const part of encoded) {
+        const printed = getDocument({ data: new Uint8Array(Buffer.from(part, 'base64')) })
+        try {
+          const pdf = await printed.promise
+          for (let i = 1; i <= pdf.numPages; i++) {
+            if (count > 10) {
+              const sheet = await pdf.getPage(i)
+              const content = await sheet.getTextContent()
+              expect(
+                content.items.flatMap((item) => ('str' in item ? [item.str] : [])).join(''),
+              ).toContain(labels![indices[pageIndex]])
+              if (grouped && indices.length > 10) {
+                expect(Math.abs(sheet.view[2] - 595.3)).toBeLessThan(1)
+                expect(Math.abs(sheet.view[3] - 841.9)).toBeLessThan(1)
+              }
+            }
+            pageIndex++
+          }
+        } finally {
+          await printed.destroy()
+        }
+      }
+      expect(pageIndex).toBe(indices.length)
     }
   }
 }
@@ -178,7 +265,10 @@ test('print navigation yields its sheets to export and pending print preparation
     await next.click()
     await expect(active).toHaveAttribute('data-pv-page', browsing)
     await launched.app.evaluate(
-      ({ webContents, dialog }, { url, filePath }) => {
+      ({ webContents, dialog, ipcMain }, { url, filePath }) => {
+        // Exercise the direct native route when the driver paper is unavailable.
+        ipcMain.removeHandler('docs:get-print-paper')
+        ipcMain.handle('docs:get-print-paper', () => null)
         const docs = webContents.getAllWebContents().find((wc) => wc.getURL() === url)!
         dialog.showSaveDialog = async () => {
           await new Promise<void>((resolve) => Reflect.set(globalThis, 'finishPdfSave', resolve))

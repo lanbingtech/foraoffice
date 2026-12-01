@@ -129,7 +129,7 @@ import {
   outputResourcesSignal,
 } from './print-capture'
 import { collectPdfInternalLinks, createPdfLinkCollector } from './pdf-internal-links'
-import type { PdfInternalLink } from '../shared/ipc'
+import type { PdfInternalLink, PrintPaper } from '../shared/ipc'
 import { takeImageExportPdf } from './image-export-pdf'
 import { showToast } from './components/toast-bus'
 import { buildStandaloneHtml } from './html-export'
@@ -1893,18 +1893,16 @@ function chunkPrintGroups(groups: PrintGroup[], size: number): PrintGroup[] {
   return chunked
 }
 
-async function printGroupsMerged(
-  ctx: FileActionContext,
-  fileName: string,
-  pvPages: HTMLElement[],
-  groups: PrintGroup[],
+type PageBatch = { w: number; h: number; indices: number[] }
+
+async function capturePrintBatches(
+  pages: HTMLElement[],
+  batches: PageBatch[],
   scale: number,
-  outPath: string | undefined,
-  links: PdfInternalLink[],
-  job?: { mount: RenderPrintPages; signal: AbortSignal },
-): Promise<boolean> {
+  job?: { mount?: RenderPrintPages; signal: AbortSignal },
+  record?: (sheets: HTMLElement[]) => void,
+): Promise<string[]> {
   const parts: string[] = []
-  const groupLinks = job && createPdfLinkCollector(ctx.doc!.parsed.blocks)
   // every printToPDF flips the whole document between print and screen media;
   // pv-exporting parks the covered editor's subtree layout for the export's
   // duration so each flip only relays out the group's own pages (hundreds of
@@ -1916,41 +1914,91 @@ async function printGroupsMerged(
   const position = scroller && { top: scroller.scrollTop, left: scroller.scrollLeft }
   appRoot?.classList.add('pv-exporting')
   try {
-    const queue = [...groups]
-    while (queue.length > 0) {
-      const g = queue.shift() as PrintGroup
-      pvPages.forEach((page, i) => {
-        page.classList.toggle('pv-print-skip', i < g.from || i > g.to)
-        page.classList.toggle('pv-print-tail', i === g.to)
+    const queue = [...batches]
+    while (queue.length) {
+      const { w, h, indices } = queue.shift()!
+      const visible = new Set(indices)
+      pages.forEach((el, i) => {
+        el.classList.toggle('pv-print-skip', !visible.has(i))
+        el.classList.toggle('pv-print-tail', i === indices[indices.length - 1])
       })
-      if (job)
-        await job.mount(
-          Array.from({ length: g.to - g.from + 1 }, (_, i) => g.from + i),
-          job.signal,
-          activePrintCapture(),
-        )
-      const part = await getDocsHost().printPdfBuffer(g.w, g.h, scale)
+      if (job?.mount) await job.mount(indices, job.signal, activePrintCapture())
+      job?.signal.throwIfAborted()
+      const part = await getDocsHost().printPdfBuffer(w, h, scale)
       job?.signal.throwIfAborted()
       if (part.ok && part.base64) {
-        groupLinks?.add(pvPages.slice(g.from, g.to + 1))
+        record?.(indices.map((i) => pages[i]))
         parts.push(part.base64)
-        continue
+      } else if (indices.length > 1) {
+        // Chromium can reject a heavy batch. Retry smaller batches in page order.
+        const half = Math.ceil(indices.length / 2)
+        queue.unshift(
+          { w, h, indices: indices.slice(0, half) },
+          { w, h, indices: indices.slice(half) },
+        )
+      } else {
+        throw new Error(part.error ?? t('appPrintGroupFailed'))
       }
-      if (g.to > g.from) {
-        // Chromium rejects heavy print jobs non-deterministically; bisect the
-        // failed range so each retry carries fewer pages
-        const mid = Math.floor((g.from + g.to) / 2)
-        queue.unshift({ ...g, to: mid }, { ...g, from: mid + 1 })
-        continue
-      }
-      ctx.setStatus(t('appExportPdfFailed', { error: part.error ?? t('appPrintGroupFailed') }))
-      return false
     }
+    return parts
   } finally {
     appRoot?.classList.remove('pv-exporting')
     if (scroller && position) scroller.scrollTo({ ...position, behavior: 'instant' })
-    pvPages.forEach((page) => page.classList.remove('pv-print-skip', 'pv-print-tail'))
+    pages.forEach((page) => page.classList.remove('pv-print-skip', 'pv-print-tail'))
   }
+}
+
+export async function capturePrinterPages(
+  pages: HTMLElement[],
+  selected: number[],
+  paper: PrintPaper,
+  scale: number,
+  job: { mount?: RenderPrintPages; signal: AbortSignal },
+): Promise<string[]> {
+  const batches: PageBatch[] = []
+  let widest = 0
+  for (const index of selected) widest = Math.max(widest, parseFloat(pages[index].style.width))
+  for (let i = 0; i < selected.length; i += PDF_PRINT_GROUP_PAGES) {
+    batches.push({
+      w: paper.widthTwips,
+      h: paper.heightTwips,
+      indices: selected.slice(i, i + PDF_PRINT_GROUP_PAGES),
+    })
+  }
+  // Chromium fits the entire selection to the device. A portrait-only batch
+  // must use the same width as a later batch containing a landscape sheet.
+  const stack = pages[selected[0]].parentElement!
+  stack.style.setProperty('--pv-print-selection-width', `${widest}px`)
+  try {
+    return await capturePrintBatches(pages, batches, scale, job)
+  } finally {
+    stack.style.removeProperty('--pv-print-selection-width')
+  }
+}
+
+async function printGroupsMerged(
+  ctx: FileActionContext,
+  fileName: string,
+  pvPages: HTMLElement[],
+  groups: PrintGroup[],
+  scale: number,
+  outPath: string | undefined,
+  links: PdfInternalLink[],
+  job?: { mount: RenderPrintPages; signal: AbortSignal },
+): Promise<boolean> {
+  const groupLinks = job && createPdfLinkCollector(ctx.doc!.parsed.blocks)
+  const batches = groups.map(({ w, h, from, to }) => ({
+    w,
+    h,
+    indices: Array.from({ length: to - from + 1 }, (_, i) => from + i),
+  }))
+  const parts = await capturePrintBatches(
+    pvPages,
+    batches,
+    scale,
+    job,
+    groupLinks ? (sheets) => groupLinks.add(sheets) : undefined,
+  )
   if (job) {
     // The host now owns the atomic file write and its native save dialog.
     commitGroupedPrint(job.signal)

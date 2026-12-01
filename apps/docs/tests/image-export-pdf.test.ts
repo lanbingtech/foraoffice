@@ -5,10 +5,10 @@ import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import * as atomic from '../src/main/atomic-write'
 import {
-  cleanUpImageExportPdfs,
+  cleanUpTempPdfs,
   pdfOutputWriter,
   readExportPdfChunk,
-  removeImageExportPdf,
+  removeTempPdf,
 } from '../src/main/image-export-pdf'
 import { takeImageExportPdf } from '../src/renderer/image-export-pdf'
 
@@ -26,9 +26,9 @@ it('retries a busy temp and retains a failed delete for the next cleanup', async
     await writeFile(path, 'temp')
     vi.mocked(rm).mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EBUSY' }))
     vi.mocked(rm).mockRejectedValueOnce(Object.assign(new Error('read only'), { code: 'EROFS' }))
-    await expect(removeImageExportPdf(path)).rejects.toThrow('read only')
+    await expect(removeTempPdf(path)).rejects.toThrow('read only')
     expect((await stat(path)).isFile()).toBe(true)
-    cleanUpImageExportPdfs()
+    cleanUpTempPdfs()
     await vi.waitFor(async () => expect(stat(path)).rejects.toHaveProperty('code', 'ENOENT'))
   } finally {
     await rm(scratch, { recursive: true, force: true })

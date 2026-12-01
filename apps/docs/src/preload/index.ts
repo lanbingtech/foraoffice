@@ -187,6 +187,11 @@ const api: DesktopApi = {
   print: (scale?: number, job?: PrintJobOptions, paper?: PrintPaper) =>
     ipcRenderer.invoke('docs:print', scale, job, paper),
   listPrinters: () => ipcRenderer.invoke('docs:printers'),
+  ...(process.platform === 'win32' && {
+    getPrintPaper: (job: PrintJobOptions) => ipcRenderer.invoke('docs:get-print-paper', job),
+    printPdfParts: (parts: string[], job: PrintJobOptions, paper: PrintPaper) =>
+      ipcRenderer.invoke('docs:print-pdf-parts', parts, job, paper),
+  }),
   exportPdf: (
     defaultName: string,
     pageWidthTwips: number,

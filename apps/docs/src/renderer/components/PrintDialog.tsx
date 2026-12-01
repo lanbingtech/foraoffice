@@ -1,5 +1,5 @@
 // Modified for ForaOffice from GenOffice v0.12.852.
-import { getDocsHost } from '../host/docs-host'
+import { getDocsHost, supportsPdfPartPrinting } from '../host/docs-host'
 /**
  * Print dialog modeled on Word's print sheet (same pattern as the slides app):
  * live page preview on the left (a scaled clone of the pagination-preview page
@@ -18,12 +18,17 @@ import { useI18n } from '../i18n/locale'
 import { parsePrintRange } from '../print-range'
 import { clearPrintZoom, setPrintZoom } from '../print-zoom'
 import {
+  PDF_PRINT_GROUP_PAGES,
   activePrintCapture,
   beginPrintCapture,
   cancelGroupedPrint,
   commitGroupedPrint,
 } from '../print-capture'
-import type { PreviewExportState, RenderPrintPages } from '../file-actions'
+import {
+  capturePrinterPages,
+  type PreviewExportState,
+  type RenderPrintPages,
+} from '../file-actions'
 
 type RangeMode = 'all' | 'current' | 'custom'
 
@@ -200,18 +205,32 @@ export function PrintDialog({
     })
     let printed = false
     try {
-      if (renderPages) await renderPages(selected, job.signal, activePrintCapture())
+      const host = getDocsHost()
+      const options = systemDialog ? { deviceName: null } : { deviceName, copies, collate, duplex }
+      const paper =
+        !systemDialog && selected.length > PDF_PRINT_GROUP_PAGES && supportsPdfPartPrinting()
+          ? await host.getPrintPaper?.(options).catch(() => null)
+          : undefined
+      job.signal.throwIfAborted()
+      const scale = setPrintZoom('printer')
+      let parts: string[] | undefined
+      if (paper && host.printPdfParts) {
+        parts = await capturePrinterPages(els, selected, paper, scale, {
+          mount: renderPages,
+          signal: job.signal,
+        })
+      } else if (renderPages) {
+        await renderPages(selected, job.signal, activePrintCapture())
+      }
       job.signal.throwIfAborted()
       if (!canPrint()) return
       commitGroupedPrint(job.signal)
       preparing.current = null
       setPrintState('submitted')
-      const scale = setPrintZoom('printer')
-      const r = await getDocsHost().print(
-        scale,
-        systemDialog ? { deviceName: null } : { deviceName, copies, collate, duplex },
-        paperOfPreview(els[selected[0]]),
-      )
+      const r =
+        parts && paper && host.printPdfParts
+          ? await host.printPdfParts(parts, options, paper)
+          : await host.print(scale, options, paperOfPreview(els[selected[0]]))
       printed = r.ok
       if (r.error) setStatus(t('appPrintFailed', { error: r.error }))
       // not ok without an error = canceled in the system dialog: keep the dialog open

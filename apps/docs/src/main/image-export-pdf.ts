@@ -8,7 +8,7 @@ const pendingDeletes = new Set<string>()
 
 /** The grant is already revoked. Keep failed deletes available for the next
  * cleanup, using the atomic writer's retry schedule for transient Windows locks. */
-export async function removeImageExportPdf(path: string) {
+export async function removeTempPdf(path: string) {
   for (let attempt = 0; ; attempt++) {
     try {
       await rm(path, { force: true })
@@ -25,9 +25,9 @@ export async function removeImageExportPdf(path: string) {
   }
 }
 
-export function cleanUpImageExportPdfs(paths?: ReadonlySet<string>) {
+export function cleanUpTempPdfs(paths?: ReadonlySet<string>) {
   for (const path of new Set([...pendingDeletes, ...(paths ?? [])])) {
-    void removeImageExportPdf(path).catch((error) =>
+    void removeTempPdf(path).catch((error) =>
       console.warn('[docs] Failed to remove temp PDF:', path, error),
     )
   }
@@ -46,7 +46,7 @@ export function pdfOutputWriter(
     await atomicWriteFile(path, data)
     if (!grant) reveal(path)
     else if (!grant.has(path)) {
-      await removeImageExportPdf(path)
+      await removeTempPdf(path)
       throw new Error('image-export temp file was released')
     }
   }

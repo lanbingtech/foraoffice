@@ -3,10 +3,10 @@ import { tDocsNative as tMain } from '../shared/native-i18n'
 import { createHash, randomUUID } from 'node:crypto'
 import { handOffBytes } from './byte-handoff'
 import {
-  cleanUpImageExportPdfs,
+  cleanUpTempPdfs,
   pdfOutputWriter,
   readExportPdfChunk,
-  removeImageExportPdf,
+  removeTempPdf,
 } from './image-export-pdf'
 import { disposeLayoutRenderer, registerLayoutRenderer } from './layout-renderer'
 import { RecoveryCopies } from '../services/recovery-copies'
@@ -210,6 +210,8 @@ import {
 import { printPdfViaCups } from '@genoffice/electron-utils/print-cups'
 import { printOutcome } from '@genoffice/electron-utils/print-job'
 import { addPdfInternalLinks } from './pdf-links'
+import { mergePrintParts } from './merge-print-parts'
+import { windowsPrinterPaper, printWindowsPdfParts } from './windows-pdf-print'
 import {
   assignStarredGroup,
   dropStarredItems,
@@ -647,7 +649,7 @@ function dropDocWriter(wcId: number): void {
   docWritablePaths.delete(wcId)
   pdfWritablePaths.delete(wcId)
   openDocByWc.delete(wcId)
-  cleanUpImageExportPdfs(imageExportTemps.get(wcId))
+  cleanUpTempPdfs(imageExportTemps.get(wcId))
   imageExportTemps.get(wcId)?.clear()
   imageExportTemps.delete(wcId)
   imageExportDirs.delete(wcId)
@@ -2489,6 +2491,13 @@ export function registerDocsIpc(): void {
     return printers.map((p) => ({ name: p.name, displayName: p.displayName || p.name }))
   })
 
+  if (process.platform === 'win32') {
+    ipcMain.handle('docs:get-print-paper', (_event, job: unknown) => windowsPrinterPaper(job))
+    ipcMain.handle('docs:print-pdf-parts', (event, parts: string[], job: unknown, paper: unknown) =>
+      printWindowsPdfParts(event.sender, parts, job, paper),
+    )
+  }
+
   ipcMain.handle('docs:print', async (event, scale?: number, job?: unknown, paper?: unknown) => {
     // print the calling tab's own content; zero margins — the docx page padding provides them.
     // Resolves when the system dialog is dismissed (or the silent job is queued); the print
@@ -2595,7 +2604,7 @@ export function registerDocsIpc(): void {
   })
 
   ipcMain.handle('docs:pick-export-images-target', async (event) => {
-    cleanUpImageExportPdfs()
+    cleanUpTempPdfs()
     let dir = testExportDir
     if (!dir) {
       const r = await openDialog(event, {
@@ -2631,7 +2640,7 @@ export function registerDocsIpc(): void {
     } catch (err) {
       return { ok: false, error: String(err) }
     } finally {
-      await removeImageExportPdf(pdfPath)
+      await removeTempPdf(pdfPath)
     }
   })
 
@@ -2788,15 +2797,7 @@ export function registerDocsIpc(): void {
         openGeneratedFile,
       )
       try {
-        const { PDFDocument } = await import('pdf-lib')
-        const merged = await PDFDocument.create()
-        for (const b64 of base64Parts) {
-          const part = await PDFDocument.load(Buffer.from(b64, 'base64'))
-          const pages = await merged.copyPages(part, part.getPageIndices())
-          for (const page of pages) merged.addPage(page)
-        }
-        if (Array.isArray(links) && links.length > 0) addPdfInternalLinks(merged, links)
-        await writePdf(Buffer.from(await merged.save()))
+        await writePdf(await mergePrintParts(base64Parts, Array.isArray(links) ? links : undefined))
         return { ok: true, path: filePath }
       } catch (err) {
         return { ok: false, error: String(err) }
