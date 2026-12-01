@@ -66,7 +66,7 @@ function windowAt(windows: FlowWindow[], flowY: number): FlowWindow {
 }
 
 type BookmarkBlock = Pick<Block, 'docxIndex' | 'bookmarks' | 'hiddenBookmarks'>
-type Target = { win: FlowWindow; flowY: number }
+type Target = { win: FlowWindow; flowY: number; inset: number }
 type LinkRect = Pick<PdfInternalLink, 'page' | 'x' | 'y' | 'w' | 'h'>
 
 const windowOrder = (a: FlowWindow, b: FlowWindow) =>
@@ -96,7 +96,10 @@ export function createPdfLinkCollector(blocks: BookmarkBlock[]) {
   function measureTarget<K>(targets: Map<K, Target>, key: K, el: HTMLElement, win: FlowWindow) {
     const prev = targets.get(key)
     if (prev && windowOrder(prev.win, win) <= 0) return
-    targets.set(key, { win, flowY: (el.getBoundingClientRect().top - win.top) / win.k })
+    const sourceY = el.dataset.pvTargetFlowY
+    const flowY =
+      sourceY === undefined ? (el.getBoundingClientRect().top - win.top) / win.k : Number(sourceY)
+    targets.set(key, { win, flowY, inset: Number(el.dataset.pvTargetInset ?? 0) })
   }
 
   function add(pages: HTMLElement[]) {
@@ -147,7 +150,7 @@ export function createPdfLinkCollector(blocks: BookmarkBlock[]) {
       const target = idx !== undefined ? byIdx.get(idx) : byTitle.get(title)
       if (!target || windowAt(windows, flowY) !== win) continue
       const dest = windowAt(windows, target.flowY)
-      const y = dest.top - dest.page.top + target.flowY * dest.k
+      const y = dest.top - dest.page.top + (target.flowY + target.inset) * dest.k
       out.push({
         ...rect,
         toPage: dest.page.index,

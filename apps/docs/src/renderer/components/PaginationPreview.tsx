@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import type {
+  Block,
   CommentInfo,
   HeaderFooter,
   HfImage,
@@ -550,11 +551,18 @@ const printCloneOmissions =
  * (data-base-rowspan): the canvas grows rowspans to bridge the phantom rows,
  * but the clone hides/drops them, so the grown spans would swallow real rows.
  */
-export function cloneBlockHtml(el: HTMLElement): string {
-  if (!el.querySelector(`${printCloneOmissions}, [data-base-rowspan]`)) {
+export function cloneBlockHtml(
+  el: HTMLElement,
+  target?: Pick<BlockBox, 'top' | 'leadFoldPx'>,
+): string {
+  if (!target && !el.querySelector(`${printCloneOmissions}, [data-base-rowspan]`)) {
     return el.outerHTML
   }
   const tmp = el.cloneNode(true) as HTMLElement
+  if (target) {
+    tmp.dataset.pvTargetFlowY = String(target.top)
+    if (target.leadFoldPx) tmp.dataset.pvTargetInset = String(target.leadFoldPx)
+  }
   for (const decoration of tmp.querySelectorAll(printCloneOmissions)) decoration.remove()
   for (const td of Array.from(tmp.querySelectorAll('[data-base-rowspan]'))) {
     td.setAttribute('rowspan', td.getAttribute('data-base-rowspan')!)
@@ -1002,7 +1010,7 @@ interface PreviewProps {
   /** Comment threads: open threads print as Word-style margin balloons (scaled sheet + markup strip) */
   comments?: CommentInfo[]
   /** parsed blocks: anchors for comment ranges that never produced a text mark (cross-paragraph / image / table ranges) */
-  anchorBlocks?: AnchorBlock[]
+  anchorBlocks?: (AnchorBlock & Pick<Block, 'bookmarks' | 'hiddenBookmarks'>)[]
   /** editor view while the canvas is in balloon mode (print view, All Markup): deletions / format changes print as margin balloons */
   revisionBalloons?: boolean
   /** revision balloon kinds of the current Show Markup → Balloons mode */
@@ -1506,6 +1514,24 @@ export function PaginationPreview(props: PreviewProps) {
       // renderer OOM / "Promise was collected" during printToPDF). Past the
       // budget, snapshot per-block geometry and render pruned windows instead.
       const kidEls = Array.from(pm.children) as HTMLElement[]
+      // An overscan clone may lay out an off-page target differently. Resolve
+      // links from the same measured block positions that produced these cuts.
+      const bookmarkBlocks = new Set(
+        anchorBlocks
+          ?.filter((b) => b.bookmarks?.length || b.hiddenBookmarks?.length)
+          .map((b) => b.docxIndex),
+      )
+      const targetBlocks = new Map<HTMLElement, BlockBox>()
+      for (const b of blocks) {
+        if (
+          b.el &&
+          ((b.docxIndex != null && bookmarkBlocks.has(b.docxIndex)) ||
+            /^H[1-6]$/.test(b.el.tagName))
+        ) {
+          targetBlocks.set(b.el, b)
+        }
+      }
+      const snapshotBlock = (el: HTMLElement) => cloneBlockHtml(el, targetBlocks.get(el))
       setCellPageBoxes(collectCellPageBoxes(pm))
       if (shouldPruneClones(computed.length, kidEls.length, pm.getElementsByTagName('*').length)) {
         const metas: CloneChild[] = []
@@ -1544,7 +1570,7 @@ export function PaginationPreview(props: PreviewProps) {
             !el.classList.contains('doc-table-float-flow')
           if (!cssFloat) gapAccum += innerGap
           metas.push({
-            html: cloneBlockHtml(el),
+            html: snapshotBlock(el),
             vTop,
             vBottom: vTop + h,
             mt: parseFloat(cs.marginTop) || 0,
@@ -1561,7 +1587,7 @@ export function PaginationPreview(props: PreviewProps) {
         setHtml('')
       } else {
         setCloneKids(null)
-        setHtml(Array.from(pm.children, (c) => cloneBlockHtml(c as HTMLElement)).join(''))
+        setHtml(kidEls.map(snapshotBlock).join(''))
       }
       return true
     } finally {

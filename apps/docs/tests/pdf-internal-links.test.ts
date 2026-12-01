@@ -72,6 +72,21 @@ afterEach(() => {
 })
 
 describe('collectPdfInternalLinks', () => {
+  it('places a bookmark on its measured source page when the first overscan clone lays it out earlier', () => {
+    const pages = mount()
+    for (const page of pages) {
+      const heading = page.querySelector<HTMLElement>('[data-pv-body] h1')!
+      heading.dataset.pvTargetFlowY = '170'
+      heading.dataset.pvTargetInset = '12'
+    }
+    const collector = createPdfLinkCollector([{ docxIndex: 5, hiddenBookmarks: ['_Toc1'] }])
+    for (const page of pages) {
+      collector.add([page])
+      page.remove()
+    }
+    expect(collector.finish()[0]).toMatchObject({ page: 0, toPage: 1, toY: 0.26 })
+  })
+
   it('resolves destinations after the measured groups are released, including out-of-order groups', () => {
     const pages = mount()
     const blocks = [{ docxIndex: 9, bookmarks: ['_Ref9'] }]
