@@ -123,15 +123,21 @@ import {
   activePrintCapture,
   beginPrintCapture,
   beginOutputResourceChange,
+  cancelGroupedPrint,
+  commitGroupedPrint,
+  PDF_PRINT_GROUP_PAGES,
   outputResourcesSignal,
 } from './print-capture'
-import { collectPdfInternalLinks } from './pdf-internal-links'
+import { collectPdfInternalLinks, createPdfLinkCollector } from './pdf-internal-links'
 import type { PdfInternalLink } from '../shared/ipc'
 import { showToast } from './components/toast-bus'
 import { buildStandaloneHtml } from './html-export'
 import { aiPanelInitiallyOpen } from '@genoffice/ui/editor'
 
 /** An export waiting for the pagination preview to mount; resolve settles the caller's exportPdf promise. */
+export type RenderPrintGroup = (from: number, to: number, signal: AbortSignal) => Promise<void>
+export type PreviewExportState = 'idle' | 'locked' | 'cancelable'
+
 export type PendingPdfExport = {
   resume(): Promise<boolean>
   resolve: (ok: boolean) => void
@@ -164,11 +170,12 @@ export interface FileActionContext {
   saveInFlightRef: { current: boolean }
   saveIncompleteRef: { current: boolean }
   pendingMixedExportRef: { current: PendingPdfExport | false }
+  getPreviewGroupRenderer?: () => RenderPrintGroup | undefined
   /** re-arms the deferred-export effect even when the preview is already open */
   bumpPendingExportTick: () => void
   /** the print dialog auto-opened the pagination preview: closing the dialog closes it again */
   printAutoOpenedPreviewRef: { current: boolean }
-  setExportLocksPreview?(locked: boolean): void
+  setPreviewExportState?(state: PreviewExportState): void
   setShowPrintDialog: (show: boolean) => void
   setStatus: (status: string) => void
   setRecent: (paths: string[]) => void
@@ -182,7 +189,7 @@ export interface FileActionContext {
   setReadMode: (readMode: boolean) => void
   /** a large document opens with check-as-you-type spelling off */
   setLargeDocSpellOff: (off: boolean) => void
-  setShowPagePreview: (show: boolean, state?: EditorState) => void
+  setShowPagePreview: (show: boolean, state?: EditorState, backgroundExport?: boolean) => void
   section: SectionSettings | null
   sectionDirty: boolean
   sections: SectionInfo[]
@@ -638,6 +645,7 @@ export async function loadFile(
       // like a parse failure: a tab with no document falls back to a blank one
       return 'failed'
     }
+    cancelGroupedPrint()
     while (activePrintCapture()) await activePrintCapture()
     if (!currentOpen()) return 'superseded'
     finishResourceChange = changeDocumentResources(ctx)
@@ -870,6 +878,8 @@ export async function newFile(ctx: FileActionContext): Promise<boolean | undefin
   try {
     const bytes = await blankDocxBytes()
     const parsed = await parseDocx(bytes)
+    if (!currentNew()) return
+    cancelGroupedPrint()
     while (activePrintCapture()) await activePrintCapture()
     if (!currentNew()) return
     finishResourceChange = changeDocumentResources(ctx)
@@ -1883,8 +1893,10 @@ async function printGroupsMerged(
   scale: number,
   outPath: string | undefined,
   links: PdfInternalLink[],
+  job?: { mount: RenderPrintGroup; signal: AbortSignal },
 ): Promise<boolean> {
   const parts: string[] = []
+  const groupLinks = job && createPdfLinkCollector(ctx.doc!.parsed.blocks)
   // every printToPDF flips the whole document between print and screen media;
   // pv-exporting parks the covered editor's subtree layout for the export's
   // duration so each flip only relays out the group's own pages (hundreds of
@@ -1903,8 +1915,11 @@ async function printGroupsMerged(
         page.classList.toggle('pv-print-skip', i < g.from || i > g.to)
         page.classList.toggle('pv-print-tail', i === g.to)
       })
+      if (job) await job.mount(g.from, g.to, job.signal)
       const part = await getDocsHost().printPdfBuffer(g.w, g.h, scale)
+      job?.signal.throwIfAborted()
       if (part.ok && part.base64) {
+        groupLinks?.add(pvPages.slice(g.from, g.to + 1))
         parts.push(part.base64)
         continue
       }
@@ -1923,7 +1938,17 @@ async function printGroupsMerged(
     if (scroller && position) scroller.scrollTo({ ...position, behavior: 'instant' })
     pvPages.forEach((page) => page.classList.remove('pv-print-skip', 'pv-print-tail'))
   }
-  const result = await getDocsHost().saveMergedPdf(fileName, parts, outPath, links)
+  if (job) {
+    // The host now owns the atomic file write and its native save dialog.
+    commitGroupedPrint(job.signal)
+    ctx.setPreviewExportState?.('locked')
+  }
+  const result = await getDocsHost().saveMergedPdf(
+    fileName,
+    parts,
+    outPath,
+    groupLinks?.finish() ?? links,
+  )
   const mixed = groups.some((g) => g.w !== groups[0].w || g.h !== groups[0].h)
   ctx.setStatus(
     result.ok
@@ -1952,7 +1977,7 @@ function deferExportToPreview(
       resolve,
       closePreview,
     }
-    ctx.setShowPagePreview(true, state)
+    ctx.setShowPagePreview(true, state, closePreview)
     ctx.bumpPendingExportTick()
   })
 }
@@ -1986,6 +2011,7 @@ export async function exportPdf(
     return false
   }
   let release: (() => void) | undefined
+  let groupJob: AbortController | undefined
   try {
     ctx.setStatus(t('appExportingPdf'))
     // Independent commands capture current authored content, including story edits.
@@ -1997,11 +2023,13 @@ export async function exportPdf(
     // with pdf-lib; each page keeps its section's paper size
     const pvPages = [...document.querySelectorAll<HTMLElement>('.pagination-preview .pv-page')]
     if (pvPages.length > 0) {
-      release = beginPrintCapture()
+      const mountGroup = ctx.getPreviewGroupRenderer?.()
+      if (mountGroup) groupJob = new AbortController()
+      release = beginPrintCapture(groupJob)
       if (!release) return false
-      ctx.setExportLocksPreview?.(true)
+      ctx.setPreviewExportState?.(mountGroup ? 'cancelable' : 'locked')
       // measured before the print zoom: fractions of each page box
-      const links = collectPdfInternalLinks(pvPages, doc.parsed.blocks)
+      const links = mountGroup ? [] : collectPdfInternalLinks(pvPages, doc.parsed.blocks)
       const scale = setPrintZoom()
       const pxToTwips = (px: number) => Math.round((px / 96) * 1440)
       let groups: PrintGroup[] = []
@@ -2016,10 +2044,19 @@ export async function exportPdf(
       // one job carries many heavy pages (40 table-heavy pages fail reliably;
       // repeated failed jobs can take down the renderer). Chunk through the
       // group-merge path so each print job stays small.
-      const PRINT_CHUNK = 10
-      if (pvPages.length > PRINT_CHUNK) groups = chunkPrintGroups(groups, PRINT_CHUNK)
+      if (pvPages.length > PDF_PRINT_GROUP_PAGES)
+        groups = chunkPrintGroups(groups, PDF_PRINT_GROUP_PAGES)
       if (groups.length > 1) {
-        return await printGroupsMerged(ctx, doc.fileName, pvPages, groups, scale, outPath, links)
+        return await printGroupsMerged(
+          ctx,
+          doc.fileName,
+          pvPages,
+          groups,
+          scale,
+          outPath,
+          links,
+          mountGroup && groupJob ? { mount: mountGroup, signal: groupJob.signal } : undefined,
+        )
       }
       // preview open but uniform paper: single export at the preview size
       const g = groups[0]
@@ -2042,7 +2079,7 @@ export async function exportPdf(
             ctx,
             doc.fileName,
             pvPages,
-            chunkPrintGroups([g], PRINT_CHUNK / 2),
+            chunkPrintGroups([g], PDF_PRINT_GROUP_PAGES / 2),
             scale,
             retryPath,
             links,
@@ -2067,12 +2104,16 @@ export async function exportPdf(
     if (sizes.size > 1) ctx.setStatus(t('appMixedExportOpening'))
     return deferExportToPreview(ctx, outPath, undefined)
   } catch (error) {
-    ctx.setStatus(t('appExportPdfFailed', { error: String(error) }))
+    ctx.setStatus(
+      groupJob?.signal.aborted
+        ? t('appExportPdfCanceled')
+        : t('appExportPdfFailed', { error: String(error) }),
+    )
     return false
   } finally {
     if (release) {
       clearPrintZoom()
-      ctx.setExportLocksPreview?.(false)
+      ctx.setPreviewExportState?.('idle')
       release()
     }
   }

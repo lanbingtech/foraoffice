@@ -1,6 +1,9 @@
 // Chromium captures the live sheets asynchronously, including while a system
 // dialog is open. Keep the document, sheet visibility and zoom owned by one job.
+export const PDF_PRINT_GROUP_PAGES = 10
+
 let capture: Promise<void> | undefined
+let groupJob: AbortController | undefined
 let resources = new AbortController()
 let replacements = 0
 
@@ -22,12 +25,23 @@ export function activePrintCapture() {
   return capture
 }
 
-export function beginPrintCapture(): (() => void) | undefined {
+export function cancelGroupedPrint(): void {
+  groupJob?.abort()
+}
+
+export function commitGroupedPrint(signal: AbortSignal): void {
+  signal.throwIfAborted()
+  if (groupJob?.signal === signal) groupJob = undefined
+}
+
+export function beginPrintCapture(job?: AbortController): (() => void) | undefined {
   if (capture || resources.signal.aborted) return
+  groupJob = job
   let release!: () => void
   capture = new Promise<void>((resolve) => {
     release = () => {
       capture = undefined
+      groupJob = undefined
       resolve()
     }
   })

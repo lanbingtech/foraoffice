@@ -92,17 +92,29 @@ test('repeated default-editor print jobs release their sheets', async () => {
 test('full document output includes offscreen pages and unsaved edits in the paged editor', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'docs-viewport-output-'))
   const source = join(dir, 'pages.docx')
-  const labels = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo']
+  const labels = [
+    'Alpha',
+    'Bravo',
+    'Charlie',
+    'Delta',
+    'Echo',
+    'Foxtrot',
+    'Golf',
+    'Hotel',
+    'India',
+    'Juliet',
+    'Kilo',
+    'Lima',
+  ]
   const file = await buildDocx({
     bodyXml: labels
-      .map(
-        (label, i) =>
-          '<w:p>' +
-          (i ? '<w:pPr><w:pageBreakBefore/></w:pPr>' : '') +
-          '<w:r><w:t>' +
-          label +
-          '</w:t></w:r></w:p>',
-      )
+      .map((label, i) => {
+        let run = `<w:r><w:t>${label}</w:t></w:r>`
+        if (i === 1) run = `<w:hyperlink w:anchor="LastPage">${run}</w:hyperlink>`
+        if (i === labels.length - 1)
+          run = `<w:bookmarkStart w:id="1" w:name="LastPage"/>${run}<w:bookmarkEnd w:id="1"/>`
+        return `<w:p>${i ? '<w:pPr><w:pageBreakBefore/></w:pPr>' : ''}${run}</w:p>`
+      })
       .join(''),
   })
   await writeFile(source, file)
@@ -171,6 +183,39 @@ test('full document output includes offscreen pages and unsaved edits in the pag
     const expected = ['Unsaved Alpha', ...labels.slice(1)]
     expect.soft(paragraphs).toEqual(expected)
 
+    // A background export mounts only the active group. Its PDF link crosses
+    // the group boundary, so its source and destination never coexist on paper.
+    const groups = await page.evaluate(async () => {
+      const mounted: string[] = []
+      const observer = new MutationObserver(() => {
+        const pages = Array.from(
+          document.querySelectorAll<HTMLElement>('.pagination-preview .pv-page:has(> .pv-sheet)'),
+          (el) => el.dataset.pvPage,
+        ).join(',')
+        if (pages && mounted.at(-1) !== pages) mounted.push(pages)
+      })
+      observer.observe(document.body, { subtree: true, childList: true })
+      try {
+        return { ok: await (window as OutputWindow).__exportPdf(), mounted }
+      } finally {
+        observer.disconnect()
+      }
+    })
+    expect(groups).toEqual({ ok: true, mounted: ['0,1,2,3,4,5,6,7,8,9', '10,11'] })
+    const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs')
+    const groupedTask = getDocument({ data: new Uint8Array(await readFile(join(dir, 'out.pdf'))) })
+    try {
+      const pdf = await groupedTask.promise
+      expect(pdf.numPages).toBe(labels.length)
+      const links = (await (await pdf.getPage(2)).getAnnotations()).filter(
+        (a) => a.subtype === 'Link',
+      )
+      expect(links).toHaveLength(1)
+      expect(await pdf.getPageIndex(links[0].dest[0])).toBe(labels.length - 1)
+    } finally {
+      await groupedTask.destroy()
+    }
+
     // Independent exports must pick up host edits made while a frozen preview is visible.
     expect(
       await page.evaluate(() => (window as OutputWindow).__aidocs.editor.commands.undo()),
@@ -185,7 +230,6 @@ test('full document output includes offscreen pages and unsaved edits in the pag
     await expect(first).toHaveText('Unsaved Alpha')
     await expect(previewPages.first()).not.toContainText('Unsaved')
     expect(await page.evaluate(() => (window as OutputWindow).__exportPdf())).toBe(true)
-    const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs')
     const task = getDocument({ data: new Uint8Array(await readFile(join(dir, 'out.pdf'))) })
     const pdf = await task.promise
     try {

@@ -61,7 +61,7 @@ import { FieldDialog } from './components/FieldDialog'
 import { DocumentCanvas } from './components/DocumentCanvas'
 import { locatePageLead } from './editor/page-lead-anchor'
 import { AuthoredDocument, AuthoredEditor } from './editor/authored-document'
-import { activePrintCapture, outputResourcesSignal } from './print-capture'
+import { activePrintCapture, cancelGroupedPrint, outputResourcesSignal } from './print-capture'
 import { createModelMeasureWindow } from './editor/model-measure-window'
 import { createModelMeasurePreparation } from './editor/model-measure-presentation'
 import { modelLayoutEnvironment } from './model-layout-environment'
@@ -550,6 +550,8 @@ import {
   currentDocGeneration,
   type FileActionContext,
   type PendingPdfExport,
+  type RenderPrintGroup,
+  type PreviewExportState,
 } from './file-actions'
 import { BlockIndex } from './pagination-index'
 import { isPhasedContentPending } from './phased-content'
@@ -1000,23 +1002,36 @@ export function App({
   const [splitView, setSplitView] = useState(false)
   // A model-backed preview keeps the immutable editing revision selected by its command.
   const nextPreviewKey = useRef(0)
-  const [previewSource, setPreviewSource] = useState<{ key: number; state?: EditorState } | null>(
-    null,
-  )
+  const [previewSource, setPreviewSource] = useState<{
+    key: number
+    state?: EditorState
+    backgroundExport: boolean
+  } | null>(null)
+  const previewGroupRenderer = useRef<RenderPrintGroup | undefined>(undefined)
   const showPagePreview = !!previewSource
   const [readyPreview, setReadyPreview] = useState<typeof previewSource>(null)
   const previewReady = !!previewSource && previewSource === readyPreview
-  const onPreviewReady = useCallback(() => setReadyPreview(previewSource), [previewSource])
-  const setShowPagePreview = useCallback((show: boolean, state?: EditorState) => {
-    if (activePrintCapture()) return
-    if (!show) {
-      setReadyPreview(null)
-      setPreviewSource(null)
-      return
-    }
-    const next = { key: ++nextPreviewKey.current, state }
-    setPreviewSource((previous) => (state ? next : (previous ?? next)))
-  }, [])
+  const onPreviewReady = useCallback(
+    (mountGroup?: RenderPrintGroup) => {
+      previewGroupRenderer.current = mountGroup
+      setReadyPreview(previewSource)
+    },
+    [previewSource],
+  )
+  const setShowPagePreview = useCallback(
+    (show: boolean, state?: EditorState, backgroundExport = false) => {
+      if (activePrintCapture()) return
+      if (!show) {
+        previewGroupRenderer.current = undefined
+        setReadyPreview(null)
+        setPreviewSource(null)
+        return
+      }
+      const next = { key: ++nextPreviewKey.current, state, backgroundExport }
+      setPreviewSource((previous) => (state ? next : (previous ?? next)))
+    },
+    [],
+  )
   const [splitHtml, setSplitHtml] = useState('')
   const [showFind, setShowFind] = useState(false)
   const [imageDragOver, setImageDragOver] = useState(false)
@@ -2312,7 +2327,7 @@ export function App({
   const showPrintDialogRef = useRef(false)
   showPrintDialogRef.current = showPrintDialog
   // Chromium is capturing the live .pv-page sheets: Escape / Close must not unmount them
-  const [exportLocksPreview, setExportLocksPreview] = useState(false)
+  const [previewExportState, setPreviewExportState] = useState<PreviewExportState>('idle')
   // the dialog auto-opened the pagination preview: close it again with the dialog
   const printAutoOpenedPreviewRef = useRef(false)
 
@@ -2387,9 +2402,10 @@ export function App({
     saveInFlightRef,
     saveIncompleteRef,
     pendingMixedExportRef,
+    getPreviewGroupRenderer: () => previewGroupRenderer.current,
     bumpPendingExportTick: () => setPendingExportTick((n) => n + 1),
     printAutoOpenedPreviewRef,
-    setExportLocksPreview,
+    setPreviewExportState,
     setShowPrintDialog,
     setStatus,
     setRecent,
@@ -9914,6 +9930,7 @@ export function App({
       {doc && editor && showPagePreview && section && (
         <PaginationPreview
           key={previewSource.key}
+          backgroundExport={previewSource.backgroundExport}
           documentView={editor.view}
           captureOutputBody={
             modelOwner ? (signal) => captureOutputBody(signal, previewSource.state) : undefined
@@ -9998,9 +10015,11 @@ export function App({
           }}
           onExportPdf={() => void exportPdfImpl(fileCtxRef.current, undefined, 'preview')}
           onClose={() => {
-            if (!exportLocksPreview) setShowPagePreview(false)
+            if (previewExportState === 'cancelable') cancelGroupedPrint()
+            else if (previewExportState === 'idle') setShowPagePreview(false)
           }}
-          suppressEscape={showPrintDialog || exportLocksPreview}
+          closeDisabled={previewExportState === 'locked'}
+          suppressEscape={showPrintDialog || previewExportState === 'locked'}
         />
       )}
 
@@ -10010,7 +10029,7 @@ export function App({
           currentPage={pageInfo.current}
           onClose={closePrintDialog}
           setStatus={setStatus}
-          canPrint={() => !exportLocksPreview && canOutputDocument(fileCtxRef.current)}
+          canPrint={() => previewExportState === 'idle' && canOutputDocument(fileCtxRef.current)}
         />
       )}
 

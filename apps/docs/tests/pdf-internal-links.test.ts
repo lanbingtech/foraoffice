@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { collectPdfInternalLinks } from '../src/renderer/pdf-internal-links'
+import { collectPdfInternalLinks, createPdfLinkCollector } from '../src/renderer/pdf-internal-links'
 
 type Box = { left: number; top: number; width: number; height: number }
 const rect = (b: Box) =>
@@ -72,6 +72,20 @@ afterEach(() => {
 })
 
 describe('collectPdfInternalLinks', () => {
+  it('resolves destinations after the measured groups are released, including out-of-order groups', () => {
+    const pages = mount()
+    const blocks = [{ docxIndex: 9, bookmarks: ['_Ref9'] }]
+    const expected = collectPdfInternalLinks(pages, blocks)
+    const groups = createPdfLinkCollector(blocks)
+    for (const page of pages.reverse()) {
+      groups.add([page])
+      page.replaceChildren()
+      page.remove()
+    }
+    expect(expected).toHaveLength(4)
+    expect(groups.finish()).toEqual(expected)
+  })
+
   it('assigns sources and targets to pages by flow position, once each', () => {
     const pages = mount()
     const links = collectPdfInternalLinks(pages, [

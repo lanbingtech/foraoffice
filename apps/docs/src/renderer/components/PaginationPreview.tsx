@@ -1,5 +1,6 @@
 // Modified for ForaOffice: use the live document's section boundaries in print preview.
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import type {
   CommentInfo,
   HeaderFooter,
@@ -70,7 +71,10 @@ import type { PageLayout } from '../editor/goto'
 import { hfVariantHeightsPx, sectionHfHeights } from '../hf-heights'
 import { pageMargins } from '../page-margins'
 import { cssFontFamily, FOOTNOTE_SEPARATOR_H } from '../line-metrics'
-import { syncPreviewLineNumbers } from '../editor/line-numbers'
+import { hasLineNumbering, syncPreviewLineNumbers } from '../editor/line-numbers'
+import { waitForMeasurementResources } from '../editor/model-measure-presentation'
+import type { RenderPrintGroup } from '../file-actions'
+import { PDF_PRINT_GROUP_PAGES } from '../print-capture'
 import type { CapturedOutputBody } from '../editor/model-viewport-session'
 import type { EditorView } from '@tiptap/pm/view'
 import {
@@ -936,7 +940,8 @@ interface PreviewProps {
   /** Source document for pending and deleted section-boundary ownership. */
   documentView: EditorView
   captureOutputBody?: (signal: AbortSignal) => Promise<CapturedOutputBody>
-  onReady: () => void
+  backgroundExport?: boolean
+  onReady: (mountGroup?: RenderPrintGroup) => void
   onError: (error: unknown) => void
   /** Canvas geometry (final section): clone width, single-section fallbacks */
   section: SectionSettings
@@ -1000,6 +1005,7 @@ interface PreviewProps {
   onClose: () => void
   /** While true (e.g. the print dialog is stacked on top), Escape must not close the preview */
   suppressEscape?: boolean
+  closeDisabled?: boolean
 }
 
 export function PaginationPreview(props: PreviewProps) {
@@ -1032,7 +1038,9 @@ export function PaginationPreview(props: PreviewProps) {
     anchorBlocks,
     revisionBalloons,
     balloonKinds,
-  } = props.captureOutputBody ? initial.current : props
+  } = initial.current.captureOutputBody || initial.current.backgroundExport
+    ? initial.current
+    : props
   const { onExportPdf, onClose, suppressEscape, onReady, onError } = props
   const { t } = useI18n()
   const [slices, setSlices] = useState<PageCut[]>([])
@@ -1048,6 +1056,9 @@ export function PaginationPreview(props: PreviewProps) {
   const [html, setHtml] = useState('')
   /** non-null = pruned-clone mode (large documents): per-page windows instead of full clones */
   const [cloneKids, setCloneKids] = useState<CloneChild[] | null>(null)
+  const [printGroup, setPrintGroup] = useState<{ from: number; to: number } | null>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const captureSignal = useRef<AbortSignal | null>(null)
   const [cellPageBoxes, setCellPageBoxes] = useState<CellPageBox[]>([])
   const [relXPictures, setRelXPictures] = useState<PageRelXPicture[]>([])
   /** Live section list: a section whose break block was deleted (unsaved) merges into the next, matching the canvas */
@@ -1536,6 +1547,7 @@ export function PaginationPreview(props: PreviewProps) {
 
   useEffect(() => {
     const controller = new AbortController()
+    captureSignal.current = controller.signal
     const capture = async () => {
       if (!captureOutputBody) {
         snapshot(documentView)
@@ -1560,9 +1572,28 @@ export function PaginationPreview(props: PreviewProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  // The native print dialog and interactive preview need every sheet available.
+  // Continuous line numbering also reads preceding sheets before drawing labels.
+  const grouped =
+    initial.current.backgroundExport &&
+    slices.length > PDF_PRINT_GROUP_PAGES &&
+    !hasLineNumbering(secs)
+  const mountGroup = useCallback<RenderPrintGroup>(async (from, to, jobSignal) => {
+    // The first group can be requested by the App's preview-ready effect.
+    await Promise.resolve()
+    const root = scrollRef.current
+    if (!root || !captureSignal.current) throw new Error('Pagination preview is closed')
+    const signal = AbortSignal.any([captureSignal.current, jobSignal])
+    signal.throwIfAborted()
+    flushSync(() => setPrintGroup({ from, to }))
+    const first = root.children[from]
+    if (first)
+      root.scrollTop += first.getBoundingClientRect().top - root.getBoundingClientRect().top
+    await waitForMeasurementResources(root, signal, 'print')
+  }, [])
   useEffect(() => {
-    if (slices.length) onReady()
-  }, [slices, onReady])
+    if (slices.length) onReady(grouped ? mountGroup : undefined)
+  }, [slices, grouped, mountGroup, onReady])
 
   useEffect(() => {
     // stopPropagation cannot shield this window-level listener from the print
@@ -1592,6 +1623,7 @@ export function PaginationPreview(props: PreviewProps) {
   const nums = useMemo(() => slices.map((s) => s.pageNo), [slices])
   const firsts = useMemo(() => sectionFirstPages(slices), [slices])
   const sectionPages = useMemo(() => sectionPageCounts(slices), [slices])
+  const pinCss = useMemo(() => pinnedCloneCss(slices.length), [slices.length])
 
   // line positions of endnote entries in virtual coordinates (matching appendEndnotesBlock's line boxes)
   const endnoteRows = useMemo(() => {
@@ -1666,11 +1698,11 @@ export function PaginationPreview(props: PreviewProps) {
         <button className="pv-close" data-tip={t('appPvExportTip')} onClick={onExportPdf}>
           {t('appExportPdf')}
         </button>
-        <button className="pv-close" onClick={onClose}>
+        <button className="pv-close" disabled={props.closeDisabled} onClick={onClose}>
           {t('appClose')}
         </button>
       </div>
-      <style>{pinnedCloneCss(slices.length)}</style>
+      <style>{pinCss}</style>
       {splitCss && <style>{splitCss}</style>}
       {hoistWinCss && <style>{hoistWinCss}</style>}
       {vertCss && <style>{vertCss}</style>}
@@ -1678,15 +1710,26 @@ export function PaginationPreview(props: PreviewProps) {
       {/* aria-hidden: the cloned page stack is a visual print preview; exposing
           its full-document DOM to the accessibility tree overflows Blink's AX
           update queue on long documents and crashes the renderer */}
-      <div className="pv-scroll" aria-hidden="true">
+      <div className="pv-scroll" ref={scrollRef} aria-hidden="true">
         {slices.map((slice, i) => {
-          const parts = hfFor(i)
           const s = settingsOf(slice)
+          const pageBox = sectionPageBox(s)
+          if (grouped && (!printGroup || i < printGroup.from || i > printGroup.to))
+            return (
+              <div
+                key={i}
+                className="pv-page"
+                data-pv-page={i}
+                data-pv-section={slice.section}
+                inert
+                style={{ width: pageBox.width, height: pageBox.height }}
+              />
+            )
+          const parts = hfFor(i)
           // this page's side margins: a mirrored document swaps them on even pages
           const sideMargins = pageMargins(s, nums[i], mirrorMargins)
           const mL = twipsToPx(sideMargins.left)
           const mR = twipsToPx(sideMargins.right)
-          const pageBox = sectionPageBox(s)
           const pageW = pageBox.width
           const pageH = pageBox.height
           const secContentW = pageBox.contentWidth

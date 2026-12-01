@@ -47,9 +47,12 @@ function hasFixedImageSize(img: HTMLImageElement) {
   })
 }
 
-function waitForSizedImage(img: HTMLImageElement, signal: AbortSignal) {
+function waitForSizedImage(img: HTMLImageElement, signal: AbortSignal, allowBroken: boolean) {
   return new Promise<void>((resolve, reject) => {
-    const failed = () => reject(new DOMException('Measurement image unavailable', 'EncodingError'))
+    const failed = () =>
+      allowBroken
+        ? resolve()
+        : reject(new DOMException('Measurement image unavailable', 'EncodingError'))
     const loaded = () =>
       img.complete && img.naturalWidth > 0 && img.naturalHeight > 0 ? resolve() : failed()
     if (img.complete) loaded()
@@ -64,12 +67,12 @@ function waitForSizedImage(img: HTMLImageElement, signal: AbortSignal) {
 export async function waitForMeasurementResources(
   root: HTMLElement,
   signal: AbortSignal,
-  layoutOnlyImages = false,
+  layoutOnlyImages: boolean | 'print' = false,
 ) {
   signal.throwIfAborted()
   const listeners = new AbortController()
   const sizing =
-    layoutOnlyImages && root.isConnected && root.matches('.ProseMirror.measuring-natural')
+    layoutOnlyImages === true && root.isConnected && root.matches('.ProseMirror.measuring-natural')
   let onAbort: () => void
   const canceled = new Promise<never>((_resolve, reject) => {
     onAbort = () => reject(signal.reason)
@@ -78,9 +81,16 @@ export async function waitForMeasurementResources(
   try {
     const images = Array.from(root.querySelectorAll<HTMLImageElement>('img[src],img[srcset]'))
       .filter((img) => img.getAttribute('src') || img.getAttribute('srcset'))
-      .map((img) =>
-        sizing && hasFixedImageSize(img) ? waitForSizedImage(img, listeners.signal) : img.decode(),
-      )
+      .map((img) => {
+        if (layoutOnlyImages === 'print') {
+          // Printing preserves the browser's authored broken-image fallback.
+          if (img.loading === 'lazy') img.loading = 'eager'
+          return waitForSizedImage(img, listeners.signal, true)
+        }
+        return sizing && hasFixedImageSize(img)
+          ? waitForSizedImage(img, listeners.signal, false)
+          : img.decode()
+      })
     // Force style resolution first so fonts used only by this window have been requested.
     root.getBoundingClientRect()
     await Promise.race([Promise.all([...images, root.ownerDocument.fonts.ready]), canceled])

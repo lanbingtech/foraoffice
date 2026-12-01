@@ -59,6 +59,7 @@ async function fixture() {
   const takeExportPdf = vi.fn(async (_path: string) => ({ ok: false }))
   const writePdf = vi.fn(async () => ({ ok: true }))
   const printPdfBuffer = vi.fn(async () => ({ ok: true, base64: '' }))
+  const saveMergedPdf = vi.fn(async () => ({ ok: true }))
   const writeHtml = vi.fn(async (_name: string, _html: string, path?: string) => ({
     ok: true,
     path,
@@ -71,6 +72,7 @@ async function fixture() {
         takeExportPdf,
         exportPdf: writePdf,
         printPdfBuffer,
+        saveMergedPdf,
         exportHtml: writeHtml,
         getRecentFiles: async () => [],
         saveDocxTo: async (path: string) => ({ ok: true, path }),
@@ -178,6 +180,7 @@ async function fixture() {
     writeHtml,
     writePdf,
     printPdfBuffer,
+    saveMergedPdf,
   }
 }
 
@@ -244,6 +247,57 @@ it('restores the reading position when a mixed-paper print job fails', async () 
   expect(await exportPdf(ctx, undefined, 'preview')).toBe(false)
   expect(scroller.scrollTo).toHaveBeenCalledOnce()
   expect([scroller.scrollTop, scroller.scrollLeft]).toEqual([1162, 8])
+})
+
+it('cancels a group waiting for resources when the document is replaced', async () => {
+  const { ctx, printPdfBuffer } = await fixture()
+  const preview = document.createElement('div')
+  preview.className = 'pagination-preview'
+  preview.innerHTML = '<div class="pv-page" style="width:800px;height:1000px"></div>'.repeat(12)
+  document.body.append(preview)
+  cleanups.push(() => preview.remove())
+  let started!: () => void
+  const preparing = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  ctx.getPreviewGroupRenderer = () => (_from, _to, signal) =>
+    new Promise<void>((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      started()
+    })
+  const writing = exportPdf(ctx, undefined, 'preview')
+  await preparing
+  expect(printCapture.activePrintCapture()).toBeDefined()
+  const replacement = newFile(ctx)
+  expect(await writing).toBe(false)
+  expect(await replacement).toBe(true)
+  expect(printPdfBuffer).not.toHaveBeenCalled()
+  expect(printCapture.activePrintCapture()).toBeUndefined()
+})
+
+it('ends group cancellation before handing the completed PDF to the host', async () => {
+  const { ctx, printPdfBuffer, saveMergedPdf } = await fixture()
+  const preview = document.createElement('div')
+  preview.className = 'pagination-preview'
+  preview.innerHTML = '<div class="pv-page" style="width:800px;height:1000px"></div>'.repeat(12)
+  document.body.append(preview)
+  cleanups.push(() => preview.remove())
+  let signal!: AbortSignal
+  ctx.getPreviewGroupRenderer = () => async (_from, _to, groupSignal) => {
+    signal = groupSignal
+  }
+  ctx.setPreviewExportState = vi.fn()
+  printPdfBuffer.mockResolvedValue({ ok: true, base64: 'cGRm' })
+  saveMergedPdf.mockImplementationOnce(async () => {
+    expect(ctx.setPreviewExportState).toHaveBeenLastCalledWith('locked')
+    printCapture.cancelGroupedPrint()
+    expect(signal.aborted).toBe(false)
+    expect(printCapture.activePrintCapture()).toBeDefined()
+    return { ok: true }
+  })
+  expect(await exportPdf(ctx, undefined, 'preview')).toBe(true)
+  expect(saveMergedPdf).toHaveBeenCalledOnce()
+  expect(ctx.setPreviewExportState).toHaveBeenLastCalledWith('idle')
 })
 
 it('commits a new blank document and clears prior document metadata before completion', async () => {
@@ -387,7 +441,7 @@ it('edits, undoes and saves the complete prepared body while the native editor s
   ctx.bumpPendingExportTick = vi.fn()
   const writing = exportPdf(ctx)
   await vi.waitFor(() => expect(ctx.pendingMixedExportRef.current).toBeTruthy())
-  expect(openPreview).toHaveBeenCalledWith(true, owner.state)
+  expect(openPreview).toHaveBeenCalledWith(true, owner.state, false)
   const deferred = ctx.pendingMixedExportRef.current
   if (!deferred) throw new Error('Export did not request pagination')
   expect(deferred.closePreview).toBe(false)
