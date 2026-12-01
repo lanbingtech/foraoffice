@@ -1,4 +1,4 @@
-import type { SectionSettings } from '@genoffice/docx-engine'
+import type { Block, SectionSettings } from '@genoffice/docx-engine'
 import type { EditorState, Transaction } from '@tiptap/pm/state'
 import type { EditorView } from '@tiptap/pm/view'
 import { sectionPageCounts } from '../pagination-slices'
@@ -10,6 +10,7 @@ import type { ModelLayoutSeed } from '../pagination-model-edit'
 import type { ModelFlowSource } from '../pagination-model'
 import { paginateModelDocument, type ModelPageSettings } from '../pagination-model-layout'
 import type { AuthoredDocument } from './authored-document'
+import { refreshOutputToc } from './toc-refresh'
 import { locateModelViewportTarget } from './model-viewport-navigation'
 import {
   modelViewportPages,
@@ -31,6 +32,19 @@ type Publication = {
   readPage(index: number): ReturnType<typeof readModelViewportPage>
   locate(position: number, active?: number): ReturnType<typeof locateModelViewportTarget>
   sectionCounts: number[]
+}
+
+/** A paper-settings change invalidates a publication even when the model is identical. */
+export function completedOutputLayout<T extends { document: EditorState['doc'] }>(
+  publication: { layout: T; partial: boolean; signal: AbortSignal } | undefined,
+  doc: EditorState['doc'],
+): T | undefined {
+  return publication &&
+    !publication.signal.aborted &&
+    !publication.partial &&
+    publication.layout.document === doc
+    ? publication.layout
+    : undefined
 }
 type PageMount = {
   root: HTMLElement
@@ -68,6 +82,7 @@ export interface ModelViewportOptions {
   settings(): ModelPageSettings
   fallback: SectionSettings
   mirrorMargins: boolean
+  tocSource?: readonly Pick<Block, 'docxIndex' | 'bookmarks' | 'hiddenBookmarks'>[]
   firstPageFloats?(): HTMLElement[]
   paintPaper?(
     page: ModelViewportPage,
@@ -126,6 +141,11 @@ export async function captureModelOutputBody(
   state: EditorState,
   signal: AbortSignal,
   fills?: ModelFlowSource['rowFills'],
+  toc?: {
+    dirty: boolean
+    source: NonNullable<ModelViewportOptions['tocSource']>
+    layout(source: ModelFlowSource): Promise<Layout>
+  },
 ): Promise<CapturedOutputBody> {
   signal.throwIfAborted()
   const paper = measurementHost(options.host, options.scroller)
@@ -142,6 +162,8 @@ export async function captureModelOutputBody(
   }
   try {
     source = options.source(state, paper.host, signal)
+    const layout = toc && (await toc.layout(source))
+    signal.throwIfAborted()
     const mounted = source.window.render(0, state.doc.childCount)
     const floats = options.firstPageFloats?.()
     const gaps = paginationGapsKey.get(state)
@@ -150,10 +172,18 @@ export async function captureModelOutputBody(
       view.updateState(view.state.reconfigure({ plugins: [...view.state.plugins, gaps] }))
       setPageGaps(view, [], { els: floats, key: 'output' })
     }
-    await source.prepare(mounted, fills)
+    await source.prepare(mounted, layout?.rowFills ?? fills)
     signal.throwIfAborted()
     mounted.view.dom.classList.remove('measuring-natural', 'measuring-columns')
     alignJoinedParagraphs(mounted.view.dom, 1, mounted.view)
+    if (toc && layout)
+      refreshOutputToc(
+        mounted.view,
+        layout,
+        toc.source,
+        options.owner.editor.storage.listNumbering?.styles,
+        toc.dirty,
+      )
     signal.addEventListener('abort', destroy, { once: true })
     return { view: mounted.view, destroy }
   } catch (error) {
@@ -192,6 +222,7 @@ export function startModelViewport(options: ModelViewportOptions) {
   let pending = false
   let scheduled = 0
   let result: Publication | undefined
+  let nextLayout: Promise<Layout | undefined> | undefined
   const mounts = new Map<number, PageMount>()
   let dispatching: number | undefined
   let active: number | undefined
@@ -432,6 +463,11 @@ export function startModelViewport(options: ModelViewportOptions) {
     const nextController = new AbortController()
     controller = nextController
     const { signal } = nextController
+    let finish!: (layout?: Layout) => void
+    nextLayout = new Promise((resolve) => {
+      finish = resolve
+    })
+    signal.addEventListener('abort', () => finish(), { once: true })
     const calculate = async () => {
       const settings = options.settings()
       const reader = foreground
@@ -463,7 +499,10 @@ export function startModelViewport(options: ModelViewportOptions) {
         canvas.style.width = `${Math.max(...pages.map((p) => p.left + p.width))}px`
         canvas.style.height = `${last.top + last.height}px`
         if (partial) options.onPrefix?.(pages)
-        else options.onLayout(layout, pages)
+        else {
+          finish(layout)
+          options.onLayout(layout, pages)
+        }
         schedule()
       }
       if (remote && options.isolated) {
@@ -504,9 +543,11 @@ export function startModelViewport(options: ModelViewportOptions) {
     }
     win.clearTimeout(editTimer)
     const start = () => {
-      void calculate().catch((error) => {
-        if (!signal.aborted && !disposed) options.onError(error)
-      })
+      void calculate()
+        .catch((error) => {
+          if (!signal.aborted && !disposed) options.onError(error)
+        })
+        .finally(() => finish())
     }
     if (result) editTimer = win.setTimeout(start, 80)
     else start()
@@ -542,13 +583,42 @@ export function startModelViewport(options: ModelViewportOptions) {
   return {
     refresh,
     reconfigure,
-    captureOutputBody(caller: AbortSignal, state = owner.read().state) {
+    captureOutputBody(caller: AbortSignal, state = owner.read().state, dirty = false) {
       const signal = AbortSignal.any([caller, lifetime.signal])
-      const fills =
-        result?.layout.document === state.doc && !result.partial
-          ? result.layout.rowFills
+      const layout = completedOutputLayout(result, state.doc)
+      let needsToc = false
+      state.doc.forEach((node) => {
+        const field = node.attrs.fieldDisplay
+        if (field?.kind === 'tocLine' && (dirty || (field.anchor && !field.right?.trim())))
+          needsToc = true
+      })
+      const pending = owner.read().state.doc === state.doc ? nextLayout : undefined
+      const settings = options.settings()
+      const toc =
+        needsToc && options.tocSource
+          ? {
+              source: options.tocSource,
+              dirty,
+              async layout(source: ModelFlowSource) {
+                if (layout) return layout
+                // Reuse the current layout job. If a later edit supersedes it, measure
+                // the click revision with its own frozen paper settings.
+                const complete =
+                  pending &&
+                  (await new Promise<Layout | undefined>((resolve, reject) => {
+                    const abort = () => reject(signal.reason)
+                    signal.addEventListener('abort', abort, { once: true })
+                    void pending.then((value) => {
+                      signal.removeEventListener('abort', abort)
+                      resolve(value)
+                    })
+                  }))
+                signal.throwIfAborted()
+                return complete ?? paginateModelDocument(source, settings)
+              },
+            }
           : undefined
-      return captureModelOutputBody(options, state, signal, fills)
+      return captureModelOutputBody(options, state, signal, layout?.rowFills, toc)
     },
     destroy() {
       disposed = true

@@ -1,7 +1,10 @@
 import type { Node as PmNode } from '@tiptap/pm/model'
 import type { Transaction } from '@tiptap/pm/state'
+import type { Block } from '@genoffice/docx-engine'
+import type { EditorView } from '@tiptap/pm/view'
 
-import type { HeadingRef } from './headings'
+import { pageOfY } from '../pagination-slices'
+import { collectHeadings, type HeadingRef, type HeadingStyles } from './headings'
 
 /**
  * Backfill tocLine fieldDisplay pages from freshly measured heading pages.
@@ -22,6 +25,18 @@ export function applyTocPageDisplays(
   tr: Transaction,
   headings: HeadingRef[],
   displays: Array<string | undefined>,
+): boolean {
+  return visitTocPageDisplays(doc, headings, displays, (pos, right) => {
+    const attrs = doc.nodeAt(pos)!.attrs
+    tr.setNodeMarkup(pos, undefined, { ...attrs, fieldDisplay: { ...attrs.fieldDisplay, right } })
+  })
+}
+
+function visitTocPageDisplays(
+  doc: PmNode,
+  headings: HeadingRef[],
+  displays: Array<string | undefined>,
+  update: (pos: number, right: string) => void,
 ): boolean {
   const pagesOfTitle = new Map<string, Array<string | undefined>>()
   headings.forEach((h, i) => {
@@ -48,13 +63,70 @@ export function applyTocPageDisplays(
     seen.set(key, nth + 1)
     const right = list[Math.min(nth, list.length - 1)]
     if (right === undefined || (field.right ?? '') === right) return
-    tr.setNodeMarkup(offset, undefined, {
-      ...node.attrs,
-      fieldDisplay: { ...field, right },
-    })
+    update(offset, right)
     changed = true
   })
   return changed
+}
+
+type TocBlock = Pick<Block, 'docxIndex' | 'bookmarks' | 'hiddenBookmarks'>
+interface TocGeometry {
+  blocks: ReadonlyArray<{ top: number; docxIndex?: number; sourcePos?: number }>
+  cuts: ReadonlyArray<{ start: number; display: string }>
+}
+
+export function backfillTocAnchors(
+  lines: Iterable<HTMLElement>,
+  source: readonly TocBlock[],
+  { blocks, cuts }: TocGeometry,
+  dirty: boolean,
+) {
+  if (!cuts.length) return
+  const anchors = new Map<string, number>()
+  for (const b of source) {
+    if (b.docxIndex == null) continue
+    for (const name of b.bookmarks ?? []) anchors.set(name, b.docxIndex)
+    for (const name of b.hiddenBookmarks ?? []) anchors.set(name, b.docxIndex)
+  }
+  const tops = new Map(blocks.map((b) => [b.docxIndex, b.top]))
+  backfillTocPageDom(
+    lines,
+    (name) => {
+      const idx = anchors.get(name)
+      const top = idx === undefined ? undefined : tops.get(idx)
+      return top === undefined ? undefined : cuts[pageOfY(cuts, top)]?.display
+    },
+    dirty,
+  )
+}
+
+/** Populate field results on the frozen output view without changing the editable document. */
+export function refreshOutputToc(
+  view: EditorView,
+  geometry: TocGeometry,
+  source: readonly TocBlock[],
+  styles: HeadingStyles | undefined,
+  dirty: boolean,
+) {
+  if (dirty) {
+    const headings = collectHeadings(view.state.doc, styles)
+    const tops = new Map(geometry.blocks.map((b) => [b.sourcePos, b.top]))
+    const displays = headings.map(({ pos }) => {
+      const top = tops.get(pos)
+      return top === undefined ? undefined : geometry.cuts[pageOfY(geometry.cuts, top)]?.display
+    })
+    visitTocPageDisplays(view.state.doc, headings, displays, (pos, right) => {
+      const node = view.nodeDOM(pos)
+      const page = node instanceof Element && node.querySelector('.doc-toc-page')
+      if (page) page.textContent = right
+    })
+  }
+  backfillTocAnchors(
+    view.dom.querySelectorAll('.doc-toc-line[data-toc-anchor]'),
+    source,
+    geometry,
+    dirty,
+  )
 }
 
 /**

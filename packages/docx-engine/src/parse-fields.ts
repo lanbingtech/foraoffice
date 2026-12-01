@@ -148,7 +148,8 @@ const DEL_WRAPPER_RE = /<w:del(?:\s[^>]*)?(?<!\/)>[\s\S]*?<\/w:del>/g
  * as if the attribute were absent.
  */
 export function tagAttr(xml: string, tag: string, name: string): string | undefined {
-  return new RegExp(`<${tag}\\b[^>]*\\s${name}=(["'])([^"']*)\\1`).exec(xml)?.[2]
+  const match = new RegExp(`<${tag}\\b[^>]*\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(xml)
+  return match?.[1] ?? match?.[2]
 }
 
 /** direct paragraph geometry Word applies over the style: before/after spacing and w:ind
@@ -315,7 +316,7 @@ export function fieldDisplayOf(
       .map((s) => decodeEntities(s).trim())
       .filter(Boolean)
       .join(' ')
-    const anchor = /<w:hyperlink [^>]*w:anchor="([^"]+)"/.exec(xml)?.[1]
+    const anchor = decodeEntities(tagAttr(xml, 'w:hyperlink', 'w:anchor') ?? '')
     // direct pPr/run metrics: Word sizes TOC lines by them while the style
     // (html2docx exports) often carries nothing
     const rightTab = tocRightTabOf(pPr, styles?.get(styleId), eff.tabStops)

@@ -451,7 +451,7 @@ import {
 import { installSelectionBar } from './editor/selection-bar'
 import type { CompareEntry } from './editor/compare'
 import { collectHeadings } from './editor/headings'
-import { applyTocPageDisplays, backfillTocPageDom } from './editor/toc-refresh'
+import { applyTocPageDisplays, backfillTocAnchors } from './editor/toc-refresh'
 import { setSelectionAlign } from './editor/direction'
 
 import {
@@ -1006,6 +1006,7 @@ export function App({
     key: number
     state?: EditorState
     backgroundOutput: boolean
+    dirty: boolean
   } | null>(null)
   const previewPageRenderer = useRef<RenderPrintPages | undefined>(undefined)
   const showPagePreview = !!previewSource
@@ -1030,7 +1031,12 @@ export function App({
         setPreviewSource(null)
         return
       }
-      const next = { key: ++nextPreviewKey.current, state, backgroundOutput }
+      const next = {
+        key: ++nextPreviewKey.current,
+        state,
+        backgroundOutput,
+        dirty: dirtyRef.current,
+      }
       setPreviewSource((previous) => (state ? next : (previous ?? next)))
     },
     [],
@@ -2341,11 +2347,15 @@ export function App({
     null,
   )
   const captureOutputBody = useCallback(
-    (signal: AbortSignal, state?: EditorState) => {
+    (signal: AbortSignal, state?: EditorState, dirty = dirtyRef.current) => {
       const session = modelSession.current
       if (!session || fileCtxRef.current.editor !== modelOwner?.editor)
         throw new DOMException('Document output session is no longer active', 'AbortError')
-      return session.captureOutputBody(AbortSignal.any([signal, outputResourcesSignal()]), state)
+      return session.captureOutputBody(
+        AbortSignal.any([signal, outputResourcesSignal()]),
+        state,
+        dirty,
+      )
     },
     [modelOwner],
   )
@@ -4224,6 +4234,7 @@ export function App({
     const pageLanguage = doc.parsed.autoHyphenation && doc.parsed.docDefaults?.lang
     const attributes = { class: 'doc-page', ...(pageLanguage ? { lang: pageLanguage } : {}) }
     const options: ModelViewportOptions = {
+      tocSource: doc.parsed.blocks,
       firstPageFloats: () => {
         if (viewMode !== 'print' || readMode) return []
         const first = hfSections[0]
@@ -5647,26 +5658,7 @@ export function App({
           // a pristine open keeps the file's cached results like the refresh above
           const tocLines = pm.querySelectorAll<HTMLElement>('.doc-toc-line[data-toc-anchor]')
           if (tocLines.length > 0 && slices.length > 0) {
-            const anchorIdx = new Map<string, number>()
-            for (const b of parsed.blocks) {
-              if (b.docxIndex == null) continue
-              for (const a of b.hiddenBookmarks ?? []) anchorIdx.set(a, b.docxIndex)
-            }
-            const topByIdx = new Map<number, number>()
-            for (const b of blocks) {
-              if (b.docxIndex != null) topByIdx.set(b.docxIndex, b.top)
-            }
-            backfillTocPageDom(
-              tocLines,
-              (anchor) => {
-                const idx = anchorIdx.get(anchor)
-                const top = idx === undefined ? undefined : topByIdx.get(idx)
-                if (top === undefined) return undefined
-                // pageAt is 1-based; pageNoTextOf indexes nums/slices 0-based
-                return pageNoTextOf(Math.max(0, Math.min(pageOfY(slices, top), slices.length - 1)))
-              },
-              dirtyRef.current,
-            )
+            backfillTocAnchors(tocLines, parsed.blocks, { blocks, cuts }, dirtyRef.current)
           }
         }
         tGapsBuild = performance.now() - tGaps0
@@ -9936,7 +9928,9 @@ export function App({
           backgroundOutput={previewSource.backgroundOutput}
           documentView={editor.view}
           captureOutputBody={
-            modelOwner ? (signal) => captureOutputBody(signal, previewSource.state) : undefined
+            modelOwner
+              ? (signal) => captureOutputBody(signal, previewSource.state, previewSource.dirty)
+              : undefined
           }
           onReady={onPreviewReady}
           onError={previewFailed}
