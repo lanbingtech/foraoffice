@@ -63,6 +63,7 @@ import { locatePageLead } from './editor/page-lead-anchor'
 import { AuthoredDocument, AuthoredEditor } from './editor/authored-document'
 import { activePrintCapture, cancelGroupedPrint, outputResourcesSignal } from './print-capture'
 import { createModelMeasureWindow } from './editor/model-measure-window'
+import { withoutScreenTypography, type HtmlFlowFactory } from './editor/model-html-typography'
 import { createModelMeasurePreparation } from './editor/model-measure-presentation'
 import { modelLayoutEnvironment } from './model-layout-environment'
 import { modelPageStories, storyFloatImages } from './editor/model-viewport-stories'
@@ -2341,6 +2342,7 @@ export function App({
   const printAutoOpenedPreviewRef = useRef(false)
 
   /** App state bundle for the extracted file actions (file-actions.ts); refreshed every render. */
+  const htmlFlow = useRef<HtmlFlowFactory | undefined>(undefined)
   const fileCtxRef = useRef<FileActionContext>(null as unknown as FileActionContext)
   // style-pane previews patch the parsed styles; a font-settle rebuild must keep them
   const liveStylesRef = useRef<{ parsed: ParsedDocFull; styles: Map<string, StyleInfo> } | null>(
@@ -2361,6 +2363,7 @@ export function App({
   )
   fileCtxRef.current = {
     getCommittedDocument: () => fileCtxRef.current.doc,
+    getHtmlFlow: () => htmlFlow.current,
     captureOutputBody: modelOwner ? captureOutputBody : undefined,
     commitDocumentState: (operation) => flushSync(operation),
     prepareBody:
@@ -4180,17 +4183,62 @@ export function App({
   useLayoutEffect(() => {
     const host = modelHost.current
     const scroller = scrollContainerRef.current
-    if (!modelOwner || !host || !scroller || !doc || !section || !planProps) return
-    const hfHeights = hfSections.length ? hfHeightsOf(hfSections) : [singleHfPx]
-    const geoms = hfSections.length
-      ? colGeomsFor(sectionGeoms(hfSections, hfHeights, evenOddHf))
-      : [
+    const sourceEditor = modelOwner?.editor ?? nativeEditor
+    htmlFlow.current = undefined
+    if (!sourceEditor || !scroller || !doc || !section || !planProps) return
+    const paperGeometry = () => {
+      const hfHeights = hfSections.length ? hfHeightsOf(hfSections) : [singleHfPx]
+      const geoms = hfSections.length
+        ? colGeomsFor(sectionGeoms(hfSections, hfHeights, evenOddHf))
+        : [
+            {
+              contentHeight: twipsToPx(section.pageHeight) - effTopSingle - effBottomSingle,
+              forceBreak: false,
+              ...singleVariantGeom,
+            },
+          ]
+      return { hfHeights, geoms }
+    }
+    const sourceData = (state: EditorState) => ({
+      doc: state.doc,
+      plans: buildBlockPlan(state.doc, planProps, floatShiftsOf(state)),
+      marginTopPx: canvasTop,
+      hasVertical,
+      metaOf: blockMetaOf,
+    })
+    const pageLanguage = doc.parsed.autoHyphenation && doc.parsed.docDefaults?.lang
+    const attributes = { class: 'doc-page', ...(pageLanguage ? { lang: pageLanguage } : {}) }
+    const makeFlow =
+      (geoms: SectionGeom[]): HtmlFlowFactory =>
+      (state, measureHost, signal, purpose) => {
+        const data = sourceData(state)
+        const window = createModelMeasureWindow(
+          measureHost,
+          purpose === 'html-typography' ? withoutScreenTypography(state) : state,
           {
-            contentHeight: twipsToPx(section.pageHeight) - effTopSingle - effBottomSingle,
-            forceBreak: false,
-            ...singleVariantGeom,
+            attributes,
+            nodeViews: sourceEditor.extensionManager.nodeViews,
+            markViews: sourceEditor.extensionManager.markViews,
           },
-        ]
+        )
+        const prepare = createModelMeasurePreparation({
+          source: state,
+          sections: hfSections,
+          geoms,
+          plans: data.plans,
+          balanced: doc.parsed.balanceDbcsSpacing === true,
+          layoutOnlyImages: purpose ? 'output' : false,
+          signal,
+        })
+        return { ...data, signal, prepare, window }
+      }
+    if (!modelOwner || !host) {
+      htmlFlow.current = (...args) => makeFlow(paperGeometry().geoms)(...args)
+      return
+    }
+    const { hfHeights, geoms } = paperGeometry()
+    const flow = makeFlow(geoms)
+    htmlFlow.current = flow
     const last = hfSections.at(-1)?.settings ?? section
     const settings: ModelPageSettings = {
       sections: hfSections,
@@ -4224,15 +4272,6 @@ export function App({
           : { current, total: frames.length },
       )
     }
-    const sourceData = (state: EditorState) => ({
-      doc: state.doc,
-      plans: buildBlockPlan(state.doc, planProps, floatShiftsOf(state)),
-      marginTopPx: canvasTop,
-      hasVertical,
-      metaOf: blockMetaOf,
-    })
-    const pageLanguage = doc.parsed.autoHyphenation && doc.parsed.docDefaults?.lang
-    const attributes = { class: 'doc-page', ...(pageLanguage ? { lang: pageLanguage } : {}) }
     const options: ModelViewportOptions = {
       tocSource: doc.parsed.blocks,
       firstPageFloats: () => {
@@ -4289,24 +4328,7 @@ export function App({
       fallback: section,
       mirrorMargins,
       settings: () => settings,
-      source: (state, measureHost, signal) => {
-        const data = sourceData(state)
-        const editor = modelOwner.editor
-        const window = createModelMeasureWindow(measureHost, state, {
-          attributes,
-          nodeViews: editor.extensionManager.nodeViews,
-          markViews: editor.extensionManager.markViews,
-        })
-        const prepare = createModelMeasurePreparation({
-          source: state,
-          sections: hfSections,
-          geoms,
-          plans: data.plans,
-          balanced: doc.parsed.balanceDbcsSpacing === true,
-          signal,
-        })
-        return { ...data, signal, prepare, window }
-      },
+      source: flow,
       onPrefix: (pages) => {
         frames = pages
         locate()
@@ -4351,6 +4373,7 @@ export function App({
     return () => scroller.removeEventListener('scroll', locate)
   }, [
     modelOwner,
+    nativeEditor,
     modelViewportEnabled,
     doc,
     section,

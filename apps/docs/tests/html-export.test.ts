@@ -9,6 +9,12 @@ import { Editor } from '@tiptap/core'
 import { editorExtensions } from '../src/renderer/editor/extensions'
 import { setPageGaps } from '../src/renderer/editor/pagination-gaps'
 import { buildStandaloneHtml, resolveContent } from '../src/renderer/html-export'
+import {
+  exportWithNaturalTypography,
+  withoutScreenTypography,
+} from '../src/renderer/editor/model-html-typography'
+import { waitForMeasurementResources } from '../src/renderer/editor/model-measure-presentation'
+import { createModelMeasureWindow } from '../src/renderer/editor/model-measure-window'
 
 function mount(html: string): HTMLElement {
   const root = document.createElement('div')
@@ -19,6 +25,104 @@ function mount(html: string): HTMLElement {
 }
 
 describe('buildStandaloneHtml', () => {
+  it('exports CJK text, linked character formatting and broken images in the same natural window', async () => {
+    const scroller = document.body.appendChild(document.createElement('div'))
+    scroller.className = 'editor-scroll'
+    const host = scroller.appendChild(document.createElement('div'))
+    host.className = 'page-wrap'
+    const text = {
+      type: 'text',
+      text: '甲，乙。',
+      marks: [
+        { type: 'link', attrs: { href: '#ChapterOne' } },
+        { type: 'docTextStyle', attrs: { charSpacingTwips: 15 } },
+      ],
+    }
+    const picture = 'data:image/png;base64,AAAA'
+    const editor = new Editor({
+      element: host,
+      extensions: editorExtensions,
+      editorProps: { attributes: { class: 'doc-page' } },
+      content: {
+        type: 'doc',
+        content: [
+          { type: 'docParagraph', content: [text] },
+          {
+            type: 'docParagraph',
+            content: [
+              text,
+              { type: 'docInlineImage', attrs: { dataUrl: picture, widthPx: 20, heightPx: 20 } },
+              { type: 'docInlineImage', attrs: { dataUrl: picture } },
+            ],
+          },
+        ],
+      },
+    })
+    const fonts = Object.getOwnPropertyDescriptor(document, 'fonts')
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: { ready: Promise.resolve() },
+    })
+    try {
+      for (const img of editor.view.dom.querySelectorAll('img'))
+        img.alt = 'Unavailable illustration'
+      const live = editor.view.dom.querySelector<HTMLElement>('p [style*="letter-spacing"]')!
+      live.style.letterSpacing = '-9px'
+      // This computed value belongs to the screen layout. The mixed paragraph
+      // keeps its image and the linked text on either side follows its marks.
+      const state = editor.state
+      const exporting = exportWithNaturalTypography(
+        editor.view,
+        state,
+        { title: 'Mixed' },
+        (revision, target, signal, purpose) => ({
+          doc: revision.doc,
+          signal,
+          marginTopPx: 0,
+          prepare: async ({ view }) => {
+            const images = view.dom.querySelectorAll('img[src]')
+            expect(images).toHaveLength(2)
+            // jsdom does not fetch images. Complete one failed request before
+            // capture and deliver the other error while export is waiting.
+            Object.defineProperty(images[0], 'complete', { value: true })
+            const ready = waitForMeasurementResources(view.dom, signal, purpose ? 'output' : false)
+            images[1].dispatchEvent(new Event('error'))
+            await ready
+          },
+          window: createModelMeasureWindow(target, withoutScreenTypography(revision), {
+            attributes: { class: 'doc-page' },
+            nodeViews: editor.extensionManager.nodeViews,
+          }),
+        }),
+        new AbortController().signal,
+        true,
+      )
+      editor.commands.insertContentAt(1, 'later')
+      const html = await exporting
+      const result = new DOMParser().parseFromString(html, 'text/html')
+      expect(
+        Array.from(result.querySelectorAll('p a'), (a) => [a.getAttribute('href'), a.textContent]),
+      ).toEqual([
+        ['#ChapterOne', text.text],
+        ['#ChapterOne', text.text],
+      ])
+      const images = Array.from(result.querySelectorAll('p + p img'))
+      expect(images.map((img) => [img.getAttribute('src'), img.getAttribute('alt')])).toEqual([
+        [picture, 'Unavailable illustration'],
+        [picture, 'Unavailable illustration'],
+      ])
+      expect(images[0].getAttribute('width')).toBe('20')
+      expect(html).not.toContain('-9px')
+      expect(html).toMatch(/letter-spacing:(?:0\.75pt|1px)/)
+      expect(scroller.querySelector('[data-model-measure]')).toBeNull()
+    } finally {
+      if (fonts) Object.defineProperty(document, 'fonts', fonts)
+      else Reflect.deleteProperty(document, 'fonts')
+      editor.destroy()
+      scroller.remove()
+    }
+  })
+
   it('exports the original page-leading paragraph and picture table with pagination applied', () => {
     const host = document.body.appendChild(document.createElement('div'))
     const picture = 'data:image/png;base64,AAAA'

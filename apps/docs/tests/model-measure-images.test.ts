@@ -108,7 +108,7 @@ it.each(['loaded', 'error', 'broken', 'abort'])('settles a print image on %s', a
   if (kind === 'broken')
     Object.defineProperties(img, { complete: { value: true }, naturalWidth: { value: 0 } })
   const job = new AbortController()
-  const ready = waitForMeasurementResources(root, job.signal, 'print')
+  const ready = waitForMeasurementResources(root, job.signal, 'output')
   expect(img.loading).toBe('eager')
   if (kind === 'abort') {
     job.abort()

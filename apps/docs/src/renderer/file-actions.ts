@@ -133,6 +133,7 @@ import type { PdfInternalLink } from '../shared/ipc'
 import { takeImageExportPdf } from './image-export-pdf'
 import { showToast } from './components/toast-bus'
 import { buildStandaloneHtml } from './html-export'
+import { exportWithNaturalTypography, type HtmlFlowFactory } from './editor/model-html-typography'
 import { aiPanelInitiallyOpen } from '@genoffice/ui/editor'
 
 /** An export waiting for the pagination preview to mount; resolve settles the caller's exportPdf promise. */
@@ -171,6 +172,7 @@ export interface FileActionContext {
   editor: Editor | null
   doc: DocState | null
   getCommittedDocument?(): DocState | null
+  getHtmlFlow?(): HtmlFlowFactory | undefined
   dirtyRef: { current: boolean }
   saveInFlightRef: { current: boolean }
   saveIncompleteRef: { current: boolean }
@@ -2246,15 +2248,30 @@ export async function exportHtml(ctx: FileActionContext, outPath?: string): Prom
       )
         return false
     }
-    const root = (captured?.view ?? editor.view).dom
+    const view = captured?.view ?? editor.view
+    const root = view.dom
     const textWidthPx = Number.parseFloat(
       getComputedStyle(root).getPropertyValue('--section-content-w'),
     )
-    html = buildStandaloneHtml(root, {
+    const options = {
       title: doc.fileName.replace(/\.docx$/i, ''),
       lang: getLang(),
       textWidthPx: Number.isFinite(textWidthPx) ? textWidthPx : root.clientWidth,
-    })
+    }
+    const flow = ctx.getHtmlFlow?.()
+    const rules = editor.storage.cjkPunctShrink
+    html =
+      flow && (rules?.enabled || rules?.hangPunct)
+        ? await exportWithNaturalTypography(
+            view,
+            state ?? editor.state,
+            options,
+            flow,
+            outputResourcesSignal(),
+            editor.options.editable,
+          )
+        : buildStandaloneHtml(root, options)
+    if (generation !== currentDocGeneration() || !canOutputDocument(ctx)) return false
   } catch (error) {
     ctx.setStatus(t('appExportHtmlFailed', { error: String(error) }))
     return false

@@ -325,8 +325,23 @@ export interface HtmlExportOptions {
 
 const SCREEN_ONLY_CLASSES = ['page-dark', 'show-marks', 'workspace-dark']
 
+export type HtmlParagraphSlot = { html?: string }
+type HtmlPart = string | HtmlParagraphSlot
+
 /** Screen-only ancestor classes (dark page, marks) are lifted during the synchronous walk so every theme exports the same file. */
 export function buildStandaloneHtml(root: HTMLElement, opts: HtmlExportOptions): string {
+  return captureStandaloneHtml(root, opts)()
+}
+
+export function captureStandaloneHtml(
+  root: HTMLElement,
+  opts: HtmlExportOptions,
+  slots?: ReadonlyMap<Element, HtmlParagraphSlot>,
+): () => string {
+  return inHtmlPresentation(root, () => serializeDocument(root, opts, slots))
+}
+
+function inHtmlPresentation<T>(root: HTMLElement, read: () => T): T {
   const restore: Array<() => void> = []
   if (!root.classList.contains('exporting-html')) {
     root.classList.add('exporting-html')
@@ -342,15 +357,19 @@ export function buildStandaloneHtml(root: HTMLElement, opts: HtmlExportOptions):
     }
   }
   try {
-    return serializeDocument(root, opts)
+    return read()
   } finally {
     for (const r of restore) r()
   }
 }
 
-function serializeDocument(root: HTMLElement, opts: HtmlExportOptions): string {
+function serializeDocument(
+  root: HTMLElement,
+  opts: HtmlExportOptions,
+  slots?: ReadonlyMap<Element, HtmlParagraphSlot>,
+): () => string {
   const win = root.ownerDocument.defaultView
-  if (!win) return ''
+  if (!win) return () => ''
   const rootCs = win.getComputedStyle(root)
   const rootDecls = styleDecls(rootCs, {
     parent: null,
@@ -360,13 +379,13 @@ function serializeDocument(root: HTMLElement, opts: HtmlExportOptions): string {
     skipBorders: true,
     positioned: false,
   }).filter((d) => !/^(margin|padding|width|max-width|min-width|box-sizing|background)/.test(d))
-  const body: string[] = []
-  for (const child of Array.from(root.childNodes)) serializeNode(child, rootCs, win, body)
+  const body: HtmlPart[] = []
+  for (const child of Array.from(root.childNodes)) serializeNode(child, rootCs, win, body, slots)
   const width =
     opts.textWidthPx && opts.textWidthPx > 0 ? `${Math.round(opts.textWidthPx)}px` : '8.5in'
   const lang = opts.lang ? ` lang="${escHtml(opts.lang)}"` : ''
   const dir = rootCs.direction === 'rtl' ? ' dir="rtl"' : ''
-  return (
+  const head =
     `<!DOCTYPE html>\n<html${lang}${dir}>\n<head>\n<meta charset="utf-8">\n` +
     `<meta name="viewport" content="width=device-width, initial-scale=1">\n` +
     `<title>${escText(opts.title)}</title>\n` +
@@ -378,15 +397,25 @@ function serializeDocument(root: HTMLElement, opts: HtmlExportOptions): string {
     `.doc{max-width:${width};margin:0 auto;padding:48px 40px;box-sizing:content-box}\n` +
     `img{max-width:100%;height:auto}\ntable{border-collapse:collapse;border-spacing:0}\n` +
     `@media print{.doc{max-width:none;padding:0}}\n</style>\n</head>\n<body>\n` +
-    `<div class="doc" style="${escHtml(rootDecls.join(';'))}">${body.join('')}</div>\n</body>\n</html>\n`
-  )
+    `<div class="doc" style="${escHtml(rootDecls.join(';'))}">`
+  return () =>
+    head +
+    body
+      .map((part) => {
+        if (typeof part === 'string') return part
+        if (part.html === undefined) throw new Error('Missing measured HTML paragraph')
+        return part.html
+      })
+      .join('') +
+    '</div>\n</body>\n</html>\n'
 }
 
 function serializeNode(
   node: Node,
   parentCs: CSSStyleDeclaration,
   win: Window,
-  out: string[],
+  out: HtmlPart[],
+  slots?: ReadonlyMap<Element, HtmlParagraphSlot>,
 ): void {
   if (node.nodeType === Node.TEXT_NODE) {
     out.push(escText(node.nodeValue ?? ''))
@@ -404,7 +433,7 @@ function serializeNode(
   if (hasClass(el, UNWRAP_CLASSES)) {
     // diff children against the wrapper so its inherited review styling (e.g. insertion
     // color) is dropped rather than re-inlined on nested elements
-    for (const child of Array.from(el.childNodes)) serializeNode(child, cs, win, out)
+    for (const child of Array.from(el.childNodes)) serializeNode(child, cs, win, out, slots)
     return
   }
   const rawTag = el.tagName.toLowerCase()
@@ -460,9 +489,26 @@ function serializeNode(
   }
   out.push(`<${tag}${attrs.join('')}${style}>`)
   if (before) out.push(before)
-  for (const child of Array.from(el.childNodes)) serializeNode(child, cs, win, out)
+  const slot = slots?.get(el)
+  if (slot) out.push(slot)
+  else for (const child of Array.from(el.childNodes)) serializeNode(child, cs, win, out, slots)
   if (after) out.push(after)
   out.push(`</${tag}>`)
+}
+
+export function captureHtmlParagraphs(
+  root: HTMLElement,
+  paragraphs: Map<HTMLElement, HtmlParagraphSlot>,
+) {
+  inHtmlPresentation(root, () => {
+    const win = root.ownerDocument.defaultView!
+    for (const [el, slot] of paragraphs) {
+      const out: string[] = []
+      const cs = win.getComputedStyle(el)
+      for (const child of el.childNodes) serializeNode(child, cs, win, out)
+      slot.html = out.join('')
+    }
+  })
 }
 
 function pseudo(

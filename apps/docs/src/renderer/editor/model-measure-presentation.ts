@@ -25,8 +25,8 @@ interface PreparationOptions {
   plans: ReadonlyMap<PmNode, BlockPlan>
   balanced: boolean
   signal: AbortSignal
-  /** A geometry-only renderer can measure fixed-size images after resource load. */
-  layoutOnlyImages?: boolean
+  /** Output keeps the browser fallback for missing authored images. */
+  layoutOnlyImages?: boolean | 'output'
 }
 
 function hasFixedImageSize(img: HTMLImageElement) {
@@ -67,7 +67,7 @@ function waitForSizedImage(img: HTMLImageElement, signal: AbortSignal, allowBrok
 export async function waitForMeasurementResources(
   root: HTMLElement,
   signal: AbortSignal,
-  layoutOnlyImages: boolean | 'print' = false,
+  layoutOnlyImages: PreparationOptions['layoutOnlyImages'] = false,
 ) {
   signal.throwIfAborted()
   const listeners = new AbortController()
@@ -82,8 +82,7 @@ export async function waitForMeasurementResources(
     const images = Array.from(root.querySelectorAll<HTMLImageElement>('img[src],img[srcset]'))
       .filter((img) => img.getAttribute('src') || img.getAttribute('srcset'))
       .map((img) => {
-        if (layoutOnlyImages === 'print') {
-          // Printing preserves the browser's authored broken-image fallback.
+        if (layoutOnlyImages === 'output') {
           if (img.loading === 'lazy') img.loading = 'eager'
           return waitForSizedImage(img, listeners.signal, true)
         }

@@ -71,7 +71,12 @@ export interface ModelViewportOptions {
   owner: AuthoredDocument
   host: HTMLElement
   scroller: HTMLElement
-  source(state: EditorState, host: HTMLElement, signal: AbortSignal): ModelFlowSource
+  source(
+    state: EditorState,
+    host: HTMLElement,
+    signal: AbortSignal,
+    purpose?: 'output',
+  ): ModelFlowSource
   isolated?: {
     environment: ModelLayoutEnvironment
     attributes: Record<string, string>
@@ -102,14 +107,14 @@ export interface CapturedOutputBody {
 
 /** Reproduce the document CSS ancestry outside the scrollable flow. The visible
  * document keeps its zoom and scroll position while the reader measures at 100%. */
-function measurementHost(host: HTMLElement, scroller: HTMLElement) {
+export function measurementHost(host: HTMLElement, scroller: HTMLElement) {
   const chain: HTMLElement[] = []
   for (
     let el: HTMLElement | null = host.classList.contains('page-wrap') ? host : host.parentElement;
     el && el !== scroller;
     el = el.parentElement
   )
-    chain.push(el)
+    if (!el.hasAttribute('data-model-measure')) chain.push(el)
   if (!scroller.contains(host))
     throw new Error('Document viewport must be inside the Docs scroller')
   const root = host.ownerDocument.createElement('div')
@@ -161,7 +166,7 @@ export async function captureModelOutputBody(
     paper.root.remove()
   }
   try {
-    source = options.source(state, paper.host, signal)
+    source = options.source(state, paper.host, signal, 'output')
     const layout = toc && (await toc.layout(source))
     signal.throwIfAborted()
     const mounted = source.window.render(0, state.doc.childCount)

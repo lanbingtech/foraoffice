@@ -1643,7 +1643,7 @@ export function PaginationPreview(props: PreviewProps) {
     const first = root.children[indices[0]]
     if (first)
       root.scrollTop += first.getBoundingClientRect().top - root.getBoundingClientRect().top
-    await waitForMeasurementResources(root, signal, 'print')
+    await waitForMeasurementResources(root, signal, 'output')
   }, [])
   useEffect(() => {
     if (slices.length) onReady(slices.length, grouped ? renderPages : undefined)
