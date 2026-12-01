@@ -3246,6 +3246,25 @@ function runsXml(
   allocate: ((href: string) => string) | null,
   allocateRevisionId?: () => string,
 ): string {
+  // A field result may contain controls, and may itself be inside a control.
+  // Emit its delimiters at that depth using the same ordered wrapper traversal.
+  if (runs.some((run) => run.fieldResultGroup))
+    runs = runs.map((run) => {
+      const group = run.fieldResultGroup
+      if (!group) return run
+      const controls = run.inlineSdt ?? []
+      const shell = { occurrence: group.id, openXml: fieldStart(run), closeXml: FIELD_END }
+      return {
+        ...run,
+        refField: undefined,
+        instrField: undefined,
+        inlineSdt: [
+          ...controls.slice(0, group.outerDepth),
+          shell,
+          ...controls.slice(group.outerDepth),
+        ],
+      }
+    })
   // comment ranges: re-emit start/end/reference markers around the first..last
   // run each id covers, so editing a commented paragraph keeps its comments
   const firstOf = new Map<string, number>()
@@ -3366,11 +3385,36 @@ function runsXml(
   const sameMove = (a: ReturnType<typeof moveOf>, b: ReturnType<typeof moveOf>) =>
     !!a && !!b && a.side === b.side && a.name === b.name
   let openRange: { side: 'From' | 'To'; id: string } | null = null
+  let controls: NonNullable<Run['inlineSdt']> = []
+  const sameControl = (a: (typeof controls)[number], b: (typeof controls)[number]) =>
+    a === b ||
+    (a.occurrence === b.occurrence && a.openXml === b.openXml && a.closeXml === b.closeXml)
+  const setControls = (next: typeof controls) => {
+    let common = 0
+    while (
+      common < controls.length &&
+      common < next.length &&
+      sameControl(controls[common], next[common])
+    )
+      common++
+    for (let i = controls.length - 1; i >= common; i--) parts.push(controls[i].closeXml)
+    for (let i = common; i < next.length; i++) parts.push(next[i].openXml)
+    controls = next
+  }
   let g = 0
   while (g < runs.length) {
+    setControls(runs[g].inlineSdt ?? [])
     const key = revKey(runs[g])
-    let end = g
-    while (end < runs.length && revKey(runs[end]) === key) end++
+    let end = g + 1
+    while (end < runs.length && revKey(runs[end]) === key) {
+      const next = runs[end].inlineSdt
+      if (
+        controls.length !== (next?.length ?? 0) ||
+        next?.some((shell, i) => !sameControl(controls[i], shell))
+      )
+        break
+      end++
+    }
     if (key === '') {
       emitRange(g, end)
     } else {
@@ -3401,6 +3445,7 @@ function runsXml(
     }
     g = end
   }
+  setControls([])
   return parts.join('')
 }
 
@@ -3429,7 +3474,28 @@ function splitGlyphRuns(
   return out
 }
 
+const FIELD_END = '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+
+function fieldInstructionAndSeparator(run: Run): string {
+  const instruction =
+    run.refField !== undefined
+      ? (run.refInstr ?? ` REF ${run.refField.replace(/"/g, '')} \\h `)
+      : ` ${run.instrField} `
+  return (
+    `<w:r><w:instrText xml:space="preserve">${escapeXmlText(instruction)}</w:instrText></w:r>` +
+    '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+  )
+}
+
+function fieldStart(run: Run): string {
+  return (
+    `<w:r><w:fldChar w:fldCharType="begin"${run.fldDirty ? ' w:dirty="true"' : ''}/></w:r>` +
+    fieldInstructionAndSeparator(run)
+  )
+}
+
 function runFragmentXml(run: Run, insideLink: boolean): string {
+  if (run.emptySdtXml) return run.emptySdtXml
   // atomic inline formula: the stored <m:oMath> fragment is already valid
   // paragraph content (patch.ts adds the xmlns:m declaration when missing)
   if (run.math) {
@@ -3461,14 +3527,10 @@ function runFragmentXml(run: Run, insideLink: boolean): string {
   if (run.refField !== undefined) {
     // cross-reference: full REF field, run text is the cached display result;
     // the original instruction (with its switches) is written back verbatim
-    const name = run.refField.replace(/"/g, '')
-    const instr = run.refInstr ?? ` REF ${name} \\h `
     return (
-      `<w:r><w:fldChar w:fldCharType="begin"${run.fldDirty ? ' w:dirty="true"' : ''}/></w:r>` +
-      `<w:r><w:instrText xml:space="preserve">${escapeXmlText(instr)}</w:instrText></w:r>` +
-      '<w:r><w:fldChar w:fldCharType="separate"/></w:r>' +
+      fieldStart(run) +
       generateRunXml({ ...run, refField: undefined, fldDirty: undefined }, insideLink) +
-      '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+      FIELD_END
     )
   }
   if (run.sdtCheckboxXml) {
@@ -3491,10 +3553,7 @@ function runFragmentXml(run: Run, insideLink: boolean): string {
     // Generic inline field: run text is the cached result; the instruction is written back verbatim.
     // A preserved begin run (form fields: w:ffData) replaces the bare begin, and the run text is a
     // synthesized glyph Word must not see as a cached result — Word draws the box from ffData.
-    const instrXml =
-      `<w:r><w:instrText xml:space="preserve"> ${escapeXmlText(run.instrField)} </w:instrText></w:r>` +
-      '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
-    const endXml = '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+    const instrXml = fieldInstructionAndSeparator(run)
     if (run.zoteroFieldPart && run.zoteroFieldPart !== 'single') {
       const cachedXml = generateRunXml(
         {
@@ -3508,7 +3567,7 @@ function runFragmentXml(run: Run, insideLink: boolean): string {
       if (run.zoteroFieldPart === 'begin') {
         return '<w:r><w:fldChar w:fldCharType="begin"/></w:r>' + instrXml + cachedXml
       }
-      if (run.zoteroFieldPart === 'end') return cachedXml + endXml
+      if (run.zoteroFieldPart === 'end') return cachedXml + FIELD_END
       return cachedXml
     }
     if (run.fldBeginXml) {
@@ -3524,7 +3583,7 @@ function runFragmentXml(run: Run, insideLink: boolean): string {
           begin = begin.replace('</w:checkBox>', `${val}</w:checkBox>`)
         else
           begin = begin.replace(/<w:checkBox((?:\s[^>]*)?)\/>/, `<w:checkBox$1>${val}</w:checkBox>`)
-        return begin + instrXml + endXml
+        return begin + instrXml + FIELD_END
       }
       // no glyph left = the user typed over / deleted the checkbox; Word also
       // removes the form field then, so only the replacement text survives
@@ -3540,10 +3599,9 @@ function runFragmentXml(run: Run, insideLink: boolean): string {
       )
     }
     return (
-      `<w:r><w:fldChar w:fldCharType="begin"${run.fldDirty ? ' w:dirty="true"' : ''}/></w:r>` +
-      instrXml +
+      fieldStart(run) +
       generateRunXml({ ...run, instrField: undefined, fldDirty: undefined }, insideLink) +
-      endXml
+      FIELD_END
     )
   }
   let xml = run.text === '' ? '' : generateRunXml(run, insideLink)
