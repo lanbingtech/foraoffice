@@ -5484,7 +5484,7 @@ th[data-rev-fmt] {
    in the margin above the paragraph — as a border + 14px padding it pushed the
    page's content down 15px, where Word reserves nothing. A list item's ::before
    is its numbering marker, so list items carry the band on ::after */
-.doc-page .page-break-before {
+.doc-page:where(:not(.exporting-html)) .page-break-before {
   position: relative;
   margin-top: 14pt;
 }
@@ -5832,13 +5832,13 @@ th[data-rev-fmt] {
    the previous page: display-only, the measuring pass keeps the declared margin (else a
    natural lead fits back, loses the gap, overflows again). !important beats the inline
    spacing style; otherwise unscoped so pv clones and direct print match */
-.page-break-lead:not(.measuring-natural *) {
+.page-break-lead:not(.measuring-natural *, .exporting-html *) {
   margin-top: 0 !important;
 }
 
 /* the lead's own break keeps the part of its space before that exceeds the
    previous paragraph's space after (the rest fell at the page bottom) */
-.page-break-lead-trim:not(.measuring-natural *) {
+.page-break-lead-trim:not(.measuring-natural *, .exporting-html *) {
   margin-top: var(--lead-mt) !important;
 }
 

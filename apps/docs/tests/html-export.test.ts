@@ -5,6 +5,9 @@
  * the cascade itself is exercised on the real app).
  */
 import { describe, expect, it, vi } from 'vitest'
+import { Editor } from '@tiptap/core'
+import { editorExtensions } from '../src/renderer/editor/extensions'
+import { setPageGaps } from '../src/renderer/editor/pagination-gaps'
 import { buildStandaloneHtml, resolveContent } from '../src/renderer/html-export'
 
 function mount(html: string): HTMLElement {
@@ -16,6 +19,78 @@ function mount(html: string): HTMLElement {
 }
 
 describe('buildStandaloneHtml', () => {
+  it('exports the original page-leading paragraph and picture table with pagination applied', () => {
+    const host = document.body.appendChild(document.createElement('div'))
+    const picture = 'data:image/png;base64,AAAA'
+    const editor = new Editor({
+      element: host,
+      extensions: editorExtensions,
+      editorProps: { attributes: { class: 'doc-page' } },
+      content: {
+        type: 'doc',
+        content: [
+          { type: 'docParagraph', content: [{ type: 'text', text: 'Page one' }] },
+          {
+            type: 'docParagraph',
+            attrs: { pageBreakBefore: true },
+            content: [{ type: 'text', text: 'Page two' }],
+          },
+          {
+            type: 'docTable',
+            content: [
+              {
+                type: 'docTableRow',
+                content: [
+                  {
+                    type: 'docTableCell',
+                    content: [
+                      {
+                        type: 'docParagraph',
+                        content: [
+                          {
+                            type: 'docInlineImage',
+                            attrs: { dataUrl: picture, widthPx: 48, heightPx: 32 },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    })
+    try {
+      const root = editor.view.dom
+      const opts = { title: 'Pages' }
+      const original = buildStandaloneHtml(root, opts)
+      const metrics = { marginTop: 80, marginBottom: 80, marginLeft: 80, marginRight: 80 }
+      setPageGaps(
+        editor.view,
+        Array.from(root.children)
+          .slice(1)
+          .map((el) => ({
+            el: el as HTMLElement,
+            metrics,
+            suppressLeadMt: true,
+          })),
+      )
+      expect(root.querySelectorAll('.page-break-lead')).toHaveLength(2)
+      expect(root.querySelectorAll('.page-gap')).toHaveLength(2)
+      const exported = buildStandaloneHtml(root, opts)
+      expect(exported).toContain('Page two')
+      expect(exported).toContain('<table')
+      expect(exported).toContain(picture)
+      expect(exported).toBe(original)
+      expect(root.classList.contains('exporting-html')).toBe(false)
+    } finally {
+      editor.destroy()
+      host.remove()
+    }
+  })
+
   it('drops widgets and tracked deletions, unwraps comments and insertions', () => {
     const root = mount(
       '<p class="doc-p">Hello <span class="doc-comment">noted</span> ' +

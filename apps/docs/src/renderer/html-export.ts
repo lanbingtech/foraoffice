@@ -14,7 +14,6 @@ const SKIP_CLASSES = new Set([
   'page-gap-cut',
   'page-gap-table-fill',
   'page-cut-overlays',
-  'page-break-lead',
   'page-hf',
   'doc-sectbreak-label',
   'doc-protected-sectbreak',
@@ -329,6 +328,10 @@ const SCREEN_ONLY_CLASSES = ['page-dark', 'show-marks', 'workspace-dark']
 /** Screen-only ancestor classes (dark page, marks) are lifted during the synchronous walk so every theme exports the same file. */
 export function buildStandaloneHtml(root: HTMLElement, opts: HtmlExportOptions): string {
   const restore: Array<() => void> = []
+  if (!root.classList.contains('exporting-html')) {
+    root.classList.add('exporting-html')
+    restore.push(() => root.classList.remove('exporting-html'))
+  }
   for (let el: HTMLElement | null = root; el; el = el.parentElement) {
     for (const c of SCREEN_ONLY_CLASSES) {
       if (el.classList.contains(c)) {
