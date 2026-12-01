@@ -72,6 +72,16 @@ afterEach(() => {
 })
 
 describe('collectPdfInternalLinks', () => {
+  it('uses the same half-pixel boundary as the displayed TOC page', () => {
+    const pages = mount()
+    const target = pages[0].querySelector<HTMLElement>('[data-pv-body] h1')!
+    const bookmark = [{ docxIndex: 5, hiddenBookmarks: ['_Toc1'] }]
+    target.dataset.pvTargetFlowY = '149.25'
+    expect(collectPdfInternalLinks(pages, bookmark)[0].toPage).toBe(0)
+    target.dataset.pvTargetFlowY = '149.5'
+    expect(collectPdfInternalLinks(pages, bookmark)[0].toPage).toBe(1)
+  })
+
   it('keeps a first-page link and its bookmark when the clip opens into the top margin', () => {
     const pages = mount()
     const body = pages[0].querySelector<HTMLElement>('[data-pv-body]')!

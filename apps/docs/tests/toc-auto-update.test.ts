@@ -3,7 +3,7 @@
  * page was auto-refreshed after repagination must save the refreshed number
  * (the genXml still carries the number from generation time).
  */
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor } from '@tiptap/core'
 import { generateTocFieldXml, parseDocx } from '@genoffice/docx-engine'
 import { buildDocx } from '../../../packages/docx-engine/tests/helpers/build-docx'
@@ -132,6 +132,28 @@ describe('applyTocPageDisplays', () => {
       expect(pageText()).toEqual(['19', '21'])
       refreshOutputToc(view, geometry, bookmarks, undefined, true)
       expect(pageText()).toEqual(['A', 'ii'])
+      // The private view may need a second pagination pass after a longer
+      // field moves its tail to a new line. A stable pass reads no heights.
+      const line = view.dom.querySelector<HTMLElement>('.doc-toc-line')!
+      const rect = vi.spyOn(line, 'getBoundingClientRect').mockImplementation(
+        () =>
+          ({
+            height: (line.querySelector('.doc-toc-page')?.textContent?.length ?? 0) > 2 ? 36 : 18,
+          }) as DOMRect,
+      )
+      geometry.cuts[2].display = 'viii'
+      expect(refreshOutputToc(view, geometry, bookmarks, undefined, true, true)).toBe(true)
+      expect(pageText()).toEqual(['viii', 'ii'])
+      rect.mockClear()
+      expect(refreshOutputToc(view, geometry, bookmarks, undefined, true, true)).toBe(false)
+      expect(rect).not.toHaveBeenCalled()
+      // Even when the new result matches the original cached value, the DOM
+      // still contains the previous pass's result and must be updated.
+      geometry.cuts[2].display = '19'
+      geometry.cuts[1].display = '21'
+      expect(refreshOutputToc(view, geometry, bookmarks, undefined, true, true)).toBe(true)
+      expect(pageText()).toEqual(['19', '21'])
+
       expect(editor.state).toBe(source)
       expect(tocRights(editor)).toEqual(['19', '21'])
     } finally {

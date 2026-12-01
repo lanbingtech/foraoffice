@@ -14,6 +14,7 @@
  */
 import type { Block } from '@genoffice/docx-engine'
 import type { PdfInternalLink } from '../shared/ipc'
+import { pageOfY } from './pagination-slices'
 
 interface PageBox {
   index: number
@@ -157,7 +158,7 @@ export function createPdfLinkCollector(blocks: BookmarkBlock[]) {
     for (const { win, flowY, idx, title, rect } of sources) {
       const target = idx !== undefined ? byIdx.get(idx) : byTitle.get(title)
       if (!target || windowAt(windows, flowY) !== win) continue
-      const dest = windowAt(windows, target.flowY)
+      const dest = windows[pageOfY(windows, target.flowY)]
       const y = dest.cutTop - dest.page.top + (target.flowY + target.inset - dest.start) * dest.k
       out.push({
         ...rect,

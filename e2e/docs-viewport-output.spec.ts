@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, type ElectronApplication, type Page } from '@playwright/test'
+import { generateTocFieldXml } from '../packages/docx-engine/src/generate'
 import { buildDocx } from '../packages/docx-engine/tests/helpers/build-docx'
 import { closeAndSaveVideo, launchShell, waitForPageWithUrl } from './helpers'
 
@@ -564,5 +565,92 @@ test('full document output includes offscreen pages and unsaved edits in the pag
   } finally {
     await closeAndSaveVideo(launched, 'docs-viewport-output')
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+// The isolated editor measures in another renderer. Make its completed one-page
+// layout disagree with the actual output layout in a small, deterministic fixture.
+test('paged TOC uses the pages printed for this revision', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'docs-output-toc-'))
+  const source = join(dir, 'toc.docx')
+  const path = join(dir, 'pages.pdf')
+  const title = 'Output destination'
+  const toc = generateTocFieldXml([{ level: 1, text: title, pageNo: 19 }]).join('')
+  await writeFile(
+    source,
+    await buildDocx({
+      bodyXml:
+        toc +
+        Array.from({ length: 6 }, (_, i) => `<w:p><w:r><w:t>Spacer ${i}</w:t></w:r></w:p>`).join(
+          '',
+        ) +
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>${title}</w:t></w:r></w:p><w:p><w:r><w:t>ENDMARKER</w:t></w:r></w:p>`,
+    }),
+  )
+  const userDataDir = join(dir, 'profile')
+  await mkdir(userDataDir)
+  const launched = await launchShell({
+    userDataDir,
+    onboardingSeen: true,
+    recordVideo: false,
+    videoDir: 'docs-output-toc',
+  })
+  try {
+    await launched.app.context().addInitScript(() => {
+      if (location.hostname === 'docs')
+        sessionStorage.setItem('foraoffice.docs.modelViewport', 'isolated')
+    })
+    await launched.page.evaluate(
+      (p) =>
+        (
+          window as unknown as { aiOffice: { openPath(p: string): Promise<void> } }
+        ).aiOffice.openPath(p),
+      source,
+    )
+    const page = await waitForPageWithUrl(launched.app, '://docs/index')
+    const viewport = page.locator('[data-model-viewport][aria-busy="false"]')
+    await expect(viewport.locator('.doc-toc-page').first()).toHaveText('19')
+    await launched.app.evaluate(({ dialog }, filePath) => {
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath })
+    }, path)
+    await page.addStyleTag({
+      content: `
+      [data-model-measure] p:is([data-idx="1"],[data-idx="2"],[data-idx="3"],[data-idx="4"],[data-idx="5"],[data-idx="6"]),
+      .pagination-preview p:is([data-idx="1"],[data-idx="2"],[data-idx="3"],[data-idx="4"],[data-idx="5"],[data-idx="6"]) { min-height: 240px }
+    `,
+    })
+    const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs')
+    for (const dirty of [false, true]) {
+      if (dirty) {
+        const first = viewport.locator('[contenteditable=true] p', { hasText: 'Spacer 0' }).first()
+        await first.click()
+        await page.keyboard.press('End')
+        await page.keyboard.insertText(' edited')
+        await expect(viewport).toContainText('edited')
+      }
+      await expect(page.locator('.status-page')).toHaveText('Page 1 of 1')
+      expect(await page.evaluate(() => (window as OutputWindow).__exportPdf())).toBe(true)
+      const pdf = getDocument({ data: new Uint8Array(await readFile(path)) })
+      try {
+        const document = await pdf.promise
+        expect(document.numPages).toBeGreaterThan(1)
+        const texts: string[][] = []
+        for (let i = 1; i <= document.numPages; i++) {
+          const text = await (await document.getPage(i)).getTextContent()
+          texts.push(text.items.flatMap((v) => ('str' in v ? [v.str.trim()] : [])))
+        }
+        const headingPage =
+          texts.findIndex((lines) => lines.some((s) => s.includes('ENDMARKER'))) + 1
+        expect(headingPage).toBeGreaterThan(1)
+        expect(texts[0].join('')).toMatch(
+          new RegExp(`Output destination\\.+${dirty ? headingPage : 19}(?:\\D|$)`),
+        )
+      } finally {
+        await pdf.destroy()
+      }
+    }
+  } finally {
+    await closeAndSaveVideo(launched, 'docs-output-toc')
+    await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
   }
 })

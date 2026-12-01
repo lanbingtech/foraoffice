@@ -2349,7 +2349,12 @@ export function App({
     null,
   )
   const captureOutputBody = useCallback(
-    (signal: AbortSignal, state?: EditorState, dirty = dirtyRef.current) => {
+    (
+      signal: AbortSignal,
+      state?: EditorState,
+      dirty = dirtyRef.current,
+      purpose: 'html' | 'paged' = 'html',
+    ) => {
       const session = modelSession.current
       if (!session || fileCtxRef.current.editor !== modelOwner?.editor)
         throw new DOMException('Document output session is no longer active', 'AbortError')
@@ -2357,6 +2362,7 @@ export function App({
         AbortSignal.any([signal, outputResourcesSignal()]),
         state,
         dirty,
+        purpose,
       )
     },
     [modelOwner],
@@ -9952,7 +9958,8 @@ export function App({
           documentView={editor.view}
           captureOutputBody={
             modelOwner
-              ? (signal) => captureOutputBody(signal, previewSource.state, previewSource.dirty)
+              ? (signal) =>
+                  captureOutputBody(signal, previewSource.state, previewSource.dirty, 'paged')
               : undefined
           }
           onReady={onPreviewReady}

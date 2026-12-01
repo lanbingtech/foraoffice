@@ -10,7 +10,7 @@ import type { ModelLayoutSeed } from '../pagination-model-edit'
 import type { ModelFlowSource } from '../pagination-model'
 import { paginateModelDocument, type ModelPageSettings } from '../pagination-model-layout'
 import type { AuthoredDocument } from './authored-document'
-import { refreshOutputToc } from './toc-refresh'
+import { refreshOutputToc, type TocGeometry } from './toc-refresh'
 import { locateModelViewportTarget } from './model-viewport-navigation'
 import {
   modelViewportPages,
@@ -102,6 +102,7 @@ export interface ModelViewportOptions {
 
 export interface CapturedOutputBody {
   view: EditorView
+  refreshToc?: (geometry: TocGeometry) => boolean
   destroy(): void
 }
 
@@ -149,7 +150,7 @@ export async function captureModelOutputBody(
   toc?: {
     dirty: boolean
     source: NonNullable<ModelViewportOptions['tocSource']>
-    layout(source: ModelFlowSource): Promise<Layout>
+    layout?(source: ModelFlowSource): Promise<Layout>
   },
 ): Promise<CapturedOutputBody> {
   signal.throwIfAborted()
@@ -167,7 +168,7 @@ export async function captureModelOutputBody(
   }
   try {
     source = options.source(state, paper.host, signal, 'output')
-    const layout = toc && (await toc.layout(source))
+    const layout = await toc?.layout?.(source)
     signal.throwIfAborted()
     const mounted = source.window.render(0, state.doc.childCount)
     const floats = options.firstPageFloats?.()
@@ -181,16 +182,14 @@ export async function captureModelOutputBody(
     signal.throwIfAborted()
     mounted.view.dom.classList.remove('measuring-natural', 'measuring-columns')
     alignJoinedParagraphs(mounted.view.dom, 1, mounted.view)
-    if (toc && layout)
-      refreshOutputToc(
-        mounted.view,
-        layout,
-        toc.source,
-        options.owner.editor.storage.listNumbering?.styles,
-        toc.dirty,
-      )
+    const styles = options.owner.editor.storage.listNumbering?.styles
+    const refreshToc =
+      toc &&
+      ((geometry: TocGeometry) =>
+        refreshOutputToc(mounted.view, geometry, toc.source, styles, toc.dirty, !layout))
+    if (layout) refreshToc?.(layout)
     signal.addEventListener('abort', destroy, { once: true })
-    return { view: mounted.view, destroy }
+    return { view: mounted.view, refreshToc, destroy }
   } catch (error) {
     destroy()
     throw error
@@ -588,15 +587,31 @@ export function startModelViewport(options: ModelViewportOptions) {
   return {
     refresh,
     reconfigure,
-    captureOutputBody(caller: AbortSignal, state = owner.read().state, dirty = false) {
+    captureOutputBody(
+      caller: AbortSignal,
+      state = owner.read().state,
+      dirty = false,
+      purpose: 'html' | 'paged' = 'html',
+    ) {
       const signal = AbortSignal.any([caller, lifetime.signal])
-      const layout = completedOutputLayout(result, state.doc)
       let needsToc = false
       state.doc.forEach((node) => {
         const field = node.attrs.fieldDisplay
         if (field?.kind === 'tocLine' && (dirty || (field.anchor && !field.right?.trim())))
           needsToc = true
       })
+      if (purpose === 'paged') {
+        // The paper snapshot solves its own table fills and TOC from the complete
+        // body. Start at the natural row heights even if the owner has fills.
+        return captureModelOutputBody(
+          options,
+          state,
+          signal,
+          new Map(),
+          needsToc && options.tocSource ? { source: options.tocSource, dirty } : undefined,
+        )
+      }
+      const layout = completedOutputLayout(result, state.doc)
       const pending = owner.read().state.doc === state.doc ? nextLayout : undefined
       const settings = options.settings()
       const toc =

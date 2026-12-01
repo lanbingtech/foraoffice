@@ -1092,7 +1092,7 @@ export function PaginationPreview(props: PreviewProps) {
     sectionPageBox(secs[Math.min(sectionIdx, Math.max(secs.length - 1, 0))]?.settings ?? section)
       .contentWidth
 
-  function snapshot(view: EditorView) {
+  function snapshot(view: EditorView, refreshToc?: CapturedOutputBody['refreshToc']) {
     const pm = view.dom
     // before the gaps go: a pending canvas pass runs now and rebuilds its
     // widgets, which the clones below must not carry
@@ -1277,6 +1277,8 @@ export function PaginationPreview(props: PreviewProps) {
         if (view.state !== before) return false
       }
       if (!computed.length) throw new Error('Pagination preview produced no pages')
+      // Render fields from the final cuts used to print these very same blocks.
+      if (refreshToc?.({ blocks, cuts: computed })) return false
       const lastIdx = computed.length - 1
       /** flow-coordinate bottom of page i's clip window (the last page opens to full capacity unless vertically aligned) */
       const winEndOf = (s: PageCut, i: number) => {
@@ -1450,7 +1452,7 @@ export function PaginationPreview(props: PreviewProps) {
         // a regioned page clones the flow once per column window; the escaped
         // boxes would paint once per window, each copy over the earlier
         // windows' text, so only the anchor's own window keeps them
-        const winKey = win.start.toFixed(1)
+        const winKey = String(win.start)
         wrap.dataset.pinWin = winKey
         ;(hoistWins.get(pg) ?? hoistWins.set(pg, new Set()).get(pg)!).add(winKey)
         if (mixed) wrap.dataset.pvPagerel = '1'
@@ -1608,9 +1610,9 @@ export function PaginationPreview(props: PreviewProps) {
       try {
         if (controller.signal.aborted) return
         for (let pass = 0; pass <= MAX_FOLLOW_UP_PASSES; pass++) {
-          if (snapshot(body.view)) return
+          if (snapshot(body.view, body.refreshToc)) return
         }
-        throw new Error('Page table rows did not converge')
+        throw new Error('Output pagination did not converge')
       } finally {
         body.destroy()
       }
@@ -2132,7 +2134,7 @@ export function PaginationPreview(props: PreviewProps) {
                                   <div
                                     className="doc-page pv-content"
                                     data-pv-body=""
-                                    data-pv-win={col.start.toFixed(1)}
+                                    data-pv-win={col.start}
                                     dangerouslySetInnerHTML={{
                                       __html: cloneKids
                                         ? prunedCloneHtml(
@@ -2185,7 +2187,7 @@ export function PaginationPreview(props: PreviewProps) {
                       <div
                         className="doc-page pv-content"
                         data-pv-body=""
-                        data-pv-win={slice.start.toFixed(1)}
+                        data-pv-win={slice.start}
                         data-pv-cut-inset={openTop + bodyLift || undefined}
                         dangerouslySetInnerHTML={{
                           __html: cloneKids
