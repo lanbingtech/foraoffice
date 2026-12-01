@@ -10,6 +10,7 @@ import { isMetafileMime, metafileToDataUrl } from './metafile'
 import { isTiffMime, tiffToDataUrlAsync } from './tiff'
 import { ommlEndsWithBreak, ommlFragmentsOf, ommlToLatex, ommlToMathML } from './math'
 import { splitXmlChildren } from './generate'
+import { emptySdtXml, inlineSdtShell, parseInlineSdtSource } from './inline-sdt'
 import { readPropChangeXml } from './revision-xml'
 import { NOTE_PART_PATH, parseNotesXml, type NoteParagraphReader } from './notes'
 import { scanBody, type BodyElement } from './scan'
@@ -776,6 +777,7 @@ interface BuildContext {
   /** next block-level control chain id: one id per w:sdt instance, shared by
    *  every level and every block of a split control */
   sdtGroupSeq: number
+  inlineSdtSeq?: number
   /** settings.xml compatibilityMode (0 = legacy layout) */
   compatibilityMode?: number
   /** settings.xml compat flags the property resolver applies */
@@ -2366,7 +2368,7 @@ function buildTextParagraph(
 ): Block {
   let parsed: XNode[]
   try {
-    parsed = xmlParser.parse(xml) as XNode[]
+    parsed = parseInlineSdtSource(xml)
   } catch {
     // unparseable paragraph (e.g. pathological nesting): keep the original bytes
     return { ...base, type: 'passthrough', label: 'Paragraph', previewText: plainText(xml) }
@@ -2660,7 +2662,7 @@ function strayParaRuns(
         if (frag.includes('<wp:anchor')) strayXml = strayXml.replace(frag, '')
       }
     }
-    const parsed = xmlParser.parse(strayXml) as XNode[]
+    const parsed = parseInlineSdtSource(strayXml)
     const pNode = parsed.find((n) => nameOf(n) === 'w:p')
     if (!pNode) return null
     const runs = extractRuns(pNode, ctx, [], [], withImages).filter((r) => r.text !== '' || r.image)
@@ -2864,7 +2866,7 @@ function paragraphStrayBox(pXml: string, ctx: BuildContext): TextboxDisplay | nu
   const stripped = stripTextboxes(pXml).replace(/<w:pict>[\s\S]*?<\/w:pict>/g, '')
   let parsed: XNode[]
   try {
-    parsed = xmlParser.parse(stripped) as XNode[]
+    parsed = parseInlineSdtSource(stripped)
   } catch {
     return null
   }
@@ -3648,7 +3650,7 @@ function extractTextboxes(
   let parsed: XNode[] | null = null
   if (/<v:(?:shape|rect|roundrect|oval)\b/.test(xml)) {
     try {
-      parsed = xmlParser.parse(xml) as XNode[]
+      parsed = parseInlineSdtSource(xml)
     } catch {
       parsed = null
     }
@@ -4368,8 +4370,11 @@ const RESULT_FORMAT_SKIP = new Set([
   'refInstr',
   'instrField',
   'fldBeginXml',
+  'fieldResultGroup',
   'fldDirty',
   'sdtCheckboxXml',
+  'inlineSdt',
+  'emptySdtXml',
   'commentIds',
   'commentEndIds',
   'commentEndBeforeIds',
@@ -4382,7 +4387,7 @@ const RESULT_FORMAT_SKIP = new Set([
 function fieldResultRuns(xml: string, ctx: BuildContext, visible: string): FieldRun[] | null {
   let parsed: XNode[]
   try {
-    parsed = xmlParser.parse(stripTextboxes(xml)) as XNode[]
+    parsed = parseInlineSdtSource(stripTextboxes(xml))
   } catch {
     return null
   }
@@ -4455,6 +4460,7 @@ function extractRuns(
   const runs: Run[] = []
   let mathIndex = 0
   let mathParaDepth = 0
+  let inlineSdt: Run['inlineSdt']
   let rubyIndex = 0
   const pStyleId = attrsOf(findChild(findChild(pNode, 'w:pPr') ?? {}, 'w:pStyle') ?? {})['w:val']
   const res = runResolveOf(ctx, pNode, para)
@@ -4482,8 +4488,8 @@ function extractRuns(
   let fieldDepth = zoteroField && zoteroField.part !== 'begin' ? 1 : 0
   let fieldInstr = zoteroField?.instruction ?? ''
   let fieldSeparated = zoteroField !== undefined && zoteroField.part !== 'begin'
-  let fieldCached = ''
   let fieldCachedRuns: Run[] = []
+  let fieldOuterDepth = 0
   const pendingFieldCommentEnds: string[] = []
   let fieldBeginRun: XNode | null = null
   let fieldDirty = false
@@ -4513,19 +4519,48 @@ function extractRuns(
     run.commentIds = [...new Set([...(run.commentIds ?? []), ...ids])].sort()
   }
   const pushRun = (run: Run, rev?: RevCtx) => {
+    if (inlineSdt && !run.inlineSdt) run.inlineSdt = inlineSdt
     if (pendingCommentEnds.length)
       run.commentEndBeforeIds = [
         ...(run.commentEndBeforeIds ?? []),
         ...pendingCommentEnds.splice(0),
       ]
-    if (activeComments.size > 0) run.commentIds = [...activeComments].sort()
+    if (activeComments.size > 0) addCommentIds(run, [...activeComments])
     if (pendingRefIds.length > 0) {
       addCommentIds(run, pendingRefIds)
       pendingRefIds = []
     }
     if (rev?.ins) run.ins = rev.ins
     if (rev?.del) run.del = rev.del
-    runs.push(run)
+    if (fieldDepth === 1 && fieldSeparated && (inlineSdt?.length ?? 0) > fieldOuterDepth)
+      fieldCachedRuns.push(run)
+    else runs.push(run)
+  }
+  const pushResult = (run: Run, cached: Run[], outerDepth: number, rev?: RevCtx) => {
+    if (
+      (run.refField !== undefined || (run.instrField !== undefined && !run.fldBeginXml)) &&
+      cached.some(
+        (r) => r.emptySdtXml || r.sdtCheckboxXml || (r.inlineSdt?.length ?? 0) > outerDepth,
+      )
+    ) {
+      const id = (ctx.inlineSdtSeq = (ctx.inlineSdtSeq ?? 0) + 1)
+      const fieldResultGroup = { id, outerDepth }
+      if (run.commentEndBeforeIds?.length)
+        (cached[0].commentEndBeforeIds ??= []).unshift(...run.commentEndBeforeIds)
+      for (const entry of cached) {
+        pushRun(
+          {
+            ...entry,
+            fieldResultGroup,
+            ...(run.refField !== undefined && { refField: run.refField, refInstr: run.refInstr }),
+            ...(run.instrField !== undefined && { instrField: run.instrField }),
+            ...(run.fldDirty && { fldDirty: run.fldDirty }),
+            ...(run.link && !entry.link && { link: run.link }),
+          },
+          rev,
+        )
+      }
+    } else pushRun(projectFieldCommentEnds(run, cached), rev)
   }
   const pushFieldRun = (run: Run, rev?: RevCtx) => {
     if (pendingFieldCommentEnds.length)
@@ -4533,10 +4568,10 @@ function extractRuns(
         ...(run.commentEndBeforeIds ?? []),
         ...pendingFieldCommentEnds.splice(0),
       ]
-    pushRun(projectFieldCommentEnds(run, fieldCachedRuns), rev)
+    pushResult(run, fieldCachedRuns, fieldOuterDepth, rev)
   }
   const pushZoteroCachedRuns = (part: ZoteroFieldPart, rev?: RevCtx) => {
-    const cachedRuns = fieldCachedRuns.length > 0 ? fieldCachedRuns : [{ text: fieldCached || ' ' }]
+    const cachedRuns = fieldCachedRuns.length > 0 ? fieldCachedRuns : [{ text: ' ' }]
     const id = zoteroField?.id ?? ctx.nextZoteroFieldId ?? 1
     if (!zoteroField) ctx.nextZoteroFieldId = id + 1
     cachedRuns.forEach((cached, index) => {
@@ -4565,7 +4600,7 @@ function extractRuns(
         if (fieldDepth === 1) {
           fieldInstr = ''
           fieldSeparated = false
-          fieldCached = ''
+          fieldOuterDepth = inlineSdt?.length ?? 0
           fieldCachedRuns = []
           pendingFieldCommentEnds.length = 0
           fieldBeginRun = node
@@ -4576,6 +4611,7 @@ function extractRuns(
       } else if (type === 'end') {
         fieldDepth = Math.max(0, fieldDepth - 1)
         if (fieldDepth === 0) {
+          const fieldCached = fieldCachedRuns.map((r) => r.text).join('')
           let merge: RegExpExecArray | null
           const xe = XE_INSTR_RE.exec(fieldInstr)
           const ref = REF_INSTR_RE.exec(fieldInstr)
@@ -4692,7 +4728,6 @@ function extractRuns(
           }
           fieldInstr = ''
           fieldSeparated = false
-          fieldCached = ''
           fieldCachedRuns = []
           fieldBeginRun = null
         }
@@ -4718,7 +4753,10 @@ function extractRuns(
         if (cached) {
           if (pendingFieldCommentEnds.length)
             cached.commentEndBeforeIds = pendingFieldCommentEnds.splice(0)
-          fieldCached += cached.text
+          if (inlineSdt) cached.inlineSdt = inlineSdt
+          if (activeComments.size) addCommentIds(cached, [...activeComments])
+          if (rev?.ins) cached.ins = rev.ins
+          if (rev?.del) cached.del = rev.del
           fieldCachedRuns.push(cached)
         }
       }
@@ -4815,17 +4853,17 @@ function extractRuns(
     const first = runs.length
     walk(childrenOf(node), link, rev)
     const cached = runs.splice(first)
-    const pushResult = (run: Run, rev?: RevCtx) =>
-      pushRun(projectFieldCommentEnds(run, cached), rev)
+    const pushSimpleResult = (run: Run, rev?: RevCtx) =>
+      pushResult(run, cached, inlineSdt?.length ?? 0, rev)
     const text = cached.map((r) => r.text).join('')
     const format = cached[0]
       ? Object.fromEntries(Object.entries(cached[0]).filter(([k]) => !RESULT_FORMAT_SKIP.has(k)))
       : {}
     const dirty = /^(?:true|1)$/.test(String(attrsOf(node)['w:dirty'] ?? ''))
-    if (xe) pushResult({ text: '', xeTerm: xe[1] ?? xe[2] }, rev)
+    if (xe) pushSimpleResult({ text: '', xeTerm: xe[1] ?? xe[2] }, rev)
     else if (ref) {
       const name = ref[1] ?? ref[2]
-      pushResult(
+      pushSimpleResult(
         {
           ...format,
           text: text || name,
@@ -4837,7 +4875,7 @@ function extractRuns(
         rev,
       )
     } else if (merge) {
-      pushResult(
+      pushSimpleResult(
         {
           ...format,
           text: text || `«${merge[1] ?? merge[2]}»`,
@@ -4848,7 +4886,7 @@ function extractRuns(
         rev,
       )
     } else {
-      pushResult(
+      pushSimpleResult(
         {
           ...format,
           text: text || ' ',
@@ -4952,14 +4990,37 @@ function extractRuns(
         // one glyph run per control, whatever the content held; the state, not
         // the file's text, picks the glyph, as Word does when it draws the box
         const control = sdtCheckboxControl(node)!
-        const first = runs.length
+        const cached = fieldDepth === 1 && fieldSeparated
+        const target = cached ? fieldCachedRuns : runs
+        const first = target.length
         walk(childrenOf(node), link, rev)
-        const base = runs.slice(first).find((r) => r.text.trim() !== '') ?? runs[first]
-        runs.length = first
-        pushRun({ ...(base ?? {}), text: control.glyph, sdtCheckboxXml: control.sdtPrXml }, rev)
+        const base = target.slice(first).find((r) => r.text.trim() !== '') ?? target[first]
+        target.length = first
+        const glyph = { ...(base ?? {}), text: control.glyph, sdtCheckboxXml: control.sdtPrXml }
+        if (cached) target.push(glyph)
+        else pushRun(glyph, rev)
+      } else if (name === 'w:sdt') {
+        const content = findChild(node, 'w:sdtContent')
+        const parent = inlineSdt
+        const first = runs.length
+        const cached = fieldDepth === 1 && fieldSeparated ? fieldCachedRuns : undefined
+        const firstCached = cached?.length
+        if (content) {
+          const occurrence = (ctx.inlineSdtSeq = (ctx.inlineSdtSeq ?? 0) + 1)
+          inlineSdt = [...(parent ?? []), inlineSdtShell(node, content, occurrence)]
+          walk(childrenOf(content), link, rev)
+          inlineSdt = parent
+        }
+        if (cached && fieldDepth === 1 && cached.length === firstCached)
+          cached.push({
+            text: '',
+            emptySdtXml: emptySdtXml(node),
+            ...(parent && { inlineSdt: parent }),
+          })
+        else if (first === runs.length && fieldDepth === 0)
+          pushRun({ text: '', emptySdtXml: emptySdtXml(node) }, rev)
       } else if (
         name === 'w:smartTag' ||
-        name === 'w:sdt' ||
         name === 'w:sdtContent' ||
         name === 'w:dir' ||
         name === 'w:bdo'
@@ -5355,7 +5416,7 @@ function extractTable(xml: string, ctx: BuildContext, docOffset?: number): Table
   // whole try: hostile depth inside a cell paragraph can overflow the
   // run-extraction recursion — degrade to a protected block, not a failed document
   try {
-    const parsed = deepXmlParser.parse(xml) as XNode[]
+    const parsed = parseInlineSdtSource(xml, deepXmlParser)
     const tbl = parsed.find((n) => nameOf(n) === 'w:tbl')
     if (!tbl) return undefined
     const model = extractTableModel(tbl, ctx, 1, docOffset)
@@ -7638,7 +7699,7 @@ function hfParagraphs(
 ): HfParagraph[] {
   let parsed: XNode[]
   try {
-    parsed = xmlParser.parse(partXml) as XNode[]
+    parsed = parseInlineSdtSource(partXml)
   } catch {
     return []
   }
@@ -8364,7 +8425,7 @@ function noteParagraphReader(ctx: BuildContext): NoteParagraphReader {
   return (pXml) => {
     let pNode: XNode | undefined
     try {
-      pNode = (xmlParser.parse(pXml) as XNode[]).find((n) => nameOf(n) === 'w:p')
+      pNode = parseInlineSdtSource(pXml).find((n) => nameOf(n) === 'w:p')
     } catch {
       pNode = undefined
     }

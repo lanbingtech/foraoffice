@@ -9,6 +9,28 @@ type Geometry = Awaited<ReturnType<typeof measureModelFlow>>
 export interface ModelLayoutSeed {
   document: PmNode
   flow: Geometry
+  /** All row fills were measured on independent tables with translated neighbors. */
+  independentTableFills?: true
+}
+
+/** Pagination inputs contain scalar values, arrays and plain records. */
+export function sameLayoutValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+  } else if (
+    Object.prototype.toString.call(a) !== '[object Object]' ||
+    Object.prototype.toString.call(b) !== '[object Object]'
+  )
+    return false
+  const left = a as Record<string, unknown>,
+    right = b as Record<string, unknown>
+  const keys = Object.keys(left)
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => Object.hasOwn(right, key) && sameLayoutValue(left[key], right[key]))
+  )
 }
 
 function textOnly(node: PmNode) {
@@ -35,10 +57,7 @@ const near = (a: number, b: number) => Math.abs(a - b) < 0.015
 /** Remeasure one edited paragraph with two complete neighboring blocks per
  * side. The outer neighbors supply natural margins for the inner witnesses.
  * An unchanged post-edit witness must move by exactly the paragraph's delta. */
-export async function remeasureModelParagraph(
-  source: ModelFlowSource,
-  seed: ModelLayoutSeed,
-): Promise<Geometry | undefined> {
+export async function remeasureModelParagraph(source: ModelFlowSource, seed: ModelLayoutSeed) {
   const { doc } = source
   const old = seed.document
   if (doc.childCount !== old.childCount || source.hasVertical || source.rowFills?.size) return
@@ -154,5 +173,12 @@ export async function remeasureModelParagraph(
           top: f.top + (f.pinned ? 0 : dy),
         },
   )
-  return { ...seed.flow, blocks, floats, totalHeight }
+  // Solver inputs use block-local ink, including a lone line's top, bottom and
+  // replaced-element status. Changed run markup can also affect decorations.
+  const matching =
+    dy === 0 &&
+    before.childCount === after.childCount &&
+    before.content.content.every((run, i) => run.sameMarkup(after.child(i))) &&
+    sameLayoutValue(original, { ...edited, top: original.top })
+  return { flow: { ...seed.flow, blocks, floats, totalHeight }, pos, sizeDelta, matching }
 }

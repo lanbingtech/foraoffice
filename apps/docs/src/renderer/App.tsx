@@ -33,7 +33,7 @@ import { flushSync } from 'react-dom'
 import { EditorContent, useEditor } from '@tiptap/react'
 import type { Editor } from '@tiptap/core'
 import { handleDocsControl, type ControlRequest } from './control'
-import { DOMParser as PmDOMParser, type Mark as PmMark, Slice as PmSlice } from '@tiptap/pm/model'
+import { DOMParser as PmDOMParser, Slice as PmSlice } from '@tiptap/pm/model'
 import {
   EditorState,
   NodeSelection,
@@ -50,7 +50,12 @@ import {
   useAiSidebarEnabled,
 } from '@genoffice/ui/editor'
 import { commentAnchors, commentIdsAt, wordRangeAtCaret } from './editor/comments'
-import { setFieldInstr, toggleAllFieldCodes, type FieldRange } from './editor/field-codes'
+import {
+  refreshFieldValues,
+  setFieldInstr,
+  toggleAllFieldCodes,
+  type FieldRange,
+} from './editor/field-codes'
 import { linkTarget } from './editor/link-actions'
 import { FieldDialog } from './components/FieldDialog'
 import { DocumentCanvas } from './components/DocumentCanvas'
@@ -3097,26 +3102,13 @@ export function App({
   const updateFields = useCallback(() => {
     if (!editor) return
     const { state, view } = editor
-    const jobs: Array<{ from: number; to: number; text: string; marks: readonly PmMark[] }> = []
-    state.doc.descendants((node, pos) => {
-      if (!node.isText) return
-      const mark = node.marks.find((m) => m.type.name === 'instrField')
-      if (!mark) return
-      const next = fieldValue(String(mark.attrs.instr))
-      if (next && next !== node.text) {
-        jobs.push({ from: pos, to: pos + node.nodeSize, text: next, marks: node.marks })
-      }
-    })
-    if (jobs.length === 0) {
+    const { tr, count } = refreshFieldValues(state, fieldValue)
+    if (!count) {
       setStatus(t('appNoFieldsToUpdate'))
       return
     }
-    let tr = state.tr
-    for (const j of jobs.sort((a, b) => b.from - a.from)) {
-      tr = tr.replaceWith(j.from, j.to, state.schema.text(j.text, [...j.marks]))
-    }
     view.dispatch(tr)
-    setStatus(t('appFieldsUpdated', { n: jobs.length }))
+    setStatus(t('appFieldsUpdated', { n: count }))
   }, [editor, fieldValue])
 
   // editorRef: lets the handlePaste closure (the useEditor config exists before the instance) reach the instance

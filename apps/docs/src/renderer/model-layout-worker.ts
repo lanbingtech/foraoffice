@@ -16,7 +16,7 @@ import type {
   WirePageSettings,
 } from './model-layout-protocol'
 import type { ModelFlowSource } from './pagination-model'
-import type { ModelLayoutSeed } from './pagination-model-edit'
+import { sameLayoutValue, type ModelLayoutSeed } from './pagination-model-edit'
 import { paginateModelDocument, type ModelPageSettings } from './pagination-model-layout'
 import type { BlockPlan } from './pagination-plan'
 import type { BlockMeta } from './pagination-types'
@@ -29,31 +29,11 @@ interface SourceBlock extends Omit<LayoutInputBlock, 'node'> {
   node: DocumentNode
 }
 
-// These protocol fields are structured-cloned arrays, records and scalars.
-function sameWireValue(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true
-  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
-  } else if (
-    Object.prototype.toString.call(a) !== '[object Object]' ||
-    Object.prototype.toString.call(b) !== '[object Object]'
-  )
-    return false
-  const left = a as Record<string, unknown>,
-    right = b as Record<string, unknown>
-  const keys = Object.keys(left)
-  return (
-    keys.length === Object.keys(right).length &&
-    keys.every((key) => Object.hasOwn(right, key) && sameWireValue(left[key], right[key]))
-  )
-}
-
 function sameLayoutSettings(a: Begin, b: Begin) {
   return (
     a.marginTopPx === b.marginTopPx &&
     a.hasVertical === b.hasVertical &&
-    sameWireValue(a.settings, b.settings)
+    sameLayoutValue(a.settings, b.settings)
   )
 }
 
@@ -65,8 +45,8 @@ function sameSourceBlocks(a: SourceBlock[], b: SourceBlock[]) {
       return (
         old === next ||
         (old.node.eq(next.node) &&
-          sameWireValue(old.plan, next.plan) &&
-          sameWireValue(old.meta, next.meta))
+          sameLayoutValue(old.plan, next.plan) &&
+          sameLayoutValue(old.meta, next.meta))
       )
     })
   )
@@ -274,13 +254,23 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
         publish({ ...prefix, document: doc }, true)
       }
       const previous = completed[0]
+      // An unedited node can receive different contextual spacing or note metadata.
+      const compatible =
+        previous &&
+        sameLayoutSettings(previous.begin, begin) &&
+        previous.items.length === items.length &&
+        previous.items.every(
+          (old, i) =>
+            old === items[i] ||
+            (sameLayoutValue(old.plan, items[i].plan) && sameLayoutValue(old.meta, items[i].meta)),
+        )
       let natural: ModelLayoutSeed | undefined
       const complete = await paginateModelDocument(
         source,
         settings,
         {
-          previous:
-            previous && sameLayoutSettings(previous.begin, begin) ? previous.natural : undefined,
+          previous: compatible ? previous.natural : undefined,
+          completed: compatible ? previous.layout : undefined,
           remember(next) {
             if (!signal.aborted) natural = next
           },

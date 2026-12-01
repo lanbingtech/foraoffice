@@ -226,6 +226,7 @@ import {
   TextStyleMark,
   UnderlineMark,
 } from './marks'
+import { EmptyInlineSdt, InlineSdtMark } from './inline-sdt-extension'
 import { DocRedaction } from './redaction'
 import {
   DropCapExtension,
@@ -7326,6 +7327,8 @@ export const textboxSubExtensions = [
   InstrFieldMark,
   SymMark,
   CtrlCheckboxMark,
+  InlineSdtMark,
+  EmptyInlineSdt,
   CheckboxToggleExtension,
   DoubleClickWordExtension,
   TextStyleMark,
@@ -7424,6 +7427,8 @@ export const editorExtensions = [
   InstrFieldMark,
   SymMark,
   CtrlCheckboxMark,
+  InlineSdtMark,
+  EmptyInlineSdt,
   RprChangeMark,
   TextStyleMark,
   DocRedaction,
