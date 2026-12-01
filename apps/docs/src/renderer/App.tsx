@@ -62,7 +62,13 @@ import { FieldDialog } from './components/FieldDialog'
 import { DocumentCanvas } from './components/DocumentCanvas'
 import { locatePageLead } from './editor/page-lead-anchor'
 import { AuthoredDocument, AuthoredEditor } from './editor/authored-document'
-import { activePrintCapture, cancelGroupedPrint, outputResourcesSignal } from './print-capture'
+import {
+  activePrintCapture,
+  cancelGroupedPrint,
+  outputResourcesSignal,
+  PRINT_CANVAS_PARKED,
+  PRINT_CANVAS_RESUMED,
+} from './print-capture'
 import { createModelMeasureWindow } from './editor/model-measure-window'
 import { withoutScreenTypography, type HtmlFlowFactory } from './editor/model-html-typography'
 import { createModelMeasurePreparation } from './editor/model-measure-presentation'
@@ -1078,6 +1084,7 @@ export function App({
   const cutsNow = useCallback(() => pageLayoutRef.current?.cuts, [])
   /** runs the debounced pagination pass now (set by the scheduler effect) */
   const flushPaginationRef = useRef<() => void>(() => {})
+  const parkedCanvasFonts = useRef<{ doc: DocState; reprobeHf: boolean } | null>(null)
   /** the current pass's layout, after any pending pass: readers that need
    *  the document as it stands (TOC numbers, the preview snapshot) */
   const layoutNow = useCallback((): PageLayout | null => {
@@ -4501,6 +4508,7 @@ export function App({
 
   // status-bar page number: real page slicing (same algorithm as the pagination preview). Edits remeasure with debounce; scrolling only relocates
   useEffect(() => {
+    if (parkedCanvasFonts.current?.doc !== doc) parkedCanvasFonts.current = null
     if (modelOwner) return
     if (!doc || !section) {
       setPageInfo({ current: 1, total: 1 })
@@ -4511,6 +4519,9 @@ export function App({
     }
     const scroller = document.querySelector('.editor-scroll')
     if (!scroller) return
+    const appRoot = scroller.closest('.app')
+    const canvasParked = () => appRoot?.hasAttribute('data-pv-exporting')
+    let pendingPass = false
     // Stored page geometry uses document pixels. The paragraph layout of printed
     // paper is stable at every display scale. Read full page cuts in document
     // coordinates and locate scroll/caret positions in painted coordinates.
@@ -4765,9 +4776,13 @@ export function App({
       }
       return blocksKeepSlicing(items, slices, factor) || reject('geometry')
     }
-    const remeasure = () => {
+    const remeasure = (force = false) => {
       if (disposed) return
       timer = null
+      // Only a finished print snapshot parks the live canvas. Keep edit/flow
+      // invalidations intact until the canvas returns or a reader asks for it.
+      pendingPass = !force && !!canvasParked()
+      if (pendingPass) return
       lastPassAt = performance.now()
       const edited = fastEdits
       fastEdits = new Set()
@@ -6252,11 +6267,6 @@ export function App({
     // state fills in: a synchronous whole-document pass per run made a long
     // open quadratic, so the paced scheduler takes it (the last chunk's update
     // still lands a full pass once the tail has settled)
-    flushPaginationRef.current = () => {
-      if (timer === null) return
-      window.clearTimeout(timer)
-      remeasure()
-    }
     if (isPhasedContentPending()) onUpdate()
     else remeasure()
     // async @font-face loading triggers a full reflow (line-break points change); pagination
@@ -6264,7 +6274,7 @@ export function App({
     // header/footer strips probed under a fallback face re-measure too
     // (debounced: loadingdone fires per face, thousands of times on CJK documents)
     let hfTimer: number | undefined
-    const onFontsChanged = (reprobeHf: boolean) => {
+    const applyFontChange = (reprobeHf: boolean) => {
       bumpLineSampleFontEpoch()
       // strut metrics measured under a fallback face before a bundled font loaded
       if (takeSettledMetricFaces()) {
@@ -6282,6 +6292,36 @@ export function App({
         hfTimer = window.setTimeout(() => setHfMeasureEpoch((e) => e + 1), 300)
       }
       onUpdate()
+    }
+    const flushParkedFonts = () => {
+      const change = parkedCanvasFonts.current
+      if (change?.doc !== doc) return
+      parkedCanvasFonts.current = null
+      applyFontChange(change.reprobeHf)
+    }
+    const onFontsChanged = (reprobeHf: boolean) => {
+      if (disposed) return
+      if (canvasParked()) {
+        // Chromium activates fonts on each switch to print media. Both the
+        // ready promise and loadingdone can settle while the canvas is hidden.
+        parkedCanvasFonts.current = {
+          doc,
+          reprobeHf: reprobeHf || !!parkedCanvasFonts.current?.reprobeHf,
+        }
+        return
+      }
+      applyFontChange(reprobeHf)
+    }
+    const resumeCanvas = () => {
+      flushParkedFonts()
+      if (pendingPass && timer === null) onUpdate()
+    }
+    appRoot?.addEventListener(PRINT_CANVAS_RESUMED, resumeCanvas)
+    flushPaginationRef.current = () => {
+      flushParkedFonts()
+      if (!pendingPass && timer === null) return
+      if (timer !== null) window.clearTimeout(timer)
+      remeasure(true)
     }
     // the epoch bump re-runs this effect; an already-settled ready promise must not re-probe
     const fontsLoading = document.fonts.status === 'loading'
@@ -6333,6 +6373,7 @@ export function App({
       flushPaginationRef.current = () => {}
       if (timer) window.clearTimeout(timer)
       if (hfTimer) window.clearTimeout(hfTimer)
+      appRoot?.removeEventListener(PRINT_CANVAS_RESUMED, resumeCanvas)
       document.fonts.removeEventListener('loadingdone', onLoadingDone)
       scroller.removeEventListener('scroll', locate)
       editor?.off('update', onDocUpdate)
@@ -8949,6 +8990,36 @@ export function App({
     )
   }, [editor, showMarks, sections, lang])
 
+  // Revision and comment selectors inherit from the app root, including on
+  // frozen paper. Keep their presentation until the final batch releases it.
+  const appRootRef = useRef<HTMLDivElement>(null)
+  const appClasses = `app ${readMode ? 'read-mode' : ''}${commentsUi.panel ? ' comments-pane-open' : ''}${revisionDisplay !== 'all' ? ` rev-display-${revisionDisplay}` : ''}${balloonsActive && balloonMode === 'revisions' ? ' rev-balloon' : ''}${revisionFilter.insDel ? '' : ' rev-hide-insdel'}${revisionFilter.format ? '' : ' rev-hide-format'}${tcOptions.balloonLines ? '' : ' markup-no-lines'}`
+  const balloons = balloonsActive ? balloonMode : undefined
+  const reviewPresentation = useMemo(
+    () => ({
+      className: appClasses,
+      balloons,
+      cards: commentsUi.cards,
+      authorStyle: revisionAuthorStyle,
+      optionsStyle: tcOptionsStyle,
+    }),
+    [appClasses, balloons, commentsUi.cards, revisionAuthorStyle, tcOptionsStyle],
+  )
+  const [printedReview, setPrintedReview] = useState<typeof reviewPresentation | null>(null)
+  useLayoutEffect(() => {
+    const root = appRootRef.current
+    if (!editor || !root) return
+    const park = () => setPrintedReview(reviewPresentation)
+    const resume = () => setPrintedReview(null)
+    root.addEventListener(PRINT_CANVAS_PARKED, park)
+    root.addEventListener(PRINT_CANVAS_RESUMED, resume)
+    return () => {
+      root.removeEventListener(PRINT_CANVAS_PARKED, park)
+      root.removeEventListener(PRINT_CANVAS_RESUMED, resume)
+    }
+  }, [reviewPresentation, editor])
+  const presentation = printedReview ?? reviewPresentation
+
   if (!editor) return null
 
   // canvas geometry is anchored to the first section (stable across cursor moves);
@@ -9114,16 +9185,17 @@ export function App({
 
   return (
     <div
-      className={`app ${readMode ? 'read-mode' : ''}${commentsUi.panel ? ' comments-pane-open' : ''}${revisionDisplay !== 'all' ? ` rev-display-${revisionDisplay}` : ''}${balloonsActive && balloonMode === 'revisions' ? ' rev-balloon' : ''}${revisionFilter.insDel ? '' : ' rev-hide-insdel'}${revisionFilter.format ? '' : ' rev-hide-format'}${tcOptions.balloonLines ? '' : ' markup-no-lines'}`}
-      data-balloons={balloonsActive ? balloonMode : undefined}
-      data-comment-cards={commentsUi.cards ? '' : undefined}
+      ref={appRootRef}
+      className={presentation.className}
+      data-balloons={presentation.balloons}
+      data-comment-cards={presentation.cards ? '' : undefined}
       data-comment-focus={commentFocus?.id}
       data-comment-popup={commentPopup ?? undefined}
     >
       <ToastHost />
       {docCss && <style data-doc-css="">{docCss}</style>}
-      {revisionAuthorStyle && <style data-rev-authors="">{revisionAuthorStyle}</style>}
-      {tcOptionsStyle && <style data-rev-options="">{tcOptionsStyle}</style>}
+      {presentation.authorStyle && <style data-rev-authors="">{presentation.authorStyle}</style>}
+      {presentation.optionsStyle && <style data-rev-options="">{presentation.optionsStyle}</style>}
       {liveLineFactor != null && (
         <style data-doc-css="">{`.doc-page { --doc-line-factor:${liveLineFactor} }`}</style>
       )}

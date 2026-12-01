@@ -519,9 +519,9 @@ class CjkPunctShrinkView {
     const { view } = this
     // a streamed tail is still landing: measured once, when it has (settled event)
     if (isPhasedContentPending()) return
-    // PDF export parks the editor subtree (.app.pv-exporting); any layout
+    // PDF export parks the editor subtree (.app[data-pv-exporting]); any layout
     // read here would force the parked document to re-lay out per print chunk
-    if (view.dom.closest('.app.pv-exporting')) {
+    if (view.dom.closest('.app[data-pv-exporting]')) {
       this.retries = 0
       this.scheduleRetry()
       return

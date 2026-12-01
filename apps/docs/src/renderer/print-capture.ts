@@ -1,6 +1,8 @@
 // Chromium captures the live sheets asynchronously, including while a system
 // dialog is open. Keep the document, sheet visibility and zoom owned by one job.
 export const PDF_PRINT_GROUP_PAGES = 10
+export const PRINT_CANVAS_PARKED = 'genoffice:print-canvas-parked'
+export const PRINT_CANVAS_RESUMED = 'genoffice:print-canvas-resumed'
 
 let capture: Promise<void> | undefined
 let groupJob: AbortController | undefined

@@ -5877,7 +5877,7 @@ th[data-rev-fmt] {
    (the editor is covered by the opaque preview overlay; skipped pages keep
    their inline-sized box) keeps those flips from stalling Chromium for minutes
    on hundreds of table-heavy pages */
-.app.pv-exporting > *:not(.pagination-preview, .modal-backdrop:has(.print-dialog)) {
+.app[data-pv-exporting] > *:not(.pagination-preview, .modal-backdrop:has(.print-dialog)) {
   content-visibility: hidden;
 }
 

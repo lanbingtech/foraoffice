@@ -121,6 +121,8 @@ import { defaultEastAsiaFontFor } from './font-list'
 import { clearPrintZoom, setPrintZoom } from './print-zoom'
 import {
   activePrintCapture,
+  PRINT_CANVAS_PARKED,
+  PRINT_CANVAS_RESUMED,
   beginPrintCapture,
   beginOutputResourceChange,
   cancelGroupedPrint,
@@ -1929,7 +1931,7 @@ async function capturePrintBatches(
 ): Promise<string[]> {
   const parts: string[] = []
   // every printToPDF flips the whole document between print and screen media;
-  // pv-exporting parks the covered editor's subtree layout for the export's
+  // data-pv-exporting parks the covered editor's subtree layout for the export's
   // duration so each flip only relays out the group's own pages (hundreds of
   // table-heavy pages otherwise stall Chromium's print for minutes per chunk)
   const appRoot = document.querySelector('.app')
@@ -1937,8 +1939,9 @@ async function capturePrintBatches(
   // clamps its scroll offset at the document end even behind the preview.
   const scroller = appRoot?.querySelector<HTMLElement>('.editor-scroll')
   const position = scroller && { top: scroller.scrollTop, left: scroller.scrollLeft }
-  appRoot?.classList.add('pv-exporting')
+  appRoot?.setAttribute('data-pv-exporting', '')
   try {
+    appRoot?.dispatchEvent(new Event(PRINT_CANVAS_PARKED))
     const queue = [...batches]
     while (queue.length) {
       const { w, h, indices } = queue.shift()!
@@ -1967,9 +1970,10 @@ async function capturePrintBatches(
     }
     return parts
   } finally {
-    appRoot?.classList.remove('pv-exporting')
+    appRoot?.removeAttribute('data-pv-exporting')
     if (scroller && position) scroller.scrollTo({ ...position, behavior: 'instant' })
     pages.forEach((page) => page.classList.remove('pv-print-skip', 'pv-print-tail'))
+    appRoot?.dispatchEvent(new Event(PRINT_CANVAS_RESUMED))
   }
 }
 

@@ -289,12 +289,14 @@ it('restores the reading position when a mixed-paper print job fails', async () 
   scroller.scrollTop = 1162
   scroller.scrollLeft = 8
   scroller.scrollTo = vi.fn((options: ScrollToOptions) => {
-    expect(app.classList.contains('pv-exporting')).toBe(false)
+    expect(app.hasAttribute('data-pv-exporting')).toBe(false)
     scroller.scrollTop = options.top!
     scroller.scrollLeft = options.left!
   }) as HTMLElement['scrollTo']
+  const resumed = vi.fn()
+  app.addEventListener(printCapture.PRINT_CANVAS_RESUMED, resumed)
   printPdfBuffer.mockImplementationOnce(async () => {
-    expect(app.classList.contains('pv-exporting')).toBe(true)
+    expect(app.hasAttribute('data-pv-exporting')).toBe(true)
     // Hiding the toolbar makes the viewport taller and clamps the reading position.
     scroller.scrollTop = 1045
     scroller.scrollLeft = 0
@@ -302,6 +304,7 @@ it('restores the reading position when a mixed-paper print job fails', async () 
   })
   expect(await exportPdf(ctx, undefined, 'preview')).toBe(false)
   expect(scroller.scrollTo).toHaveBeenCalledOnce()
+  expect(resumed).toHaveBeenCalledOnce()
   expect([scroller.scrollTop, scroller.scrollLeft]).toEqual([1162, 8])
 })
 
