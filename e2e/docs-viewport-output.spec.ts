@@ -594,9 +594,11 @@ for (const authored of [true, false]) {
         bodyXml:
           toc +
           (authored ? '' : nested) +
-          Array.from({ length: 6 }, (_, i) => `<w:p><w:r><w:t>Spacer ${i}</w:t></w:r></w:p>`).join(
-            '',
-          ) +
+          Array.from(
+            { length: 6 },
+            (_, i) =>
+              `<w:p><w:r><w:t>Spacer ${i}${i === 3 ? '\u4e2d\uff0c\u6587\u3002' : ''}</w:t></w:r></w:p>`,
+          ).join('') +
           (authored
             ? `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>${title}</w:t></w:r></w:p>`
             : '<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:bookmarkStart w:id="1" w:name="OutputTarget"/><w:r><w:t>Bookmarked item</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>') +
@@ -640,9 +642,36 @@ for (const authored of [true, false]) {
         { htmlPath, path },
       )
       const htmlToc = async () => {
-        expect(await page.evaluate(() => (window as OutputWindow).__aidocs.exportHtmlTo())).toBe(
-          true,
-        )
+        const capture = await page.evaluate(async () => {
+          const computed = window.getComputedStyle
+          const roots = new Set<Element>()
+          let peak = 0
+          window.getComputedStyle = function (el, pseudo) {
+            if (
+              el.matches('.ProseMirror.measuring-natural') &&
+              el.closest('[data-model-measure]')
+            ) {
+              roots.add(el)
+              peak = Math.max(
+                peak,
+                document.querySelectorAll('[data-model-measure] .ProseMirror').length,
+              )
+            }
+            return computed.call(window, el, pseudo)
+          }
+          try {
+            return {
+              ok: await (window as OutputWindow).__aidocs.exportHtmlTo(),
+              roots: roots.size,
+              peak,
+            }
+          } finally {
+            window.getComputedStyle = computed
+          }
+        })
+        expect(capture.ok).toBe(true)
+        expect(capture.peak).toBe(1)
+        expect(capture.roots).toBeGreaterThanOrEqual(authored ? 2 : 1)
         return page.evaluate(
           async (source) => {
             const frame = document.createElement('iframe')

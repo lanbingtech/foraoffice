@@ -29,6 +29,7 @@ export async function exportWithNaturalTypography(
   createFlow: HtmlFlowFactory,
   signal: AbortSignal,
   editable: boolean,
+  releaseBody?: () => void,
 ) {
   const elements = new Map<Element, HtmlParagraphSlot>()
   const targets: { block: number; pos: number; slot: HtmlParagraphSlot }[] = []
@@ -48,6 +49,7 @@ export async function exportWithNaturalTypography(
     if (collect(node, pos)) node.descendants((inner, offset) => collect(inner, pos + 1 + offset))
   })
   const html = captureStandaloneHtml(view.dom, options, elements)
+  elements.clear()
   if (!targets.length) return html()
   const scroller = view.dom.closest<HTMLElement>('.editor-scroll')!
   const host = view.dom.closest<HTMLElement>('.page-wrap')!
@@ -56,6 +58,10 @@ export async function exportWithNaturalTypography(
   paper.host.contentEditable = String(editable)
   let source: ModelFlowSource | undefined
   try {
+    // The strings and slots are now independent of the full projection. Keep
+    // only this window on the paper while Chromium resolves its typography.
+    releaseBody?.()
+    signal.throwIfAborted()
     source = createFlow(state, paper.host, signal, 'html-typography')
     let target = 0
     for (let first = 0; target < targets.length;) {
@@ -72,8 +78,11 @@ export async function exportWithNaturalTypography(
     signal.throwIfAborted()
     return html()
   } finally {
-    source?.window.destroy()
-    paper.root.remove()
+    try {
+      source?.window.destroy()
+    } finally {
+      paper.root.remove()
+    }
   }
 }
 

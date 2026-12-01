@@ -196,13 +196,20 @@ it('exports native HTML with the current heading page without editing cached fie
       { type: 'docHeading', attrs: { level: 1 }, content: [{ type: 'text', text: 'Chapter' }] },
     ],
   })
+  const destroyed = vi.fn()
   ctx.captureOutputBody = vi.fn(async (_signal, revision = editor.state) => {
     const paper = createModelMeasureWindow(document.createElement('div'), revision, {
       nodeViews: editor.extensionManager.nodeViews,
     })
     const { view } = paper.render(0, revision.doc.childCount)
     view.dom.querySelector('.doc-toc-page')!.textContent = 'ii'
-    return { view, destroy: () => paper.destroy() }
+    return {
+      view,
+      destroy: () => {
+        destroyed()
+        paper.destroy()
+      },
+    }
   })
   const before = editor.state.doc
   for (const [dirty, expected] of [
@@ -217,7 +224,20 @@ it('exports native HTML with the current heading page without editing cached fie
     expect(editor.view.dom.querySelector('.doc-toc-page')?.textContent).toBe('19')
     expect(editor.state.doc).toBe(before)
   }
-  expect(ctx.captureOutputBody).toHaveBeenCalledTimes(1)
+  expect(destroyed).toHaveBeenCalledTimes(1)
+  const css = window.getComputedStyle
+  const read = vi.spyOn(window, 'getComputedStyle').mockImplementation((element, pseudo) => {
+    if (element.classList.contains('exporting-html')) throw new Error('Failed to read output style')
+    return css.call(window, element, pseudo)
+  })
+  try {
+    expect(await exportHtml(ctx, '/chapter.html')).toBe(false)
+    expect(destroyed).toHaveBeenCalledTimes(2)
+    expect(writeHtml).toHaveBeenCalledTimes(2)
+    expect(editor.state.doc).toBe(before)
+  } finally {
+    read.mockRestore()
+  }
 })
 
 it('commits opened body, identity and authored stores before its promise resolves', async () => {

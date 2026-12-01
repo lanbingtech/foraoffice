@@ -2310,6 +2310,11 @@ export async function exportHtml(ctx: FileActionContext, outPath?: string): Prom
   }
   ctx.setStatus(t('appExportingHtml'))
   let captured: CapturedOutputBody | undefined
+  const releaseBody = () => {
+    const body = captured
+    captured = undefined
+    body?.destroy()
+  }
   let html: string
   try {
     const outputState = state ?? nativeTocOutputState(ctx)
@@ -2345,6 +2350,7 @@ export async function exportHtml(ctx: FileActionContext, outPath?: string): Prom
             flow,
             outputResourcesSignal(),
             editor.options.editable,
+            releaseBody,
           )
         : buildStandaloneHtml(root, options)
     if (generation !== currentDocGeneration() || !canOutputDocument(ctx)) return false
@@ -2352,7 +2358,7 @@ export async function exportHtml(ctx: FileActionContext, outPath?: string): Prom
     ctx.setStatus(t('appExportHtmlFailed', { error: String(error) }))
     return false
   } finally {
-    captured?.destroy()
+    releaseBody()
   }
   const result = await getDocsHost().exportHtml(doc.fileName, html, outPath)
   ctx.setStatus(

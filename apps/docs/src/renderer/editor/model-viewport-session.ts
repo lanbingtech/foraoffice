@@ -168,8 +168,11 @@ export async function captureModelOutputBody(
   let source: ModelFlowSource | undefined
   const destroy = () => {
     signal.removeEventListener('abort', destroy)
-    source?.window.destroy()
-    paper.root.remove()
+    try {
+      source?.window.destroy()
+    } finally {
+      paper.root.remove()
+    }
   }
   try {
     source = options.source(state, paper.host, signal, 'output')

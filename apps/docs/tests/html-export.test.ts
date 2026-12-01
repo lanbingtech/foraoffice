@@ -123,6 +123,56 @@ describe('buildStandaloneHtml', () => {
     }
   })
 
+  it.each(['abort', 'failure'])(
+    'cleans the natural paper when preparation ends in %s',
+    async (reason) => {
+      const scroller = document.body.appendChild(document.createElement('div'))
+      scroller.className = 'editor-scroll'
+      const parent = scroller.appendChild(document.createElement('div'))
+      parent.className = 'page-wrap'
+      const editor = new Editor({
+        element: parent,
+        extensions: editorExtensions,
+        content: {
+          type: 'doc',
+          content: [
+            { type: 'docParagraph', content: [{ type: 'text', text: '\u4e2d\uff0c\u6587\u3002' }] },
+          ],
+        },
+      })
+      const before = editor.state
+      const controller = new AbortController()
+      const error = new Error(reason)
+      const release = vi.fn(() => {
+        if (reason === 'abort') controller.abort(error)
+      })
+      const flow = vi.fn(() => {
+        throw error
+      })
+      try {
+        await expect(
+          exportWithNaturalTypography(
+            editor.view,
+            before,
+            { title: 'Body' },
+            flow,
+            controller.signal,
+            true,
+            release,
+          ),
+        ).rejects.toBe(error)
+        expect(release).toHaveBeenCalledTimes(1)
+        expect(flow).toHaveBeenCalledTimes(reason === 'abort' ? 0 : 1)
+        expect(scroller.querySelector('[data-model-measure]')).toBeNull()
+        expect(editor.view.dom.isConnected).toBe(true)
+        expect(editor.state).toBe(before)
+      } finally {
+        editor.destroy()
+        scroller.remove()
+      }
+    },
+  )
+
   it('exports the original page-leading paragraph and picture table with pagination applied', () => {
     const host = document.body.appendChild(document.createElement('div'))
     const picture = 'data:image/png;base64,AAAA'
