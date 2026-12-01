@@ -1890,6 +1890,10 @@ async function printGroupsMerged(
   // duration so each flip only relays out the group's own pages (hundreds of
   // table-heavy pages otherwise stall Chromium's print for minutes per chunk)
   const appRoot = document.querySelector('.app')
+  // Parking the toolbar temporarily enlarges the editor viewport. Chromium
+  // clamps its scroll offset at the document end even behind the preview.
+  const scroller = appRoot?.querySelector<HTMLElement>('.editor-scroll')
+  const position = scroller && { top: scroller.scrollTop, left: scroller.scrollLeft }
   appRoot?.classList.add('pv-exporting')
   try {
     const queue = [...groups]
@@ -1916,6 +1920,7 @@ async function printGroupsMerged(
     }
   } finally {
     appRoot?.classList.remove('pv-exporting')
+    if (scroller && position) scroller.scrollTo({ ...position, behavior: 'instant' })
     pvPages.forEach((page) => page.classList.remove('pv-print-skip', 'pv-print-tail'))
   }
   const result = await getDocsHost().saveMergedPdf(fileName, parts, outPath, links)

@@ -10006,7 +10006,7 @@ export function App({
 
       {doc && showPrintDialog && (
         <PrintDialog
-          key={previewSource?.key}
+          key={`print-dialog-${previewSource?.key}`}
           currentPage={pageInfo.current}
           onClose={closePrintDialog}
           setStatus={setStatus}

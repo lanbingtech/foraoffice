@@ -122,7 +122,7 @@ function measurementHost(host: HTMLElement, scroller: HTMLElement) {
 /** Materialize this revision in document order, with the same node views,
  * section widths and typography used to measure the editable document. */
 export async function captureModelOutputBody(
-  options: Pick<ModelViewportOptions, 'host' | 'scroller' | 'source' | 'firstPageFloats'>,
+  options: Pick<ModelViewportOptions, 'owner' | 'host' | 'scroller' | 'source' | 'firstPageFloats'>,
   state: EditorState,
   signal: AbortSignal,
   fills?: ModelFlowSource['rowFills'],
@@ -131,6 +131,9 @@ export async function captureModelOutputBody(
   const paper = measurementHost(options.host, options.scroller)
   // The serializer reads computed visibility. The paper is already offscreen.
   paper.root.style.removeProperty('visibility')
+  // Chromium supplies inherited line breaking on editing hosts. Reproduce it
+  // on the inert parent so the projected ProseMirror view itself stays read-only.
+  paper.host.contentEditable = String(options.owner.editor.options.editable)
   let source: ModelFlowSource | undefined
   const destroy = () => {
     signal.removeEventListener('abort', destroy)

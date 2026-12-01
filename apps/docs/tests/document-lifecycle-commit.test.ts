@@ -58,6 +58,7 @@ async function fixture() {
   )
   const takeExportPdf = vi.fn(async (_path: string) => ({ ok: false }))
   const writePdf = vi.fn(async () => ({ ok: true }))
+  const printPdfBuffer = vi.fn(async () => ({ ok: true, base64: '' }))
   const writeHtml = vi.fn(async (_name: string, _html: string, path?: string) => ({
     ok: true,
     path,
@@ -69,6 +70,7 @@ async function fixture() {
         pickExportImagesTarget,
         takeExportPdf,
         exportPdf: writePdf,
+        printPdfBuffer,
         exportHtml: writeHtml,
         getRecentFiles: async () => [],
         saveDocxTo: async (path: string) => ({ ok: true, path }),
@@ -175,6 +177,7 @@ async function fixture() {
     takeExportPdf,
     writeHtml,
     writePdf,
+    printPdfBuffer,
   }
 }
 
@@ -211,6 +214,36 @@ it('commits opened body, identity and authored stores before its promise resolve
   expect(editor.getText()).toBe('A\n\nReplacement\n\nD')
   expect(editor.state.doc.childCount).toBe(3)
   expect(collectRevisions(editor.state.doc)).toHaveLength(0)
+})
+
+it('restores the reading position when a mixed-paper print job fails', async () => {
+  const { ctx, printPdfBuffer } = await fixture()
+  const app = document.createElement('div')
+  app.className = 'app'
+  app.innerHTML =
+    '<div class="editor-scroll"></div><div class="pagination-preview">' +
+    '<div class="pv-page" style="width:800px;height:1000px"></div>' +
+    '<div class="pv-page" style="width:1000px;height:800px"></div></div>'
+  document.body.append(app)
+  cleanups.push(() => app.remove())
+  const scroller = app.querySelector<HTMLElement>('.editor-scroll')!
+  scroller.scrollTop = 1162
+  scroller.scrollLeft = 8
+  scroller.scrollTo = vi.fn((options: ScrollToOptions) => {
+    expect(app.classList.contains('pv-exporting')).toBe(false)
+    scroller.scrollTop = options.top!
+    scroller.scrollLeft = options.left!
+  }) as HTMLElement['scrollTo']
+  printPdfBuffer.mockImplementationOnce(async () => {
+    expect(app.classList.contains('pv-exporting')).toBe(true)
+    // Hiding the toolbar makes the viewport taller and clamps the reading position.
+    scroller.scrollTop = 1045
+    scroller.scrollLeft = 0
+    return { ok: false, base64: '' }
+  })
+  expect(await exportPdf(ctx, undefined, 'preview')).toBe(false)
+  expect(scroller.scrollTo).toHaveBeenCalledOnce()
+  expect([scroller.scrollTop, scroller.scrollLeft]).toEqual([1162, 8])
 })
 
 it('commits a new blank document and clears prior document metadata before completion', async () => {
@@ -391,6 +424,7 @@ it('edits, undoes and saves the complete prepared body while the native editor s
   ctx.captureOutputBody = (signal, state = owner.state) =>
     captureModelOutputBody(
       {
+        owner: documentOwner,
         host,
         scroller,
         firstPageFloats: () => {

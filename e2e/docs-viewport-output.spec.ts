@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, test } from '@playwright/test'
+import { expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { buildDocx } from '../packages/docx-engine/tests/helpers/build-docx'
 import { closeAndSaveVideo, launchShell, waitForPageWithUrl } from './helpers'
 
@@ -14,6 +14,80 @@ interface OutputWindow extends Window {
   __exportPdf(): Promise<boolean>
   __exportImages(): Promise<boolean>
 }
+
+async function checkRepeatedPrint(app: ElectronApplication, page: Page, count: number) {
+  const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs')
+  const previewPages = page.locator('.pagination-preview .pv-page')
+  await app.evaluate(({ webContents }, url) => {
+    const docs = webContents.getAllWebContents().find((wc) => wc.getURL() === url)!
+    // Print the renderer's selected sheets to a file on CI without a printer.
+    docs.print = (_options, callback) => {
+      void docs
+        .printToPDF({
+          pageSize: 'A4',
+          printBackground: true,
+          margins: { top: 0, bottom: 0, left: 0, right: 0 },
+        })
+        .then(
+          (bytes) => {
+            Reflect.set(globalThis, 'testPrintedPdf', bytes.toString('base64'))
+            callback?.(true, '')
+          },
+          (error) => callback?.(false, String(error)),
+        )
+    }
+  }, page.url())
+  for (const job of ['cancel', 'range', 'all']) {
+    await app.evaluate(({ webContents }, url) => {
+      webContents
+        .getAllWebContents()
+        .find((wc) => wc.getURL() === url)!
+        .send('menu:command', 'print')
+    }, page.url())
+    const dialog = page.locator('.print-dialog')
+    await expect(dialog.locator('.print-preview-zoom > .pv-page')).toHaveCount(1)
+    await expect(page.locator('.pagination-preview')).toHaveCount(1)
+    await expect(previewPages).toHaveCount(count)
+    if (job === 'cancel') {
+      await page.keyboard.press('Escape')
+    } else {
+      if (job === 'range') {
+        await dialog.locator('input[name=print-range]').nth(2).check()
+        await dialog.locator('.print-range-input').fill('2-3')
+      }
+      await dialog.locator('.modal-actions button.primary').click()
+    }
+    await expect(dialog).toHaveCount(0)
+    await expect(page.locator('.pagination-preview')).toHaveCount(0)
+    if (job !== 'cancel') {
+      const encoded = await app.evaluate(() => Reflect.get(globalThis, 'testPrintedPdf') as string)
+      const printed = getDocument({ data: new Uint8Array(Buffer.from(encoded, 'base64')) })
+      try {
+        expect((await printed.promise).numPages).toBe(job === 'range' ? 2 : count)
+      } finally {
+        await printed.destroy()
+      }
+    }
+  }
+}
+
+test('repeated default-editor print jobs release their sheets', async () => {
+  const source = join(__dirname, '../apps/docs/tests/pagination-corpus/docx/07-page-breaks.docx')
+  const launched = await launchShell({
+    openFile: source,
+    onboardingSeen: true,
+    videoDir: 'docs-default-output',
+    recordVideo: false,
+  })
+  try {
+    const page = await waitForPageWithUrl(launched.app, '://docs/index')
+    await expect(page.locator('.editor-scroll .ProseMirror')).toContainText('第三页')
+    await checkRepeatedPrint(launched.app, page, 3)
+  } finally {
+    await closeAndSaveVideo(launched, 'docs-default-output')
+    await rm(launched.userDataDir, { recursive: true, force: true })
+  }
+})
 
 test('full document output includes offscreen pages and unsaved edits in the paged editor', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'docs-viewport-output-'))
@@ -73,6 +147,19 @@ test('full document output includes offscreen pages and unsaved edits in the pag
     )
     expect(await page.evaluate(() => (window as OutputWindow).__aidocs.exportHtmlTo())).toBe(true)
     const html = await readFile(join(dir, 'out.html'), 'utf8')
+    // The default exporter serializes the editor root's computed line-break.
+    // Read the declaration verbatim because Chromium computes a legacy value
+    // on editing hosts that its unprefixed CSS parser does not accept as input.
+    const rootLineBreak = await page.evaluate((raw) => {
+      const style = new DOMParser()
+        .parseFromString(raw, 'text/html')
+        .querySelector('.doc')
+        ?.getAttribute('style')
+      return /(?:^|;)line-break:([^;]+)/.exec(style ?? '')?.[1] ?? 'auto'
+    }, html)
+    expect(rootLineBreak).toBe(
+      await first.evaluate((el) => getComputedStyle(el.closest('.ProseMirror')!).lineBreak),
+    )
     const paragraphs = await page.evaluate(
       (raw) =>
         Array.from(
@@ -121,6 +208,7 @@ test('full document output includes offscreen pages and unsaved edits in the pag
     )
     await page.keyboard.press('Escape')
     await expect(previewPages).toHaveCount(0)
+    await checkRepeatedPrint(launched.app, page, labels.length)
     expect(
       await page.evaluate(() => (window as OutputWindow).__aidocs.editor.commands.undo()),
     ).toBe(true)
