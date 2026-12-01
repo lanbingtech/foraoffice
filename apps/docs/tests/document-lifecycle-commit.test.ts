@@ -260,7 +260,7 @@ it('cancels a group waiting for resources when the document is replaced', async 
   const preparing = new Promise<void>((resolve) => {
     started = resolve
   })
-  ctx.getPreviewGroupRenderer = () => (_from, _to, signal) =>
+  ctx.getPreviewPageRenderer = () => (_indices, signal) =>
     new Promise<void>((_, reject) => {
       signal.addEventListener('abort', () => reject(signal.reason), { once: true })
       started()
@@ -283,7 +283,7 @@ it('ends group cancellation before handing the completed PDF to the host', async
   document.body.append(preview)
   cleanups.push(() => preview.remove())
   let signal!: AbortSignal
-  ctx.getPreviewGroupRenderer = () => async (_from, _to, groupSignal) => {
+  ctx.getPreviewPageRenderer = () => async (_indices, groupSignal) => {
     signal = groupSignal
   }
   ctx.setPreviewExportState = vi.fn()
@@ -425,7 +425,7 @@ it('edits, undoes and saves the complete prepared body while the native editor s
   ctx.setShowPagePreview = openPreview
   ctx.printAutoOpenedPreviewRef = { current: false }
   printDoc(ctx)
-  expect(openPreview).toHaveBeenCalledWith(true, owner.state)
+  expect(openPreview).toHaveBeenCalledWith(true, owner.state, true)
   expect(ctx.printAutoOpenedPreviewRef.current).toBe(true)
   const preview = document.createElement('div')
   preview.className = 'pagination-preview'
@@ -436,7 +436,7 @@ it('edits, undoes and saves the complete prepared body while the native editor s
   expect(await exportPdf(ctx, undefined, 'preview')).toBe(true)
   expect(openPreview).not.toHaveBeenCalled()
   printDoc(ctx)
-  expect(openPreview).toHaveBeenCalledWith(true, owner.state)
+  expect(openPreview).toHaveBeenCalledWith(true, owner.state, false)
   openPreview.mockClear()
   ctx.bumpPendingExportTick = vi.fn()
   const writing = exportPdf(ctx)

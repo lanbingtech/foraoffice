@@ -136,7 +136,11 @@ import { buildStandaloneHtml } from './html-export'
 import { aiPanelInitiallyOpen } from '@genoffice/ui/editor'
 
 /** An export waiting for the pagination preview to mount; resolve settles the caller's exportPdf promise. */
-export type RenderPrintGroup = (from: number, to: number, signal: AbortSignal) => Promise<void>
+export type RenderPrintPages = (
+  indices: readonly number[],
+  signal: AbortSignal,
+  capture?: Promise<void>,
+) => Promise<void>
 export type PreviewExportState = 'idle' | 'locked' | 'cancelable'
 
 export type PendingPdfExport = {
@@ -171,7 +175,7 @@ export interface FileActionContext {
   saveInFlightRef: { current: boolean }
   saveIncompleteRef: { current: boolean }
   pendingMixedExportRef: { current: PendingPdfExport | false }
-  getPreviewGroupRenderer?: () => RenderPrintGroup | undefined
+  getPreviewPageRenderer?: () => RenderPrintPages | undefined
   /** re-arms the deferred-export effect even when the preview is already open */
   bumpPendingExportTick: () => void
   /** the print dialog auto-opened the pagination preview: closing the dialog closes it again */
@@ -190,7 +194,7 @@ export interface FileActionContext {
   setReadMode: (readMode: boolean) => void
   /** a large document opens with check-as-you-type spelling off */
   setLargeDocSpellOff: (off: boolean) => void
-  setShowPagePreview: (show: boolean, state?: EditorState, backgroundExport?: boolean) => void
+  setShowPagePreview: (show: boolean, state?: EditorState, backgroundOutput?: boolean) => void
   section: SectionSettings | null
   sectionDirty: boolean
   sections: SectionInfo[]
@@ -1856,6 +1860,7 @@ function authoredOutputState(ctx: FileActionContext): EditorState | undefined {
 
 export async function openPagePreview(ctx: FileActionContext, print = false): Promise<void> {
   if (!ctx.doc || !canOutputDocument(ctx)) return
+  if (print && document.querySelector('.print-dialog')) return
   if (isPhasedContentPending()) {
     const generation = currentDocGeneration()
     await waitForFullContent()
@@ -1867,7 +1872,7 @@ export async function openPagePreview(ctx: FileActionContext, print = false): Pr
   }
   const alreadyOpen = !!document.querySelector('.pagination-preview')
   const state = authoredOutputState(ctx)
-  if (!alreadyOpen || state) ctx.setShowPagePreview(true, state)
+  if (!alreadyOpen || state) ctx.setShowPagePreview(true, state, print && !alreadyOpen)
   if (print) {
     if (!alreadyOpen) ctx.printAutoOpenedPreviewRef.current = true
     ctx.setShowPrintDialog(true)
@@ -1894,7 +1899,7 @@ async function printGroupsMerged(
   scale: number,
   outPath: string | undefined,
   links: PdfInternalLink[],
-  job?: { mount: RenderPrintGroup; signal: AbortSignal },
+  job?: { mount: RenderPrintPages; signal: AbortSignal },
 ): Promise<boolean> {
   const parts: string[] = []
   const groupLinks = job && createPdfLinkCollector(ctx.doc!.parsed.blocks)
@@ -1916,7 +1921,12 @@ async function printGroupsMerged(
         page.classList.toggle('pv-print-skip', i < g.from || i > g.to)
         page.classList.toggle('pv-print-tail', i === g.to)
       })
-      if (job) await job.mount(g.from, g.to, job.signal)
+      if (job)
+        await job.mount(
+          Array.from({ length: g.to - g.from + 1 }, (_, i) => g.from + i),
+          job.signal,
+          activePrintCapture(),
+        )
       const part = await getDocsHost().printPdfBuffer(g.w, g.h, scale)
       job?.signal.throwIfAborted()
       if (part.ok && part.base64) {
@@ -2024,13 +2034,13 @@ export async function exportPdf(
     // with pdf-lib; each page keeps its section's paper size
     const pvPages = [...document.querySelectorAll<HTMLElement>('.pagination-preview .pv-page')]
     if (pvPages.length > 0) {
-      const mountGroup = ctx.getPreviewGroupRenderer?.()
-      if (mountGroup) groupJob = new AbortController()
+      const renderPages = ctx.getPreviewPageRenderer?.()
+      if (renderPages) groupJob = new AbortController()
       release = beginPrintCapture(groupJob)
       if (!release) return false
-      ctx.setPreviewExportState?.(mountGroup ? 'cancelable' : 'locked')
+      ctx.setPreviewExportState?.(renderPages ? 'cancelable' : 'locked')
       // measured before the print zoom: fractions of each page box
-      const links = mountGroup ? [] : collectPdfInternalLinks(pvPages, doc.parsed.blocks)
+      const links = renderPages ? [] : collectPdfInternalLinks(pvPages, doc.parsed.blocks)
       const scale = setPrintZoom()
       const pxToTwips = (px: number) => Math.round((px / 96) * 1440)
       let groups: PrintGroup[] = []
@@ -2056,7 +2066,7 @@ export async function exportPdf(
           scale,
           outPath,
           links,
-          mountGroup && groupJob ? { mount: mountGroup, signal: groupJob.signal } : undefined,
+          renderPages && groupJob ? { mount: renderPages, signal: groupJob.signal } : undefined,
         )
       }
       // preview open but uniform paper: single export at the preview size

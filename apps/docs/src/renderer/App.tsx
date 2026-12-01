@@ -550,7 +550,7 @@ import {
   currentDocGeneration,
   type FileActionContext,
   type PendingPdfExport,
-  type RenderPrintGroup,
+  type RenderPrintPages,
   type PreviewExportState,
 } from './file-actions'
 import { BlockIndex } from './pagination-index'
@@ -1005,29 +1005,32 @@ export function App({
   const [previewSource, setPreviewSource] = useState<{
     key: number
     state?: EditorState
-    backgroundExport: boolean
+    backgroundOutput: boolean
   } | null>(null)
-  const previewGroupRenderer = useRef<RenderPrintGroup | undefined>(undefined)
+  const previewPageRenderer = useRef<RenderPrintPages | undefined>(undefined)
   const showPagePreview = !!previewSource
-  const [readyPreview, setReadyPreview] = useState<typeof previewSource>(null)
-  const previewReady = !!previewSource && previewSource === readyPreview
+  const [readyPreview, setReadyPreview] = useState<{
+    source: typeof previewSource
+    count: number
+  } | null>(null)
+  const previewReady = !!previewSource && previewSource === readyPreview?.source
   const onPreviewReady = useCallback(
-    (mountGroup?: RenderPrintGroup) => {
-      previewGroupRenderer.current = mountGroup
-      setReadyPreview(previewSource)
+    (count: number, renderPages?: RenderPrintPages) => {
+      previewPageRenderer.current = renderPages
+      setReadyPreview({ source: previewSource, count })
     },
     [previewSource],
   )
   const setShowPagePreview = useCallback(
-    (show: boolean, state?: EditorState, backgroundExport = false) => {
+    (show: boolean, state?: EditorState, backgroundOutput = false) => {
       if (activePrintCapture()) return
       if (!show) {
-        previewGroupRenderer.current = undefined
+        previewPageRenderer.current = undefined
         setReadyPreview(null)
         setPreviewSource(null)
         return
       }
-      const next = { key: ++nextPreviewKey.current, state, backgroundExport }
+      const next = { key: ++nextPreviewKey.current, state, backgroundOutput }
       setPreviewSource((previous) => (state ? next : (previous ?? next)))
     },
     [],
@@ -2402,7 +2405,7 @@ export function App({
     saveInFlightRef,
     saveIncompleteRef,
     pendingMixedExportRef,
-    getPreviewGroupRenderer: () => previewGroupRenderer.current,
+    getPreviewPageRenderer: () => previewPageRenderer.current,
     bumpPendingExportTick: () => setPendingExportTick((n) => n + 1),
     printAutoOpenedPreviewRef,
     setPreviewExportState,
@@ -9930,7 +9933,7 @@ export function App({
       {doc && editor && showPagePreview && section && (
         <PaginationPreview
           key={previewSource.key}
-          backgroundExport={previewSource.backgroundExport}
+          backgroundOutput={previewSource.backgroundOutput}
           documentView={editor.view}
           captureOutputBody={
             modelOwner ? (signal) => captureOutputBody(signal, previewSource.state) : undefined
@@ -10027,6 +10030,9 @@ export function App({
         <PrintDialog
           key={`print-dialog-${previewSource?.key}`}
           currentPage={pageInfo.current}
+          pageCount={previewReady ? readyPreview.count : 0}
+          renderPages={previewReady ? previewPageRenderer.current : undefined}
+          exportState={previewExportState}
           onClose={closePrintDialog}
           setStatus={setStatus}
           canPrint={() => previewExportState === 'idle' && canOutputDocument(fileCtxRef.current)}

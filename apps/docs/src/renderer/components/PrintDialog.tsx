@@ -17,7 +17,13 @@ import type { PrintDuplex, PrintPaper, PrinterInfo } from '../../shared/ipc'
 import { useI18n } from '../i18n/locale'
 import { parsePrintRange } from '../print-range'
 import { clearPrintZoom, setPrintZoom } from '../print-zoom'
-import { beginPrintCapture } from '../print-capture'
+import {
+  activePrintCapture,
+  beginPrintCapture,
+  cancelGroupedPrint,
+  commitGroupedPrint,
+} from '../print-capture'
+import type { PreviewExportState, RenderPrintPages } from '../file-actions'
 
 type RangeMode = 'all' | 'current' | 'custom'
 
@@ -48,21 +54,28 @@ function paperOfPreview(page: HTMLElement | undefined): PrintPaper | undefined {
 
 export function PrintDialog({
   currentPage,
+  pageCount,
+  renderPages,
+  exportState,
   onClose,
   setStatus,
   canPrint,
 }: {
   currentPage: number
+  pageCount: number
+  renderPages?: RenderPrintPages
+  exportState: PreviewExportState
   onClose: () => void
   setStatus: (s: string) => void
   canPrint: () => boolean
 }) {
   const { t } = useI18n()
-  const [pageCount, setPageCount] = useState(0)
   const [page, setPage] = useState(currentPage - 1)
   const [rangeMode, setRangeMode] = useState<RangeMode>('all')
   const [customRange, setCustomRange] = useState('')
-  const [printing, setPrinting] = useState(false)
+  const [printState, setPrintState] = useState<'idle' | 'preparing' | 'submitted'>('idle')
+  const printing = printState !== 'idle'
+  const busy = printing || exportState !== 'idle'
   const [printers, setPrinters] = useState<PrinterInfo[]>([])
   const [deviceName, setDeviceName] = useState(IS_MAC ? SYSTEM_DIALOG : DEFAULT_PRINTER)
   const [copies, setCopies] = useState(1)
@@ -71,18 +84,13 @@ export function PrintDialog({
   const systemDialog = deviceName === SYSTEM_DIALOG
   const paneRef = useRef<HTMLDivElement | null>(null)
   const hostRef = useRef<HTMLDivElement | null>(null)
-
-  // The pagination preview measures and slices asynchronously; poll until the
-  // .pv-page count is stable (and keep tracking it, e.g. re-slices on resize).
-  useEffect(() => {
-    let last = -1
-    const timer = window.setInterval(() => {
-      const n = pvPages().length
-      if (n > 0 && n === last) setPageCount(n)
-      last = n
-    }, 250)
-    return () => window.clearInterval(timer)
-  }, [])
+  const navigation = useRef<AbortController | null>(null)
+  const preparing = useRef<AbortController | null>(null)
+  const close = useCallback(() => {
+    if (preparing.current) preparing.current.abort()
+    else if (exportState === 'cancelable') cancelGroupedPrint()
+    else if (!activePrintCapture()) onClose()
+  }, [onClose, exportState])
 
   useEffect(() => {
     let alive = true
@@ -101,12 +109,12 @@ export function PrintDialog({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation()
-        if (!printing) onClose()
+        close()
       }
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [onClose, printing])
+  }, [close])
 
   const current = Math.min(page, Math.max(0, pageCount - 1))
   const ready = pageCount > 0
@@ -138,16 +146,29 @@ export function PrintDialog({
   // in-document, so the clone renders identically) and fit it to the pane.
   useEffect(() => {
     const host = hostRef.current
-    if (!host) return
+    if (!host || busy || activePrintCapture()) return
     host.replaceChildren()
-    const src = pvPages()[current]
-    if (!src) return
-    const clone = src.cloneNode(true) as HTMLElement
-    clone.classList.remove('pv-print-skip')
-    clone.querySelector('.pv-pageno')?.remove()
-    host.appendChild(clone)
-    applyZoom()
-  }, [pageCount, current, applyZoom])
+    const request = new AbortController()
+    navigation.current = request
+    const display = async () => {
+      if (renderPages) await renderPages([current], request.signal)
+      if (request.signal.aborted || activePrintCapture()) return
+      const src = pvPages()[current]
+      if (!src) return
+      const clone = src.cloneNode(true) as HTMLElement
+      clone.classList.remove('pv-print-skip')
+      clone.querySelector('.pv-pageno')?.remove()
+      host.replaceChildren(clone)
+      applyZoom()
+    }
+    void display().catch((error) => {
+      if (!request.signal.aborted && !activePrintCapture())
+        setStatus(t('appPrintFailed', { error: String(error) }))
+    })
+    return () => request.abort()
+    // t changes identity on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pageCount, current, busy, renderPages, applyZoom, setStatus])
 
   // `ready` in the deps: the pane only mounts once pages exist, so the observer
   // must (re)attach after the first pageCount update, not just on dialog mount
@@ -163,10 +184,13 @@ export function PrintDialog({
     if (!canPrint()) return
     const els = pvPages()
     if (!selected || selected.length === 0 || printing) return
-    const release = beginPrintCapture()
+    const job = new AbortController()
+    const release = beginPrintCapture(job)
     if (!release) return
+    preparing.current = job
+    navigation.current?.abort()
     const sel = new Set(selected)
-    setPrinting(true)
+    setPrintState('preparing')
     // pv-print-skip only takes effect in the print stylesheet: the on-screen
     // (hidden) preview keeps its layout while unselected sheets don't print.
     const last = selected[selected.length - 1]
@@ -176,6 +200,12 @@ export function PrintDialog({
     })
     let printed = false
     try {
+      if (renderPages) await renderPages(selected, job.signal, activePrintCapture())
+      job.signal.throwIfAborted()
+      if (!canPrint()) return
+      commitGroupedPrint(job.signal)
+      preparing.current = null
+      setPrintState('submitted')
       const scale = setPrintZoom('printer')
       const r = await getDocsHost().print(
         scale,
@@ -186,18 +216,19 @@ export function PrintDialog({
       if (r.error) setStatus(t('appPrintFailed', { error: r.error }))
       // not ok without an error = canceled in the system dialog: keep the dialog open
     } catch (error) {
-      setStatus(t('appPrintFailed', { error: String(error) }))
+      if (!job.signal.aborted) setStatus(t('appPrintFailed', { error: String(error) }))
     } finally {
       clearPrintZoom()
       els.forEach((el) => el.classList.remove('pv-print-skip', 'pv-print-tail'))
-      setPrinting(false)
+      preparing.current = null
+      setPrintState('idle')
       release()
     }
-    if (printed) onClose()
+    if (printed || job.signal.aborted) onClose()
   }
 
   return (
-    <div className="modal-backdrop" onClick={printing ? undefined : onClose}>
+    <div className="modal-backdrop" onClick={close}>
       <div className="modal print-dialog" onClick={(e) => e.stopPropagation()}>
         <h2>{t('appPrintTitle')}</h2>
         <div className="print-dialog-body">
@@ -211,8 +242,10 @@ export function PrintDialog({
                   <button
                     aria-label={t('appPrintPrevPage')}
                     title={t('appPrintPrevPage')}
-                    disabled={current <= 0}
-                    onClick={() => setPage(current - 1)}
+                    disabled={busy || current <= 0}
+                    onClick={() => {
+                      if (!activePrintCapture()) setPage(current - 1)
+                    }}
                   >
                     ‹
                   </button>
@@ -222,8 +255,10 @@ export function PrintDialog({
                   <button
                     aria-label={t('appPrintNextPage')}
                     title={t('appPrintNextPage')}
-                    disabled={current >= pageCount - 1}
-                    onClick={() => setPage(current + 1)}
+                    disabled={busy || current >= pageCount - 1}
+                    onClick={() => {
+                      if (!activePrintCapture()) setPage(current + 1)
+                    }}
                   >
                     ›
                   </button>
@@ -341,12 +376,12 @@ export function PrintDialog({
           </div>
         </div>
         <div className="modal-actions">
-          <button onClick={onClose} disabled={printing}>
+          <button onClick={close} disabled={exportState === 'locked' || printState === 'submitted'}>
             {t('appCancel')}
           </button>
           <button
             className="primary"
-            disabled={!ready || !selected || selected.length === 0 || printing}
+            disabled={!ready || !selected || selected.length === 0 || busy}
             onClick={() => void doPrint()}
           >
             {printing ? t('appPrintProgress') : t('appPrintTitle')}

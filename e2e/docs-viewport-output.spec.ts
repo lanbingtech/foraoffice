@@ -15,29 +15,40 @@ interface OutputWindow extends Window {
   __exportImages(): Promise<boolean>
 }
 
-async function checkRepeatedPrint(app: ElectronApplication, page: Page, count: number) {
+async function checkRepeatedPrint(
+  app: ElectronApplication,
+  page: Page,
+  count: number,
+  labels?: string[],
+) {
   const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs')
   const previewPages = page.locator('.pagination-preview .pv-page')
   await app.evaluate(({ webContents }, url) => {
     const docs = webContents.getAllWebContents().find((wc) => wc.getURL() === url)!
     // Print the renderer's selected sheets to a file on CI without a printer.
     docs.print = (_options, callback) => {
-      void docs
-        .printToPDF({
+      void (async () => {
+        const active = await docs.executeJavaScript(
+          "Array.from(document.querySelectorAll('.pagination-preview .pv-page:has(> .pv-sheet)'), p => Number(p.dataset.pvPage))",
+        )
+        Reflect.set(globalThis, 'testMountedPrintPages', active)
+        return docs.printToPDF({
           pageSize: 'A4',
           printBackground: true,
           margins: { top: 0, bottom: 0, left: 0, right: 0 },
         })
-        .then(
-          (bytes) => {
-            Reflect.set(globalThis, 'testPrintedPdf', bytes.toString('base64'))
-            callback?.(true, '')
-          },
-          (error) => callback?.(false, String(error)),
-        )
+      })().then(
+        (bytes) => {
+          Reflect.set(globalThis, 'testPrintedPdf', bytes.toString('base64'))
+          callback?.(true, '')
+        },
+        (error) => callback?.(false, String(error)),
+      )
     }
   }, page.url())
-  for (const job of ['cancel', 'range', 'all']) {
+  for (const job of count > 10
+    ? ['cancel', 'current', 'sparse', 'range', 'all']
+    : ['cancel', 'range', 'all']) {
     await app.evaluate(({ webContents }, url) => {
       webContents
         .getAllWebContents()
@@ -48,12 +59,28 @@ async function checkRepeatedPrint(app: ElectronApplication, page: Page, count: n
     await expect(dialog.locator('.print-preview-zoom > .pv-page')).toHaveCount(1)
     await expect(page.locator('.pagination-preview')).toHaveCount(1)
     await expect(previewPages).toHaveCount(count)
+    const activePages = page.locator('.pagination-preview .pv-page:has(> .pv-sheet)')
+    if (count > 10) {
+      await expect(activePages).toHaveCount(1)
+      await expect(activePages).toHaveAttribute('data-pv-page', '0')
+      if (job === 'current' || job === 'cancel') {
+        await dialog.locator('.print-preview-nav button').last().click()
+        await expect(dialog.locator('.print-preview-zoom > .pv-page')).toHaveAttribute(
+          'data-pv-page',
+          '1',
+        )
+        await expect(activePages).toHaveCount(1)
+        await expect(activePages).toHaveAttribute('data-pv-page', '1')
+      }
+    }
     if (job === 'cancel') {
       await page.keyboard.press('Escape')
     } else {
-      if (job === 'range') {
+      if (job === 'current') {
+        await dialog.locator('input[name=print-range]').nth(1).check()
+      } else if (job === 'range' || job === 'sparse') {
         await dialog.locator('input[name=print-range]').nth(2).check()
-        await dialog.locator('.print-range-input').fill('2-3')
+        await dialog.locator('.print-range-input').fill(job === 'sparse' ? `1,${count}` : '2-3')
       }
       await dialog.locator('.modal-actions button.primary').click()
     }
@@ -63,7 +90,27 @@ async function checkRepeatedPrint(app: ElectronApplication, page: Page, count: n
       const encoded = await app.evaluate(() => Reflect.get(globalThis, 'testPrintedPdf') as string)
       const printed = getDocument({ data: new Uint8Array(Buffer.from(encoded, 'base64')) })
       try {
-        expect((await printed.promise).numPages).toBe(job === 'range' ? 2 : count)
+        const indices =
+          job === 'current'
+            ? [1]
+            : job === 'range'
+              ? [1, 2]
+              : job === 'sparse'
+                ? [0, count - 1]
+                : Array.from({ length: count }, (_, i) => i)
+        const pdf = await printed.promise
+        expect(pdf.numPages).toBe(indices.length)
+        if (count > 10) {
+          expect(
+            await app.evaluate(() => Reflect.get(globalThis, 'testMountedPrintPages')),
+          ).toEqual(indices)
+          for (const [i, index] of indices.entries()) {
+            const content = await (await pdf.getPage(i + 1)).getTextContent()
+            expect(
+              content.items.flatMap((item) => ('str' in item ? [item.str] : [])).join(''),
+            ).toContain(labels![index])
+          }
+        }
       } finally {
         await printed.destroy()
       }
@@ -86,6 +133,172 @@ test('repeated default-editor print jobs release their sheets', async () => {
   } finally {
     await closeAndSaveVideo(launched, 'docs-default-output')
     await rm(launched.userDataDir, { recursive: true, force: true })
+  }
+})
+
+test('print navigation yields its sheets to export and pending print preparation can be canceled', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'docs-print-ownership-'))
+  const source = join(dir, 'print.docx')
+  await writeFile(
+    source,
+    await buildDocx({
+      bodyXml: Array.from(
+        { length: 12 },
+        (_, i) =>
+          `<w:p>${i ? '<w:pPr><w:pageBreakBefore/></w:pPr>' : ''}<w:r><w:t>Print sheet ${i + 1}</w:t></w:r></w:p>`,
+      ).join(''),
+    }),
+  )
+  const userDataDir = join(dir, 'profile')
+  await mkdir(userDataDir)
+  const launched = await launchShell({
+    userDataDir,
+    openFile: source,
+    onboardingSeen: true,
+    recordVideo: false,
+    videoDir: 'docs-print-ownership',
+  })
+  try {
+    const page = await waitForPageWithUrl(launched.app, '://docs/index')
+    await expect(page.locator('.editor-scroll .ProseMirror')).toContainText('Print sheet 12')
+    const dialog = page.locator('.print-dialog')
+    const active = page.locator('.pagination-preview .pv-page:has(> .pv-sheet)')
+    const open = async () => {
+      await launched.app.evaluate(({ webContents }, url) => {
+        webContents
+          .getAllWebContents()
+          .find((wc) => wc.getURL() === url)!
+          .send('menu:command', 'print')
+      }, page.url())
+      await expect(dialog.locator('.print-preview-zoom .pv-sheet')).toHaveCount(1)
+    }
+    await open()
+    const next = dialog.locator('.print-preview-nav button').last()
+    const browsing = String(Number(await active.getAttribute('data-pv-page')) + 1)
+    await next.click()
+    await expect(active).toHaveAttribute('data-pv-page', browsing)
+    await launched.app.evaluate(
+      ({ webContents, dialog }, { url, filePath }) => {
+        const docs = webContents.getAllWebContents().find((wc) => wc.getURL() === url)!
+        dialog.showSaveDialog = async () => {
+          await new Promise<void>((resolve) => Reflect.set(globalThis, 'finishPdfSave', resolve))
+          return { canceled: false, filePath }
+        }
+        const capture = docs.printToPDF.bind(docs)
+        let pause = true
+        docs.printToPDF = async (options) => {
+          if (pause) {
+            pause = false
+            await new Promise<void>((resolve) =>
+              Reflect.set(globalThis, 'releasePrintChunk', resolve),
+            )
+          }
+          return capture(options)
+        }
+        Reflect.set(globalThis, 'nativePrints', 0)
+        docs.print = (_opts, callback) => {
+          Reflect.set(
+            globalThis,
+            'nativePrints',
+            Number(Reflect.get(globalThis, 'nativePrints')) + 1,
+          )
+          Reflect.set(globalThis, 'finishNativePrint', () => callback?.(true, ''))
+        }
+      },
+      { url: page.url(), filePath: join(dir, 'out.pdf') },
+    )
+    const exporting = page.evaluate(() => (window as OutputWindow).__exportPdf())
+    await expect(active).toHaveCount(10)
+    await expect(next).toBeDisabled()
+    await next.evaluate((button: HTMLButtonElement) => button.click())
+    await expect(active).toHaveCount(10)
+    await expect
+      .poll(() => launched.app.evaluate(() => typeof Reflect.get(globalThis, 'releasePrintChunk')))
+      .toBe('function')
+    await launched.app.evaluate(() => Reflect.get(globalThis, 'releasePrintChunk')())
+    await expect
+      .poll(() => launched.app.evaluate(() => typeof Reflect.get(globalThis, 'finishPdfSave')))
+      .toBe('function')
+    await expect(dialog.locator('.modal-actions button').first()).toBeDisabled()
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeVisible()
+    await launched.app.evaluate(() => Reflect.get(globalThis, 'finishPdfSave')())
+    expect(await exporting).toBe(true)
+    await expect(next).toBeEnabled()
+    await expect(active).toHaveAttribute('data-pv-page', browsing)
+    await expect(dialog.locator('.print-preview-zoom > .pv-page')).toHaveAttribute(
+      'data-pv-page',
+      browsing,
+    )
+    const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs')
+    const task = getDocument({ data: new Uint8Array(await readFile(join(dir, 'out.pdf'))) })
+    try {
+      const pdf = await task.promise
+      expect(pdf.numPages).toBe(12)
+      for (let i = 1; i <= 12; i++) {
+        const text = await (await pdf.getPage(i)).getTextContent()
+        expect(text.items.flatMap((item) => ('str' in item ? [item.str] : [])).join('')).toContain(
+          `Print sheet ${i}`,
+        )
+      }
+    } finally {
+      await task.destroy()
+    }
+    const stallImage = () =>
+      page.locator('.pagination-preview .pv-scroll').evaluate(async (root) => {
+        // Expose an unresolved image to the real print readiness listener.
+        const img = new Image()
+        const loaded = new Promise<void>((resolve) => {
+          img.onload = () => resolve()
+        })
+        img.className = 'stalled-print-fixture'
+        root.append(img)
+        img.src =
+          'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
+        await loaded
+        Object.defineProperty(img, 'complete', { value: false })
+      })
+    await stallImage()
+    const canceledExport = page.evaluate(() => (window as OutputWindow).__exportPdf())
+    await expect(active).toHaveCount(10)
+    await expect(dialog.locator('.modal-actions button').first()).toBeEnabled()
+    await page.keyboard.press('Escape')
+    expect(await canceledExport).toBe(false)
+    await page.locator('.stalled-print-fixture').evaluate((img) => {
+      img.remove()
+      img.dispatchEvent(new Event('error'))
+    })
+    await expect(dialog.locator('.print-preview-zoom > .pv-page')).toHaveAttribute(
+      'data-pv-page',
+      browsing,
+    )
+    for (const action of ['cancel', 'escape', 'backdrop']) {
+      if (action !== 'cancel') await open()
+      await stallImage()
+      await dialog.locator('.modal-actions button.primary').click()
+      await expect(active).toHaveCount(12)
+      await expect(dialog.locator('.modal-actions button.primary')).toBeDisabled()
+      const cancel = dialog.locator('.modal-actions button').first()
+      await expect(cancel).toBeEnabled()
+      if (action === 'cancel') await cancel.click()
+      else if (action === 'escape') await page.keyboard.press('Escape')
+      else
+        await page.locator('.modal-backdrop:has(.print-dialog)').click({ position: { x: 2, y: 2 } })
+      await expect(dialog).toHaveCount(0)
+      await expect(page.locator('.pagination-preview')).toHaveCount(0)
+    }
+    expect(await launched.app.evaluate(() => Reflect.get(globalThis, 'nativePrints'))).toBe(0)
+    await open()
+    await dialog.locator('.modal-actions button.primary').click()
+    await expect(dialog.locator('.modal-actions button').first()).toBeDisabled()
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeVisible()
+    expect(await launched.app.evaluate(() => Reflect.get(globalThis, 'nativePrints'))).toBe(1)
+    await launched.app.evaluate(() => Reflect.get(globalThis, 'finishNativePrint')())
+    await expect(dialog).toHaveCount(0)
+  } finally {
+    await closeAndSaveVideo(launched, 'docs-print-ownership')
+    await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
   }
 })
 
@@ -252,7 +465,7 @@ test('full document output includes offscreen pages and unsaved edits in the pag
     )
     await page.keyboard.press('Escape')
     await expect(previewPages).toHaveCount(0)
-    await checkRepeatedPrint(launched.app, page, labels.length)
+    await checkRepeatedPrint(launched.app, page, labels.length, labels)
     expect(
       await page.evaluate(() => (window as OutputWindow).__aidocs.editor.commands.undo()),
     ).toBe(true)

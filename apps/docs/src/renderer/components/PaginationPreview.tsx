@@ -73,8 +73,8 @@ import { pageMargins } from '../page-margins'
 import { cssFontFamily, FOOTNOTE_SEPARATOR_H } from '../line-metrics'
 import { hasLineNumbering, syncPreviewLineNumbers } from '../editor/line-numbers'
 import { waitForMeasurementResources } from '../editor/model-measure-presentation'
-import type { RenderPrintGroup } from '../file-actions'
-import { PDF_PRINT_GROUP_PAGES } from '../print-capture'
+import type { RenderPrintPages } from '../file-actions'
+import { activePrintCapture, PDF_PRINT_GROUP_PAGES } from '../print-capture'
 import type { CapturedOutputBody } from '../editor/model-viewport-session'
 import type { EditorView } from '@tiptap/pm/view'
 import {
@@ -512,8 +512,10 @@ export interface CloneChild {
   /** CSS margins (layout px): spacer heights must exclude them to keep flow positions exact */
   mt: number
   mb: number
-  /** zero-height marker (hidden bookmarks etc.): always kept, never worth pruning */
+  /** Zero-height carriers can paint outside their box or own an anchor. */
   zero: boolean
+  /** Empty OOXML range end without an anchor or any flow contribution. */
+  emptyRangeEnd?: boolean
 }
 
 /**
@@ -539,20 +541,21 @@ export function shouldPruneClones(pages: number, blocks: number, elements: numbe
   return pages * blocks >= CLONE_PRUNE_BUDGET || pages * elements >= CLONE_PRUNE_ELEMENT_BUDGET
 }
 
+const printCloneOmissions =
+  'tr.page-gap, tr.page-repeat-header, span.img-resize-handle[data-resize-handle][aria-hidden="true"]:empty'
+
 /**
  * Canvas block → clone HTML. Phantom table rows (page-gap / repeated-header
  * widgets) are removed and rowspans restored to their source values
  * (data-base-rowspan): the canvas grows rowspans to bridge the phantom rows,
  * but the clone hides/drops them, so the grown spans would swallow real rows.
  */
-function cloneBlockHtml(el: HTMLElement): string {
-  if (!el.querySelector('tr.page-gap, tr.page-repeat-header, [data-base-rowspan]')) {
+export function cloneBlockHtml(el: HTMLElement): string {
+  if (!el.querySelector(`${printCloneOmissions}, [data-base-rowspan]`)) {
     return el.outerHTML
   }
   const tmp = el.cloneNode(true) as HTMLElement
-  for (const tr of Array.from(tmp.querySelectorAll('tr.page-gap, tr.page-repeat-header'))) {
-    tr.remove()
-  }
+  for (const decoration of tmp.querySelectorAll(printCloneOmissions)) decoration.remove()
   for (const td of Array.from(tmp.querySelectorAll('[data-base-rowspan]'))) {
     td.setAttribute('rowspan', td.getAttribute('data-base-rowspan')!)
   }
@@ -567,7 +570,8 @@ export function prunedCloneHtml(kids: CloneChild[], from: number, to: number): s
   let lastKept: CloneChild | null = null
   let pruned = false
   for (const c of kids) {
-    if (!c.zero && (c.vBottom <= lo || c.vTop >= hi)) {
+    const outside = c.vBottom <= lo || c.vTop >= hi
+    if (!c.zero && outside) {
       pruned = true
       continue
     }
@@ -582,7 +586,9 @@ export function prunedCloneHtml(kids: CloneChild[], from: number, to: number): s
       )
       pruned = false
     }
-    parts.push(c.html)
+    // Keep the spacer boundaries even for omitted ends. Blink rounds each
+    // spacer's height independently, so merging several can shift later text.
+    if (!(c.emptyRangeEnd && outside)) parts.push(c.html)
     // zero-height markers anchor positions too: skipping them here made every
     // following marker's spacer re-span the full distance from the last real
     // block, inflating the clone flow (blank pages past the drift)
@@ -940,8 +946,8 @@ interface PreviewProps {
   /** Source document for pending and deleted section-boundary ownership. */
   documentView: EditorView
   captureOutputBody?: (signal: AbortSignal) => Promise<CapturedOutputBody>
-  backgroundExport?: boolean
-  onReady: (mountGroup?: RenderPrintGroup) => void
+  backgroundOutput?: boolean
+  onReady: (count: number, renderPages?: RenderPrintPages) => void
   onError: (error: unknown) => void
   /** Canvas geometry (final section): clone width, single-section fallbacks */
   section: SectionSettings
@@ -1038,7 +1044,7 @@ export function PaginationPreview(props: PreviewProps) {
     anchorBlocks,
     revisionBalloons,
     balloonKinds,
-  } = initial.current.captureOutputBody || initial.current.backgroundExport
+  } = initial.current.captureOutputBody || initial.current.backgroundOutput
     ? initial.current
     : props
   const { onExportPdf, onClose, suppressEscape, onReady, onError } = props
@@ -1056,7 +1062,7 @@ export function PaginationPreview(props: PreviewProps) {
   const [html, setHtml] = useState('')
   /** non-null = pruned-clone mode (large documents): per-page windows instead of full clones */
   const [cloneKids, setCloneKids] = useState<CloneChild[] | null>(null)
-  const [printGroup, setPrintGroup] = useState<{ from: number; to: number } | null>(null)
+  const [mountedPages, setMountedPages] = useState<ReadonlySet<number>>(() => new Set())
   const scrollRef = useRef<HTMLDivElement>(null)
   const captureSignal = useRef<AbortSignal | null>(null)
   const [cellPageBoxes, setCellPageBoxes] = useState<CellPageBox[]>([])
@@ -1503,6 +1509,20 @@ export function PaginationPreview(props: PreviewProps) {
       setCellPageBoxes(collectCellPageBoxes(pm))
       if (shouldPruneClones(computed.length, kidEls.length, pm.getElementsByTagName('*').length)) {
         const metas: CloneChild[] = []
+        // These body-level OOXML range ends are empty passthrough nodes. A
+        // bookmark destination lives on the start, not on its matching end.
+        const rangeEnds = new Set<Node>()
+        view.state.doc.forEach((node, pos) => {
+          if (
+            node.type.name === 'docProtected' &&
+            node.attrs.invisibleMarker &&
+            (node.attrs.label === 'w:bookmarkEnd' || node.attrs.label === 'w:permEnd')
+          ) {
+            const el = view.nodeDOM(pos)
+            if (el instanceof HTMLElement && el.matches('.doc-protected-invisible:empty:not([id])'))
+              rangeEnds.add(el)
+          }
+        })
         let gapAccum = 0
         for (const el of kidEls) {
           const rect = el.getBoundingClientRect()
@@ -1530,6 +1550,11 @@ export function PaginationPreview(props: PreviewProps) {
             mt: parseFloat(cs.marginTop) || 0,
             mb: parseFloat(cs.marginBottom) || 0,
             zero: rect.height <= 0,
+            emptyRangeEnd:
+              rect.height === 0 &&
+              cs.marginTop === '0px' &&
+              cs.marginBottom === '0px' &&
+              rangeEnds.has(el),
           })
         }
         setCloneKids(metas)
@@ -1572,28 +1597,31 @@ export function PaginationPreview(props: PreviewProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // The native print dialog and interactive preview need every sheet available.
+  // The manual preview keeps its full scrollable stack.
   // Continuous line numbering also reads preceding sheets before drawing labels.
   const grouped =
-    initial.current.backgroundExport &&
+    initial.current.backgroundOutput &&
     slices.length > PDF_PRINT_GROUP_PAGES &&
     !hasLineNumbering(secs)
-  const mountGroup = useCallback<RenderPrintGroup>(async (from, to, jobSignal) => {
+  const renderPages = useCallback<RenderPrintPages>(async (indices, jobSignal, capture) => {
     // The first group can be requested by the App's preview-ready effect.
     await Promise.resolve()
     const root = scrollRef.current
     if (!root || !captureSignal.current) throw new Error('Pagination preview is closed')
     const signal = AbortSignal.any([captureSignal.current, jobSignal])
     signal.throwIfAborted()
-    flushSync(() => setPrintGroup({ from, to }))
-    const first = root.children[from]
+    // A navigation effect can already be queued when a print or export starts.
+    if (activePrintCapture() !== capture)
+      throw new DOMException('Print source is busy', 'AbortError')
+    flushSync(() => setMountedPages(new Set(indices)))
+    const first = root.children[indices[0]]
     if (first)
       root.scrollTop += first.getBoundingClientRect().top - root.getBoundingClientRect().top
     await waitForMeasurementResources(root, signal, 'print')
   }, [])
   useEffect(() => {
-    if (slices.length) onReady(grouped ? mountGroup : undefined)
-  }, [slices, grouped, mountGroup, onReady])
+    if (slices.length) onReady(slices.length, grouped ? renderPages : undefined)
+  }, [slices, grouped, renderPages, onReady])
 
   useEffect(() => {
     // stopPropagation cannot shield this window-level listener from the print
@@ -1714,7 +1742,7 @@ export function PaginationPreview(props: PreviewProps) {
         {slices.map((slice, i) => {
           const s = settingsOf(slice)
           const pageBox = sectionPageBox(s)
-          if (grouped && (!printGroup || i < printGroup.from || i > printGroup.to))
+          if (grouped && !mountedPages.has(i))
             return (
               <div
                 key={i}
