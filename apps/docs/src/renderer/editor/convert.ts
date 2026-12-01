@@ -2408,7 +2408,7 @@ function runMarks(run: Run): PmMark[] {
         name: run.refField,
         instr: run.refInstr ?? null,
         dirty: run.fldDirty === true,
-        ...(run.fieldResultGroup && { resultGroup: run.fieldResultGroup }),
+        resultGroup: run.fieldResultGroup ?? null,
       },
     })
   if (run.sym) marks.push({ type: 'docSym', attrs: { font: run.sym.font, char: run.sym.char } })
@@ -2428,7 +2428,7 @@ function runMarks(run: Run): PmMark[] {
       attrs: {
         instr: run.instrField,
         beginXml: run.fldBeginXml ?? null,
-        ...(run.fieldResultGroup && { resultGroup: run.fieldResultGroup }),
+        resultGroup: run.fieldResultGroup ?? null,
         dirty: run.fldDirty === true,
         fieldId,
         fieldPart: run.zoteroFieldPart ?? null,

@@ -19,6 +19,52 @@ const control = (id: number, contents: string) =>
   `<w:sdt><w:sdtPr><w:id w:val="${id}"/><w:richText/></w:sdtPr><w:sdtContent>${contents}</w:sdtContent></w:sdt>`
 const delimiter = (kind: string) => `<w:r><w:fldChar w:fldCharType="${kind}"/></w:r>`
 
+it.each(['PAGEREF Anchor', 'REF Anchor', 'controlled result'])(
+  'keeps the original table bytes for an untouched %s and writes an actual field edit',
+  async (kind) => {
+    const marked =
+      '<w:bookmarkStart w:id="11" w:name="Inside"/>' + text('123') + '<w:bookmarkEnd w:id="11"/>'
+    const field =
+      delimiter('begin') +
+      '<w:r><w:instrText>' +
+      (kind === 'controlled result' ? 'DATE' : kind) +
+      '</w:instrText></w:r>' +
+      delimiter('separate') +
+      (kind === 'controlled result' ? control(9, marked) : marked) +
+      delimiter('end')
+    const table =
+      '<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:p>' +
+      (kind === 'controlled result' ? control(8, field) : field) +
+      '</w:p></w:tc></w:tr></w:tbl>'
+    const parsed = await parseDocx(
+      await buildDocx({ bodyXml: '<w:p>' + text('Label') + '</w:p>' + table }),
+    )
+    const editor = new Editor({
+      extensions: editorExtensions,
+      content: blocksToPmDoc(parsed.blocks) as never,
+    })
+    try {
+      editor.view.dispatch(editor.state.tr.insertText('X', 1))
+      const savePlan = () => pmDocToSavePlan(editor.getJSON() as PmNode, parsed.blocks).saveBlocks
+      expect(savePlan()[1]).toEqual({ kind: 'original', docxIndex: 1 })
+      let caret = -1
+      editor.state.doc.descendants((node, pos) => {
+        if (node.text === '123') caret = pos + 1
+      })
+      expect(caret).toBeGreaterThan(0)
+      editor.view.dispatch(editor.state.tr.insertText('Y', caret))
+      const changed = savePlan()[1]
+      expect(changed.kind).toBe('xml')
+      if (changed.kind === 'xml') {
+        expect(changed.xml).toContain('1Y23')
+        if (kind === 'controlled result') expect(changed.xml.match(/<w:sdt>/g)).toHaveLength(2)
+      }
+    } finally {
+      editor.destroy()
+    }
+  },
+)
+
 it('keeps checkbox state and tracked deletions in complex cached results', async () => {
   const w14 = 'http://schemas.microsoft.com/office/word/2010/wordml'
   const checkbox =
