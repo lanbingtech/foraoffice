@@ -189,7 +189,7 @@ import {
   readLazyMedia,
   registerLazyMediaProtocol,
 } from './lazy-media'
-import { inlineLazyMediaInHtml } from './lazy-media-inline'
+import { writeStandaloneHtml } from './lazy-media-inline'
 import {
   commitDocPasswordSave,
   currentDocPasswordIntentRevision,
@@ -2762,10 +2762,7 @@ export function registerDocsIpc(): void {
         allowPdfWrite(event.sender.id, filePath)
       }
       try {
-        await atomicWriteFile(
-          filePath,
-          Buffer.from(await inlineLazyMediaInHtml(html, readLazyMedia), 'utf8'),
-        )
+        await writeStandaloneHtml(filePath, html, readLazyMedia)
         openGeneratedFile(filePath)
         return { ok: true, path: filePath }
       } catch (err) {
