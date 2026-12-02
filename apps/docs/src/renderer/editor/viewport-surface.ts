@@ -9,9 +9,9 @@ import { keydownHandler } from '@tiptap/pm/keymap'
 import {
   AllSelection,
   EditorState,
+  Selection,
   TextSelection,
   type Command,
-  type Selection,
   type Transaction,
 } from '@tiptap/pm/state'
 import { Mapping, StepMap } from '@tiptap/pm/transform'
@@ -20,6 +20,7 @@ import { sourceCompositionKey } from './source-composition'
 import { mountDocumentPresentation, type DocumentPresentation } from './document-presentation'
 import { projectViewportDecorations } from './viewport-decorations'
 import {
+  clippedTextSelection,
   createViewportEditing,
   projectViewportFollowUps,
   projectViewportTransaction,
@@ -45,6 +46,8 @@ export interface ViewportRangeRequest {
   reason: 'layout' | 'geometry' | 'selection' | 'transaction' | 'source' | 'navigation'
   revision: number
   selection: Selection
+  /** A keyboard move must continue accepting input at its destination. */
+  focus?: boolean
   /** A UI navigation target can differ from the owner's selection. */
   target?: { from: number; to: number; align: 'node' | 'caret' }
   transaction?: Transaction
@@ -57,6 +60,7 @@ export interface ViewportSurfaceOptions {
   /** Dispatch synchronously. Return the applied chain when the owner appends steps. */
   dispatch(transaction: Transaction): readonly Transaction[] | void
   requestRange(request: ViewportRangeRequest): void
+  documentBoundary?(edge: 'start' | 'end', extend: boolean): number | 'handled' | undefined
   /** A newer request may supersede a frame that was deferred during composition. */
   isCurrent?(packet: ViewportPacket): boolean
   onPublished?(packet: ViewportPacket): void
@@ -72,6 +76,7 @@ export interface ViewportSurfaceOptions {
 
 export interface ViewportSurface {
   activate(): void
+  sourcePositionAt(point: { left: number; top: number }): number | undefined
   reconcile(transactions: readonly Transaction[]): void
   readonly view: EditorView | undefined
   publish(packet: ViewportPacket): 'applied' | 'deferred' | 'stale' | 'needs-range'
@@ -210,7 +215,7 @@ function localSelection(selection: Selection, editing: EditingViewport): Selecti
   if (selection instanceof AllSelection) return new AllSelection(editing.doc)
   const anchor = editing.toLocal(selection.anchor)
   const head = editing.toLocal(selection.head)
-  if (anchor === undefined || head === undefined) return
+  if (anchor === undefined || head === undefined) return clippedTextSelection(selection, editing)
   if (
     selection.ranges.some(
       ({ $from, $to }) =>
@@ -416,8 +421,14 @@ export function createViewportSurface(
 
   const decorations = (state: EditorState) => {
     const { editing, geometry, source } = current!
-    const formatted = options.decorations?.(source, editing)
-    return formatted?.length ? geometry.add(state.doc, [...formatted]) : geometry
+    const formatted = [...(options.decorations?.(source, editing) ?? [])]
+    const clipped = clippedTextSelection(source.selection, editing)
+    if (clipped && !clipped.empty) {
+      formatted.push(
+        Decoration.inline(clipped.from, clipped.to, { class: 'viewport-text-selection' }),
+      )
+    }
+    return formatted.length ? geometry.add(state.doc, formatted) : geometry
   }
 
   const showConfirmed = (
@@ -462,6 +473,52 @@ export function createViewportSurface(
     return true
   }
 
+  // A whole-selection edit can join blocks outside this page. Keep the existing
+  // input host on the actual caret paragraph until pagination places it again.
+  const continueAtCaret = (source: SourceState) => {
+    const mounted = current
+    if (!mounted || !view) return
+    const { state } = source
+    const { $head } = state.selection
+    const box = mounted.content.blocks.find((block) => !block.hidden)?.box
+    if ($head.depth && $head.parent.isTextblock && box) {
+      const block = { from: $head.before(1), to: $head.after(1), box }
+      const editing = createViewportEditing(state.doc, [
+        $head.depth === 1
+          ? block
+          : {
+              ...block,
+              tableCellText: {
+                position: $head.before(),
+                from: $head.start(),
+                to: $head.end(),
+              },
+            },
+      ])
+      const selection = editing && localSelection(state.selection, editing)
+      if (editing && selection) {
+        current = {
+          ...mounted,
+          source: state,
+          editing,
+          content: { canvas: mounted.content.canvas, blocks: [block] },
+          geometry: DecorationSet.empty,
+          naturalFlow: true,
+          parked: false,
+        }
+        view.updateState(
+          EditorState.create({ doc: editing.doc, selection, storedMarks: state.storedMarks }),
+        )
+      }
+    }
+    options.requestRange({
+      reason: 'selection',
+      revision: source.revision,
+      selection: state.selection,
+      focus: true,
+    })
+  }
+
   const commit = (source: SourceState, transaction: Transaction, projected: Transaction) => {
     const mounted = current
     const applied = options.dispatch(projected)
@@ -489,17 +546,25 @@ export function createViewportSurface(
     }
     if (
       transaction.docChanged &&
-      source.state.selection instanceof AllSelection &&
+      (source.state.selection instanceof AllSelection ||
+        clippedTextSelection(source.state.selection, mounted.editing)) &&
       mounted.editing.sourceRange.to - mounted.editing.sourceRange.from !==
         source.state.doc.content.size
     )
-      return request('geometry', confirmed)
+      return continueAtCaret(confirmed)
 
     if (!showConfirmed(mounted, confirmed, visible)) {
       // The owner has the edit. Keep the last measured window until a new
       // publication can place the resulting blocks rather than flowing them
       // at the canvas origin.
-      request('geometry', confirmed)
+      continueAtCaret(confirmed)
+    } else if (mounted.naturalFlow && transaction.docChanged) {
+      options.requestRange({
+        reason: 'selection',
+        revision: confirmed.revision,
+        selection: confirmed.state.selection,
+        focus: true,
+      })
     }
   }
 
@@ -525,6 +590,23 @@ export function createViewportSurface(
   }
 
   const adoptParkedCaret = (local: EditorView, event: MouseEvent): boolean => {
+    if (event.button === 0 && event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      const source = options.readSource()
+      const head = hitTest({ left: event.clientX, top: event.clientY })?.pos
+      if (
+        head === undefined ||
+        current?.editing.toLocal(source.state.selection.anchor) !== undefined
+      )
+        return false
+      event.preventDefault()
+      const selection = TextSelection.between(
+        source.state.selection.$anchor,
+        source.state.doc.resolve(head),
+      )
+      selectSourceText(selection)
+      local.focus()
+      return true
+    }
     if (
       !current?.parked ||
       event.button !== 0 ||
@@ -544,6 +626,14 @@ export function createViewportSurface(
           .setMeta('pointer', true),
       )
     return false
+  }
+
+  function selectSourceText(selection: Selection) {
+    const mounted = current
+    const source = options.readSource()
+    if (!mounted || !view || selection.$from.doc !== source.state.doc) return
+    options.dispatch(source.state.tr.setSelection(selection))
+    if (current === mounted && view) showConfirmed(mounted, options.readSource(), view.state.tr)
   }
 
   const selectAll = (_view: EditorView, event: KeyboardEvent): boolean => {
@@ -583,7 +673,10 @@ export function createViewportSurface(
       !mounted ||
       current !== mounted ||
       mounted.editing.source !== source.state.doc ||
-      !(editor.state.selection instanceof AllSelection) ||
+      !(
+        editor.state.selection instanceof AllSelection ||
+        clippedTextSelection(source.state.selection, mounted.editing)?.eq(editor.state.selection)
+      ) ||
       options.readSource().state !== source.state ||
       !editable()
     )
@@ -593,7 +686,7 @@ export function createViewportSurface(
     if (cut) transaction.setMeta('uiEvent', 'cut')
     options.dispatch(transaction)
     const updated = options.readSource()
-    if (updated.state.doc !== source.state.doc) request('geometry', updated)
+    if (updated.state.doc !== source.state.doc) continueAtCaret(updated)
   }
 
   const canRunHistory = () => !disposed && editable()
@@ -630,7 +723,10 @@ export function createViewportSurface(
           view.state.tr,
           accepted,
         )
-        if (visible) showConfirmed(mounted, updated, visible)
+        if (!visible || !showConfirmed(mounted, updated, visible)) {
+          continueAtCaret(updated)
+          return
+        }
       }
       // The caret can map to a mounted range that extends beyond the screen.
       request('selection', updated)
@@ -691,6 +787,56 @@ export function createViewportSurface(
     if (historyKeyDown(editor, event)) return true
     if (selectAll(editor, event)) return true
     const source = options.readSource()
+    const moveSelection = (selection: Selection) => {
+      selectSourceText(selection)
+      const updated = options.readSource()
+      if (selection.empty && current?.parked) {
+        continueAtCaret(updated)
+        return true
+      }
+      options.requestRange({
+        reason: 'selection',
+        revision: updated.revision,
+        selection: updated.state.selection,
+        focus: true,
+      })
+      return true
+    }
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      (event.key === 'Home' || event.key === 'End') &&
+      activeMap()
+    ) {
+      const position = options.documentBoundary?.(
+        event.key === 'End' ? 'end' : 'start',
+        event.shiftKey,
+      )
+      if (position === 'handled') return true
+      if (position === undefined) return false
+      const head = source.state.doc.resolve(position)
+      return moveSelection(
+        TextSelection.between(event.shiftKey ? source.state.selection.$anchor : head, head),
+      )
+    }
+    const clipped = current && clippedTextSelection(source.state.selection, current.editing)
+    if (
+      clipped &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+    ) {
+      const rtl = window.getComputedStyle(editor.dom).direction === 'rtl'
+      const forward = (event.key === 'ArrowRight') !== rtl
+      const boundary = forward ? source.state.selection.$to : source.state.selection.$from
+      return moveSelection(Selection.near(boundary, forward ? 1 : -1))
+    }
+    if (clipped && (event.key === 'Backspace' || event.key === 'Delete')) {
+      deleteDocumentSelection(editor, source, current)
+      return true
+    }
     const selectedAll = source.state.selection instanceof AllSelection
     const locallySelectedAll = editor.state.selection instanceof AllSelection
     if (
@@ -720,7 +866,8 @@ export function createViewportSurface(
     const source = options.readSource()
     const selectedAll = source.state.selection instanceof AllSelection
     const locallySelectedAll = editor.state.selection instanceof AllSelection
-    if (!selectedAll && !locallySelectedAll) return false
+    const clipped = current && clippedTextSelection(source.state.selection, current.editing)
+    if (!selectedAll && !locallySelectedAll && !clipped) return false
     event.preventDefault()
     const mounted = current
     if (selectedAll !== locallySelectedAll || mounted?.editing.source !== source.state.doc) {
@@ -998,6 +1145,7 @@ export function createViewportSurface(
   root.addEventListener('focusin', activate)
   return {
     activate,
+    sourcePositionAt: (point) => hitTest(point)?.pos,
     reconcile(transactions) {
       const mounted = current
       const confirmed = options.readSource()

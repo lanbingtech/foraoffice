@@ -75,6 +75,7 @@ function fixture(isEditable = true, plugins: Plugin[] = []) {
     editable: () => isEditable,
     dispatch,
     requestRange,
+    documentBoundary: (edge) => (edge === 'end' ? state.doc.content.size - 1 : 1),
     decorations: (_source, editing) => [
       Decoration.node(0, editing.doc.firstChild!.nodeSize, {
         class: 'formatted',
@@ -105,6 +106,44 @@ function placed(blocks: ViewportContent['blocks']): ViewportContent {
 }
 
 describe('model-backed editing surface', () => {
+  it('extends to the document end and deletes the entire selection beyond the mounted page', () => {
+    const { surface, read } = fixture()
+    surface.publish({
+      publication: 1,
+      revision: 0,
+      sequence: 1,
+      content: placed([{ from: 5, to: 10, box: box(30, 400) }]),
+    })
+    const view = surface.view!
+    view.dom.dispatchEvent(
+      new KeyboardEvent('keydown', { bubbles: true, key: 'End', ctrlKey: true, shiftKey: true }),
+    )
+    const selected = read().state
+    expect(selected.selection.anchor).toBe(7)
+    expect(selected.selection.head).toBe(selected.doc.content.size - 1)
+    const expected = selected.tr.deleteSelection().doc
+    view.dom.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Delete' }))
+    expect(read().state.doc.eq(expected)).toBe(true)
+  })
+
+  it('replaces a selection spanning pages when the visible end receives typed text', () => {
+    const { surface, read, dispatch } = fixture()
+    const original = read().state
+    dispatch(original.tr.setSelection(TextSelection.create(original.doc, 2, 8)))
+    surface.publish({
+      publication: 1,
+      revision: 0,
+      sequence: 1,
+      content: placed([{ from: 5, to: 10, box: box(30, 400) }]),
+    })
+    const expected = read().state.tr.insertText('替换').doc
+    const view = surface.view!
+    view.dispatch(view.state.tr.insertText('替换'))
+    expect(read().state.doc.eq(expected)).toBe(true)
+    const afterFirst = read().state.tr.insertText('B').doc
+    view.dispatch(view.state.tr.insertText('B'))
+    expect(read().state.doc.eq(afterFirst)).toBe(true)
+  })
   it('does not project fresh input from a retired layout before replacement', () => {
     const { surface, dispatch, requestRange } = fixture()
     const content = placed([{ from: 5, to: 10, box: box(33, 318) }])

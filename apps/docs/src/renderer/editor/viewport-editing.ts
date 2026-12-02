@@ -1,5 +1,11 @@
 import { Fragment, type Node as PmNode } from '@tiptap/pm/model'
-import { AllSelection, type EditorState, type Selection, type Transaction } from '@tiptap/pm/state'
+import {
+  AllSelection,
+  TextSelection,
+  type EditorState,
+  type Selection,
+  type Transaction,
+} from '@tiptap/pm/state'
 import {
   AddMarkStep,
   AddNodeMarkStep,
@@ -183,6 +189,22 @@ export function createViewportEditing(
 const contains = (range: ModelRange, position: number) =>
   Number.isInteger(position) && position >= range.from && position <= range.to
 
+/** Native selection in this page when the owner also selects text on another page. */
+export function clippedTextSelection(selection: Selection, viewport: EditingViewport) {
+  const { from, to } = viewport.sourceRange
+  if (
+    !(selection instanceof TextSelection) ||
+    selection.empty ||
+    (selection.from >= from && selection.to <= to) ||
+    selection.to < from ||
+    selection.from > to
+  )
+    return
+  const local = (pos: number) =>
+    viewport.doc.resolve(viewport.toLocal(Math.max(from, Math.min(to, pos)))!)
+  return TextSelection.between(local(selection.anchor), local(selection.head))
+}
+
 function affectedRange(step: Step, doc: PmNode): ModelRange | undefined {
   if (
     step instanceof ReplaceStep ||
@@ -225,6 +247,23 @@ export function projectViewportTransaction(
   if (!local.docChanged && !local.selectionSet && !local.storedMarksSet) return
 
   const selectedAll = authoritative.selection instanceof AllSelection
+  const clipped = clippedTextSelection(authoritative.selection, viewport)
+  if (local.docChanged && clipped) {
+    const step = local.steps[0]
+    if (
+      !initialSelection?.eq(clipped) ||
+      local.steps.length !== 1 ||
+      !(step instanceof ReplaceStep) ||
+      step.from !== clipped.from ||
+      step.to !== clipped.to ||
+      step.toJSON().structure === true
+    )
+      return
+    return finishViewportTransaction(
+      authoritative.tr.setTime(local.time).replaceSelection(step.slice),
+      local,
+    )
+  }
   const locallySelectedAll = initialSelection instanceof AllSelection
   if (local.docChanged && selectedAll !== locallySelectedAll) return
   if (local.docChanged && selectedAll) {

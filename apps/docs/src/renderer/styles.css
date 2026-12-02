@@ -3712,6 +3712,14 @@ th[data-rev-fmt] {
   background: var(--selection-soft, var(--hover));
 }
 
+/* The browser draws its selection in only one editable page at a time. */
+@media screen {
+  [data-model-viewport] .viewport-text-selection {
+    background-color: Highlight;
+    color: HighlightText;
+  }
+}
+
 /* Word's "Header -Section 2-" / "Same as Previous" tags hang off the strip edge while editing */
 .page-hf-tags {
   position: absolute;
