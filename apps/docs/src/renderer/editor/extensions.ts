@@ -1,4 +1,5 @@
 // Modified for ForaOffice from GenOffice v0.12.852.
+import { displayedCanvasScale } from '../canvas-scale'
 import { getOptionalDocsHost } from '../host/docs-host'
 import { ScriptFonts } from './script-fonts'
 import { BalancedSpacingExtension } from './balanced-spacing'
@@ -225,6 +226,7 @@ import {
   TextStyleMark,
   UnderlineMark,
 } from './marks'
+import { EmptyInlineSdt, InlineSdtMark } from './inline-sdt-extension'
 import { DocRedaction } from './redaction'
 import {
   DropCapExtension,
@@ -5856,7 +5858,7 @@ function inlinePictureResizePlugin(): Plugin {
 /** CSS zoom of the page canvas around el: client px divided by it are CSS px */
 function canvasZoomOf(el: Element): number {
   const zoomEl = el.closest('.doc-zoom') as HTMLElement | null
-  return zoomEl ? parseFloat(getComputedStyle(zoomEl).zoom || '1') || 1 : 1
+  return displayedCanvasScale(zoomEl)
 }
 
 /**
@@ -6205,7 +6207,7 @@ function imageResizePlugin(): Plugin {
             view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, boxPos)))
 
             const zoomEl = document.querySelector('.doc-zoom') as HTMLElement | null
-            const zoom = zoomEl ? parseFloat(getComputedStyle(zoomEl).zoom || '1') || 1 : 1
+            const zoom = displayedCanvasScale(zoomEl)
             const startRect = boxEl.getBoundingClientRect()
             const startW = isChart
               ? startRect.width / zoom
@@ -6298,7 +6300,7 @@ function imageResizePlugin(): Plugin {
 
           // CSS `zoom` scales client coordinates; divide it back out
           const zoomEl = document.querySelector('.doc-zoom') as HTMLElement | null
-          const zoom = zoomEl ? parseFloat(getComputedStyle(zoomEl).zoom || '1') || 1 : 1
+          const zoom = displayedCanvasScale(zoomEl)
           // Layout-box measurements: getBoundingClientRect would include the
           // rotation/flip transform, swapping width/height for 90°-rotated images
           const selectedNode = view.state.doc.nodeAt(pos)
@@ -6882,7 +6884,7 @@ function floatingObjectDragPlugin(): Plugin {
           if (isPictureBox && boxes.length > 1) return true
 
           const zoomEl = document.querySelector('.doc-zoom') as HTMLElement | null
-          const zoom = zoomEl ? parseFloat(getComputedStyle(zoomEl).zoom || '1') || 1 : 1
+          const zoom = displayedCanvasScale(zoomEl)
           const startX = event.clientX
           const startY = event.clientY
           // Start position of the picture in its offset space (px). When the
@@ -7325,6 +7327,8 @@ export const textboxSubExtensions = [
   InstrFieldMark,
   SymMark,
   CtrlCheckboxMark,
+  InlineSdtMark,
+  EmptyInlineSdt,
   CheckboxToggleExtension,
   DoubleClickWordExtension,
   TextStyleMark,
@@ -7423,6 +7427,8 @@ export const editorExtensions = [
   InstrFieldMark,
   SymMark,
   CtrlCheckboxMark,
+  InlineSdtMark,
+  EmptyInlineSdt,
   RprChangeMark,
   TextStyleMark,
   DocRedaction,

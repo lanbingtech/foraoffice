@@ -1062,9 +1062,15 @@ export function foldSectionStartSpaceBefore(blocks: BlockBox[], geoms: SectionGe
     const block = blocks[i]
     const prev = blocks[i - 1]
     const sec = block.section ?? 0
-    if (!block.el || sec === (prev.section ?? sec) || !geoms[sec]?.forceBreak) continue
+    if (
+      (!block.el && !block.sourceKind) ||
+      sec === (prev.section ?? sec) ||
+      !geoms[sec]?.forceBreak
+    )
+      continue
     const after = prev.spaceAfterPx ?? 0
-    const margin = block.marginBeforePx ?? (parseFloat(getComputedStyle(block.el).marginTop) || 0)
+    const margin =
+      block.marginBeforePx ?? (block.el ? parseFloat(getComputedStyle(block.el).marginTop) || 0 : 0)
     const sb = Math.min(margin, after)
     if (sb <= 0.5) continue
     prev.spaceAfterPx = after - sb

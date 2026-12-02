@@ -484,9 +484,15 @@ describe('field paragraph display model', () => {
     })
   })
 
-  it('TOC entry carries its hyperlink anchor for click-to-jump', async () => {
-    const doc = await parseDocx(await buildDocx({ bodyXml: TOC_ENTRY_PARAGRAPH }))
-    expect(doc.blocks[0].fieldDisplay?.anchor).toBe('_Toc1')
+  it.each([
+    ['"ChapterOne"', 'ChapterOne'],
+    ["'_TocA&amp;B'", '_TocA&B'],
+    ['"_TocO\'Brien"', "_TocO'Brien"],
+    ["'_TocA\"B'", '_TocA"B'],
+  ])('reads the bookmark named by the TOC hyperlink %s', async (attribute, name) => {
+    const bodyXml = TOC_ENTRY_PARAGRAPH.replace('w:anchor="_Toc1"', 'w:anchor=' + attribute)
+    const doc = await parseDocx(await buildDocx({ bodyXml }))
+    expect(doc.blocks[0].fieldDisplay?.anchor).toBe(name)
   })
 
   it('page number follows the LAST tab; a leading outline number becomes the num cell', async () => {

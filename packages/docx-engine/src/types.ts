@@ -189,6 +189,9 @@ export interface Run {
   refInstr?: string
   /** Generic inline field (DATE/TIME/NUMPAGES/FILENAME etc.): full instruction text; run text is the cached result */
   instrField?: string
+  /** Identifies the field enclosing these editable cached-result runs. outerDepth
+   * counts content controls outside the field, with the remaining ones inside. */
+  fieldResultGroup?: { id: number; outerDepth: number }
   /** Logical Zotero field shared by all cached-result runs, including runs in adjacent paragraphs. */
   zoteroFieldId?: number
   /** Position of this run inside a Zotero field that may span several paragraphs. */
@@ -201,6 +204,11 @@ export interface Run {
   /** w:sdtPr of a content-control checkbox (w14:checkbox) wrapping this run; the run text is the
    * box glyph, and write-back sets w14:checked from it */
   sdtCheckboxXml?: string
+  /** Inline controls enclosing this run, outermost first. The occurrence distinguishes
+   * adjacent controls with identical properties (including controls without w:id). */
+  inlineSdt?: Array<{ occurrence: number; openXml: string; closeXml: string }>
+  /** An inline control with no representable run content. */
+  emptySdtXml?: string
   /**
    * Run-level formatting revision (w:rPrChange): records the review info, the modeled
    * subset of the pre-revision formatting (drives the on-screen reject preview) and the
@@ -1236,6 +1244,8 @@ export interface FieldDisplay {
   level?: number
   /** bookmark anchor of the tocLine hyperlink (_Toc...), for click-to-jump */
   anchor?: string
+  /** Bookmark of a TOC page-number field whose entry has no hyperlink. */
+  pageRef?: string
   /** tocLine whose whole result is a tracked deletion (left/right hold the deleted text) */
   deleted?: boolean
   /** the deleted tocLine's paragraph mark is deleted too: Word's markup view shows no line at all */

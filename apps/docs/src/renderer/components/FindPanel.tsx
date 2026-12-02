@@ -411,10 +411,9 @@ export function FindPanel({
     if (target === 'page' || target === 'section') {
       if (!lay) return setGotoMiss(true)
       positions = target === 'page' ? pagePositions(view, lay) : sectionPositions(view, lay)
-      const bi = blockIndexAtPos(view, lay, caret)
       current =
-        target === 'page'
-          ? pageOfBlock(lay, Math.max(bi, 0)) - 1
+        target === 'page' && lay.pageStarts?.document !== view.state.doc
+          ? pageOfBlock(lay, Math.max(blockIndexAtPos(view, lay, caret), 0)) - 1
           : Math.max(0, lastAtOrBefore(positions, caret))
     } else if (target === 'line') {
       if (!lay) return setGotoMiss(true)

@@ -17,10 +17,14 @@ import {
   lineAtOffset,
   lineIndexAtPos,
   listGoToItems,
+  physicalPagePositions,
+  pagePositions,
+  sectionPositions,
   resolveGoToIndex,
   visiblePageStartBlocks,
   type PageLayout,
 } from '../src/renderer/editor/goto'
+import { setPageGaps } from '../src/renderer/editor/pagination-gaps'
 import type { EditorView } from '@tiptap/pm/view'
 import { findMatches } from '../src/renderer/components/FindPanel'
 
@@ -350,6 +354,69 @@ describe('go to', () => {
       { start: 200, end: 400, section: 0 },
     ]
     expect(visiblePageStartBlocks(layoutOf({ blocks, slices, sections: [] }))).toEqual([0, 2])
+  })
+
+  it('keeps physical page numbers across split paragraphs, tables and unavailable targets', () => {
+    const row = {
+      type: 'docTableRow',
+      content: [{ type: 'docTableCell', content: [para('cell')] }],
+    }
+    const editor = createEditor([para('paragraph'), { type: 'docTable', content: [row, row] }])
+    const doc = editor.state.doc
+    const tablePos = doc.child(0).nodeSize
+    const secondRow = tablePos + 1 + doc.child(1).child(0).nodeSize
+    const metrics = { marginTop: 20, marginBottom: 20, marginLeft: 20, marginRight: 20 }
+    const positionsByCut = setPageGaps(editor.view, [
+      { page: 1, pos: 4, kind: 'inline', metrics },
+      { page: 3, el: editor.view.nodeDOM(tablePos) as HTMLElement, metrics },
+      { page: 4, pos: secondRow, kind: 'table', metrics },
+      { page: 5, pos: secondRow + 4, kind: 'cell', metrics },
+    ])
+    const slices = [
+      [0, 20],
+      [20, 40],
+      [40, 40],
+      [40, 60],
+      [60, 80],
+      [80, 100],
+      [100, 120],
+    ].map(([start, end]) => ({ start, end, section: 0 }))
+    const positions = physicalPagePositions(slices, positionsByCut)
+    const layout = layoutOf({
+      blocks: [{ top: 0, height: 20, el: editor.view.dom.firstElementChild as HTMLElement }],
+      sections: [],
+      slices,
+    })
+    layout.pageStarts = { document: doc, positions }
+    expect(pagePositions(editor.view, layout)).toEqual([
+      0,
+      4,
+      null,
+      tablePos,
+      secondRow,
+      secondRow + 4,
+      null,
+    ])
+    editor.view.dispatch(editor.state.tr.insertText('changed', 1))
+    expect(pagePositions(editor.view, layout)).toEqual([1])
+  })
+
+  it('navigates detached section starts only for the accepted document revision', () => {
+    const editor = createEditor([para('first'), para('second')])
+    const doc = editor.state.doc
+    const second = doc.child(0).nodeSize
+    const layout = layoutOf({
+      blocks: [
+        { top: 0, height: 20, section: 0, sourcePos: 0 },
+        { top: 20, height: 20, section: 1, sourcePos: second },
+      ],
+      slices: [],
+      sections: [{ firstBlockIndex: 0 }, { firstBlockIndex: 5 }],
+    })
+    layout.pageStarts = { document: doc, positions: [0] }
+    expect(sectionPositions(editor.view, layout)).toEqual([0, second])
+    editor.view.dispatch(editor.state.tr.insertText('edit', 1))
+    expect(sectionPositions(editor.view, layout)).toEqual([null, null])
   })
 
   it('resolves the caret line inside its block, not the block start', () => {

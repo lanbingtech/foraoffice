@@ -7,6 +7,7 @@
 import type { Node as PmNode } from '@tiptap/pm/model'
 import type { EditorView } from '@tiptap/pm/view'
 import { BlockIndex } from '../pagination-index'
+import { sliceStartsVisiblePage } from '../pagination-slices'
 import type { FlowCarry, PageCut } from '../pagination-cuts'
 import type {
   BlockBox,
@@ -45,6 +46,8 @@ export interface GoToItem {
 }
 
 export interface PageLayout {
+  /** Physical page leads published by the pass that measured this model revision. */
+  pageStarts?: { document: PmNode; positions: Array<number | null> }
   blocks: BlockBox[]
   slices: PageSlice[]
   sections: Array<{ firstBlockIndex: number }>
@@ -148,11 +151,29 @@ export function pageOfBlock(layout: PageLayout, blockIndex: number): number {
 }
 
 export function pagePositions(view: EditorView, layout: PageLayout): Array<number | null> {
+  if (layout.pageStarts?.document === view.state.doc) return layout.pageStarts.positions
   return visiblePageStartBlocks(layout).map((i) => blockPos(view, layout.blocks[i]))
 }
 
+export function physicalPagePositions(
+  slices: readonly PageSlice[],
+  positionsByCut: ReadonlyMap<number, number>,
+): Array<number | null> {
+  const positions: Array<number | null> = []
+  slices.forEach((slice, i) => {
+    if (!sliceStartsVisiblePage(slice, slices[i - 1])) return
+    const start = i === 0 ? 0 : positionsByCut.get(i)
+    positions.push(slice.end === slice.start ? null : (start ?? null))
+  })
+  return positions
+}
+
 export function sectionPositions(view: EditorView, layout: PageLayout): Array<number | null> {
-  return layout.sections.map((s) => {
+  return layout.sections.map((s, index) => {
+    if (layout.pageStarts?.document === view.state.doc) {
+      const retained = layout.blocks.find((b) => b.section === index && b.sourcePos !== undefined)
+      if (retained) return retained.sourcePos!
+    }
     const block =
       layout.blocks.find((b) => b.docxIndex === s.firstBlockIndex) ??
       layout.blocks[Math.min(s.firstBlockIndex, layout.blocks.length - 1)]

@@ -1,0 +1,184 @@
+import type { Node as PmNode } from '@tiptap/pm/model'
+import { measureModelFlow, type ModelFlowSource } from './pagination-model'
+import type { BlockBox } from './pagination-types'
+
+type Geometry = Awaited<ReturnType<typeof measureModelFlow>>
+
+/** Unfilled, unsliced natural geometry. Valid only while the same paper,
+ * typography and document-wide presentation settings remain in effect. */
+export interface ModelLayoutSeed {
+  document: PmNode
+  flow: Geometry
+  /** All row fills were measured on independent tables with translated neighbors. */
+  independentTableFills?: true
+}
+
+/** Pagination inputs contain scalar values, arrays and plain records. */
+export function sameLayoutValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+  } else if (
+    Object.prototype.toString.call(a) !== '[object Object]' ||
+    Object.prototype.toString.call(b) !== '[object Object]'
+  )
+    return false
+  const left = a as Record<string, unknown>,
+    right = b as Record<string, unknown>
+  const keys = Object.keys(left)
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => Object.hasOwn(right, key) && sameLayoutValue(left[key], right[key]))
+  )
+}
+
+function textOnly(node: PmNode) {
+  let plain = true
+  node.forEach((child) => {
+    if (!child.isText) plain = false
+  })
+  return plain
+}
+
+function independent(block: BlockBox) {
+  return (
+    block.domHeight !== undefined &&
+    !block.measureSpan &&
+    !block.floated &&
+    !block.floatTable &&
+    block.floatBottom === undefined &&
+    block.pageRelVyPx === undefined
+  )
+}
+
+const near = (a: number, b: number) => Math.abs(a - b) < 0.015
+
+/** Remeasure one edited paragraph with two complete neighboring blocks per
+ * side. The outer neighbors supply natural margins for the inner witnesses.
+ * An unchanged post-edit witness must move by exactly the paragraph's delta. */
+export async function remeasureModelParagraph(source: ModelFlowSource, seed: ModelLayoutSeed) {
+  const { doc } = source
+  const old = seed.document
+  if (doc.childCount !== old.childCount || source.hasVertical || source.rowFills?.size) return
+  const start = old.content.findDiffStart(doc.content)
+  if (start === null) return undefined
+  const index = old.resolve(start).index(0)
+  const before = old.maybeChild(index)
+  const after = doc.maybeChild(index)
+  if (
+    !before ||
+    !after ||
+    !['docParagraph', 'paragraph'].includes(before.type.name) ||
+    !before.sameMarkup(after) ||
+    !textOnly(before) ||
+    !textOnly(after)
+  )
+    return
+  const pos = old.resolve(start).posAtIndex(index, 0)
+  const tail = old.content.findDiffEnd(doc.content)
+  if (!tail || tail.a > pos + before.nodeSize || tail.b > pos + after.nodeSize) return
+  const first = Math.max(0, index - 2)
+  const end = Math.min(doc.childCount, index + 3)
+  const root = doc.resolve(0)
+  const from = root.posAtIndex(first, 0)
+  const to = root.posAtIndex(end, 0)
+  const sizeDelta = after.nodeSize - before.nodeSize
+  const prevWindow = seed.flow.blocks.filter(
+    (b) => b.sourcePos !== undefined && b.sourcePos >= from && b.sourcePos < to - sizeDelta,
+  )
+  if (
+    prevWindow.length !== end - first ||
+    prevWindow.some((b) => !independent(b)) ||
+    seed.flow.floats.some((f) => f.sourcePos >= from && f.sourcePos < to - sizeDelta)
+  )
+    return
+  const sample = await measureModelFlow({
+    ...source,
+    doc: doc.cut(from, to),
+    window: {
+      render: (a, b) => source.window.render(first + a, first + b),
+      destroy: () => source.window.destroy(),
+    },
+  })
+  const measured = sample.blocks
+  if (
+    measured.length !== prevWindow.length ||
+    sample.floats.length ||
+    measured.some((b) => !independent(b))
+  )
+    return
+  const local = index - first
+  const original = prevWindow[local]
+  const edited = measured[local]
+  if (
+    !edited.paragraphLines ||
+    edited.sourcePos !== pos ||
+    original.sourcePos !== pos ||
+    original.sourceKind !== 'body' ||
+    edited.widthPx !== original.widthPx
+  )
+    return
+  const dy = edited.domHeight! - original.domHeight!
+  const offset = first === 0 ? 0 : prevWindow[local - 1].top - measured[local - 1].top
+  if (!near(edited.top + offset, original.top) || !near(edited.height - original.height, dy)) return
+  for (let i = Math.max(0, local - 1); i <= Math.min(measured.length - 1, local + 1); i++) {
+    if (i === local) continue
+    const previous = prevWindow[i],
+      next = measured[i]
+    if (
+      next.sourcePos !== previous.sourcePos! + (i > local ? sizeDelta : 0) ||
+      !near(next.domHeight!, previous.domHeight!) ||
+      previous.widthPx !== next.widthPx ||
+      previous.fixedWidthPx !== next.fixedWidthPx ||
+      !near(next.top + offset, previous.top + (i > local ? dy : 0))
+    )
+      return
+  }
+  let oldHeight = 0
+  let totalHeight = 0
+  const blocks: BlockBox[] = []
+  for (const b of seed.flow.blocks) {
+    if (b.sourcePos === undefined || b.domHeight === undefined) return
+    const shifted = b.sourcePos > pos
+    const block =
+      b === original
+        ? { ...edited, top: original.top }
+        : shifted
+          ? {
+              ...b,
+              top: b.top + dy,
+              sourcePos: b.sourcePos + sizeDelta,
+              ...(b.floatBottom !== undefined && { floatBottom: b.floatBottom + dy }),
+            }
+          : b
+    oldHeight = Math.max(
+      oldHeight,
+      b.top + (b.leadFoldPx ?? 0) + (b.floatShiftPx ?? 0) + b.domHeight,
+    )
+    totalHeight = Math.max(
+      totalHeight,
+      block.top + (block.leadFoldPx ?? 0) + (block.floatShiftPx ?? 0) + block.domHeight!,
+    )
+    blocks.push(block)
+  }
+  if (!near(oldHeight, seed.flow.totalHeight)) return
+  const floats = seed.flow.floats.map((f) =>
+    f.sourcePos <= pos
+      ? f
+      : {
+          ...f,
+          sourcePos: f.sourcePos + sizeDelta,
+          anchorTop: f.anchorTop + dy,
+          top: f.top + (f.pinned ? 0 : dy),
+        },
+  )
+  // Solver inputs use block-local ink, including a lone line's top, bottom and
+  // replaced-element status. Changed run markup can also affect decorations.
+  const matching =
+    dy === 0 &&
+    before.childCount === after.childCount &&
+    before.content.content.every((run, i) => run.sameMarkup(after.child(i))) &&
+    sameLayoutValue(original, { ...edited, top: original.top })
+  return { flow: { ...seed.flow, blocks, floats, totalHeight }, pos, sizeDelta, matching }
+}

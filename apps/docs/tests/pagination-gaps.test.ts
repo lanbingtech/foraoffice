@@ -22,7 +22,7 @@ import {
   syncPageBorders,
   syncFloatShifts,
 } from '../src/renderer/editor/pagination-gaps'
-import { leadDropsSpaceBefore } from '../src/renderer/pagination-cuts'
+import { leadDropsSpaceBefore, type PageCut } from '../src/renderer/pagination-cuts'
 import { measureBlocks } from '../src/renderer/pagination-measure'
 import { createLineRectsCache, singleCutCell } from '../src/renderer/pagination'
 import { Editor } from '@tiptap/core'
@@ -40,6 +40,21 @@ const rowOf = (cells: number): HTMLTableRowElement => {
 }
 
 const m = { marginTop: 96, marginBottom: 96, marginLeft: 90, marginRight: 90 }
+
+it('keeps the closing and opening crop marks at their respective section margins', () => {
+  const el = makeGapEl(
+    {
+      ...m,
+      sectionMarginLeft: 120,
+      cropSides: { previousLeft: 48, previousRight: 90, nextRight: 60 },
+    },
+    'block',
+  )
+  expect(el.style.getPropertyValue('--crop-prev-left')).toBe('48px')
+  expect(el.style.getPropertyValue('--crop-prev-right')).toBe('90px')
+  expect(el.style.getPropertyValue('--gap-ml')).toBe('120px')
+  expect(el.style.getPropertyValue('--crop-next-right')).toBe('60px')
+})
 
 describe('gap ledger', () => {
   it('records the header push even when zero so a later page clears an earlier one', () => {
@@ -602,6 +617,30 @@ describe('page frames and sheets (differing-width documents, genoffice#246)', ()
     expect(pageFramesFromGaps(wrap, 1)).toEqual([{ top: 0, bottom: 1056, left: 0, width: 816 }])
   })
 
+  it('positions crop guides on each physical sheet, including the first and last', () => {
+    const wrap = wrapEl()
+    const cuts = [{ pageNo: 1 }, { pageNo: 2, gap: {} }, { pageNo: 3, gap: {} }] as PageCut[]
+    const marginsOf = ({ pageNo }: PageCut) => ({
+      left: pageNo === 2 ? 80 : 120,
+      right: pageNo === 2 ? 100 : 90,
+      top: 50 + pageNo,
+      bottom: 60 - pageNo,
+    })
+    syncPageSheets(wrap, 1, { left: 120, width: 816 }, cuts, marginsOf)
+    const sheets = [...wrap.querySelectorAll<HTMLElement>('.page-sheet')]
+    expect(
+      sheets.map((el) =>
+        ['left', 'right', 'top', 'bottom'].map((side) =>
+          el.style.getPropertyValue(`--crop-${side}`),
+        ),
+      ),
+    ).toEqual([
+      ['120px', '90px', '51px', '59px'],
+      ['80px', '100px', '52px', '58px'],
+      ['120px', '90px', '53px', '57px'],
+    ])
+  })
+
   it('paints one sheet per page and clears the layer when the paper is uniform again', () => {
     const wrap = wrapEl()
     syncPageSheets(wrap, 1, { left: 120, width: 816 })
@@ -1036,20 +1075,19 @@ describe('pageBorderStyleOf', () => {
 })
 
 describe('rowFillAttrs', () => {
-  it('measures the stored split extra against the rounded CSS height', () => {
-    expect(rowFillAttrs(310.4, 10.4)).toEqual({ style: 'height:310px', 'data-split-extra': '10.0' })
-    expect(rowFillAttrs(309.6, 9.6)).toEqual({ style: 'height:310px', 'data-split-extra': '10.0' })
-    expect(rowFillAttrs(310.4)).toEqual({ style: 'height:310px' })
-  })
-
-  // border-spacing 2px: the measured pitch is tr height + 2, so the tr gets the
-  // pitch less the gap and the extra is measured against the pitch it renders
-  it('takes the border-spacing gap out of a separate-borders row height', () => {
-    expect(rowFillAttrs(310.4, 10.4, 2)).toEqual({
-      style: 'height:308px',
-      'data-split-extra': '10.0',
-    })
-    expect(rowFillAttrs(310.4, 0, 2)).toEqual({ style: 'height:308px' })
+  it('preserves fractional targets and recovers the exact natural row pitch', () => {
+    for (const [target, natural, gap] of [
+      [310.4, 300, 0],
+      [309.6, 300, 0],
+      [125.430212, 114.5, 0],
+      [310.4, 300, 2],
+    ]) {
+      const attrs = rowFillAttrs(target, target - natural, gap)
+      const pitch = parseFloat(attrs.style.slice('height:'.length)) + gap
+      expect(Math.abs(pitch - target)).toBeLessThanOrEqual(1 / 128)
+      expect(pitch - Number(attrs['data-split-extra'])).toBeCloseTo(natural, 10)
+    }
+    expect(rowFillAttrs(310.4, 0, 2)).toEqual({ style: 'height:308.40625px' })
   })
 })
 
@@ -1072,9 +1110,9 @@ describe('page-break-lead margin drop', () => {
     join(dirname(fileURLToPath(import.meta.url)), '../src/renderer/styles.css'),
     'utf8',
   )
-  it('is display-only: the measuring pass still sees the declared space-before', () => {
+  it('preserves declared space-before in natural measurement and HTML export', () => {
     expect(css).toMatch(
-      /\.page-break-lead:not\(\.measuring-natural \*\)\s*\{\s*margin-top: 0 !important;/,
+      /\.page-break-lead:not\(\.measuring-natural \*, \.exporting-html \*\)\s*\{\s*margin-top: 0 !important;/,
     )
     expect(css).not.toMatch(/\n\.page-break-lead\s*\{/)
   })

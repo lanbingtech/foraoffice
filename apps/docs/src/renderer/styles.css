@@ -2863,6 +2863,14 @@ th[data-rev-fmt] {
   outline-offset: -2px;
 }
 
+.doc-fluid-slot {
+  display: contents;
+}
+.doc-scale-slot {
+  position: relative;
+  margin-inline: auto;
+}
+
 .doc-zoom {
   width: fit-content;
   margin: 0 auto;
@@ -2874,6 +2882,14 @@ th[data-rev-fmt] {
    scrollIntoView can shift it) offset to that page's band of the flow. */
 .doc-zoom.multipage {
   position: relative;
+}
+
+.doc-scale-slot > .doc-zoom {
+  position: absolute;
+  margin: 0;
+  top: 0;
+  left: 0;
+  transform-origin: top left;
 }
 
 .doc-zoom.multipage .doc-live {
@@ -3696,6 +3712,14 @@ th[data-rev-fmt] {
   background: var(--selection-soft, var(--hover));
 }
 
+/* The browser draws its selection in only one editable page at a time. */
+@media screen {
+  [data-model-viewport] .viewport-text-selection {
+    background-color: Highlight;
+    color: HighlightText;
+  }
+}
+
 /* Word's "Header -Section 2-" / "Same as Previous" tags hang off the strip edge while editing */
 .page-hf-tags {
   position: absolute;
@@ -3796,15 +3820,15 @@ th[data-rev-fmt] {
     1px var(--cm-up);
   background-position:
     /* previous page bottom corners: arms down and outward from the boundary */
-    calc(var(--gap-ml, 96px) - var(--cm-len)) var(--cm-y),
-    var(--gap-ml, 96px) var(--cm-y),
-    calc(100% - var(--gap-mr, 96px) + var(--cm-len)) var(--cm-y),
-    calc(100% - var(--gap-mr, 96px)) var(--cm-y),
+    calc(var(--crop-prev-left, var(--gap-ml, 96px)) - var(--cm-len)) var(--cm-y),
+    var(--crop-prev-left, var(--gap-ml, 96px)) var(--cm-y),
+    calc(100% - var(--crop-prev-right, var(--gap-mr, 96px)) + var(--cm-len)) var(--cm-y),
+    calc(100% - var(--crop-prev-right, var(--gap-mr, 96px))) var(--cm-y),
     /* next page top corners (the gap ends at its text boundary): arms up and outward */
     calc(var(--gap-ml, 96px) - var(--cm-len)) 100%,
     var(--gap-ml, 96px) 100%,
-    calc(100% - var(--gap-mr, 96px) + var(--cm-len)) 100%,
-    calc(100% - var(--gap-mr, 96px)) 100%;
+    calc(100% - var(--crop-next-right, var(--gap-mr, 96px)) + var(--cm-len)) 100%,
+    calc(100% - var(--crop-next-right, var(--gap-mr, 96px))) 100%;
 }
 
 .page-wrap:not(.paper-mixed)::before,
@@ -3829,22 +3853,22 @@ th[data-rev-fmt] {
   top: calc(var(--page-mt, 96px) - var(--cm-h));
   height: var(--cm-h);
   background-position:
-    calc(var(--page-ml, 96px) - var(--cm-len)) 100%,
-    var(--page-ml, 96px) 0,
-    calc(100% - var(--page-mr, 96px) + var(--cm-len)) 100%,
-    calc(100% - var(--page-mr, 96px)) 0;
+    calc(var(--crop-first-ml, var(--page-ml, 96px)) - var(--cm-len)) 100%,
+    var(--crop-first-ml, var(--page-ml, 96px)) 0,
+    calc(100% - var(--crop-first-mr, var(--page-mr, 96px)) + var(--cm-len)) 100%,
+    calc(100% - var(--crop-first-mr, var(--page-mr, 96px))) 0;
 }
 
 /* last page bottom corners: the box starts at the bottom text boundary */
 .page-wrap:not(.paper-mixed)::after {
-  --cm-h: min(var(--cm-len), var(--page-mb, 96px));
-  bottom: calc(var(--page-mb, 96px) - var(--cm-h));
+  --cm-h: min(var(--cm-len), var(--crop-last-mb, var(--page-mb, 96px)));
+  bottom: calc(var(--crop-last-mb, var(--page-mb, 96px)) - var(--cm-h));
   height: var(--cm-h);
   background-position:
-    calc(var(--page-ml, 96px) - var(--cm-len)) 0,
-    var(--page-ml, 96px) 0,
-    calc(100% - var(--page-mr, 96px) + var(--cm-len)) 0,
-    calc(100% - var(--page-mr, 96px)) 0;
+    calc(var(--crop-last-ml, var(--page-ml, 96px)) - var(--cm-len)) 0,
+    var(--crop-last-ml, var(--page-ml, 96px)) 0,
+    calc(100% - var(--crop-last-mr, var(--page-mr, 96px)) + var(--cm-len)) 0,
+    calc(100% - var(--crop-last-mr, var(--page-mr, 96px))) 0;
 }
 
 /* preview/export clones carry full ink (selector outranks the washout above) */
@@ -5468,7 +5492,7 @@ th[data-rev-fmt] {
    in the margin above the paragraph — as a border + 14px padding it pushed the
    page's content down 15px, where Word reserves nothing. A list item's ::before
    is its numbering marker, so list items carry the band on ::after */
-.doc-page .page-break-before {
+.doc-page:where(:not(.exporting-html)) .page-break-before {
   position: relative;
   margin-top: 14pt;
 }
@@ -5583,13 +5607,48 @@ th[data-rev-fmt] {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  z-index: -1;
 }
 
 .page-sheet {
   position: absolute;
+}
+
+.page-sheet::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
   background: var(--page-bg, var(--docs-paper));
   box-shadow: var(--docs-page-shadow);
+}
+
+/* In a mixed-width document the gap can span the widest canvas. Place the
+   guides on each physical sheet, using that section's own text margins. */
+.page-wrap.paper-mixed .page-gap-paper::after {
+  display: none;
+}
+
+@media screen {
+  .page-sheet::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    --arm: 16px;
+    --ink: linear-gradient(var(--docs-paper-crop-mark), var(--docs-paper-crop-mark));
+    background:
+      var(--ink) left calc(var(--crop-left) - var(--arm)) top var(--crop-top) / var(--arm) 1px,
+      var(--ink) left var(--crop-left) top calc(var(--crop-top) - var(--arm)) / 1px var(--arm),
+      var(--ink) right calc(var(--crop-right) - var(--arm)) top var(--crop-top) / var(--arm) 1px,
+      var(--ink) right var(--crop-right) top calc(var(--crop-top) - var(--arm)) / 1px var(--arm),
+      var(--ink) left calc(var(--crop-left) - var(--arm)) bottom var(--crop-bottom) / var(--arm) 1px,
+      var(--ink) left var(--crop-left) bottom calc(var(--crop-bottom) - var(--arm)) / 1px var(--arm),
+      var(--ink) right calc(var(--crop-right) - var(--arm)) bottom var(--crop-bottom) / var(--arm)
+        1px,
+      var(--ink) right var(--crop-right) bottom calc(var(--crop-bottom) - var(--arm)) / 1px
+        var(--arm);
+    background-repeat: no-repeat;
+  }
 }
 
 /* footnote area at the top of a page gap (previous page's bottom, Word behavior): the gap was already enlarged by the reserved height;
@@ -5781,13 +5840,13 @@ th[data-rev-fmt] {
    the previous page: display-only, the measuring pass keeps the declared margin (else a
    natural lead fits back, loses the gap, overflows again). !important beats the inline
    spacing style; otherwise unscoped so pv clones and direct print match */
-.page-break-lead:not(.measuring-natural *) {
+.page-break-lead:not(.measuring-natural *, .exporting-html *) {
   margin-top: 0 !important;
 }
 
 /* the lead's own break keeps the part of its space before that exceeds the
    previous paragraph's space after (the rest fell at the page bottom) */
-.page-break-lead-trim:not(.measuring-natural *) {
+.page-break-lead-trim:not(.measuring-natural *, .exporting-html *) {
   margin-top: var(--lead-mt) !important;
 }
 
@@ -5826,7 +5885,7 @@ th[data-rev-fmt] {
    (the editor is covered by the opaque preview overlay; skipped pages keep
    their inline-sized box) keeps those flips from stalling Chromium for minutes
    on hundreds of table-heavy pages */
-.app.pv-exporting > *:not(.pagination-preview) {
+.app[data-pv-exporting] > *:not(.pagination-preview, .modal-backdrop:has(.print-dialog)) {
   content-visibility: hidden;
 }
 
@@ -12574,7 +12633,14 @@ body.docs-crop-active
     background: none !important;
   }
 
+  .doc-scale-slot {
+    display: contents;
+  }
+  .doc-scale-slot > .doc-zoom {
+    position: static;
+  }
   .doc-zoom {
+    scale: none !important;
     zoom: 1 !important;
     width: auto !important;
   }
@@ -12694,6 +12760,7 @@ body.docs-crop-active
   }
 
   .pv-scroll {
+    min-width: var(--pv-print-selection-width, 0px);
     overflow: visible;
     padding: 0;
   }

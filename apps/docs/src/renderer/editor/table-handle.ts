@@ -1,3 +1,4 @@
+import { displayedCanvasScale } from '../canvas-scale'
 import { Extension } from '@tiptap/core'
 import { NodeSelection, Plugin, PluginKey, type Transaction } from '@tiptap/pm/state'
 import type { EditorView } from '@tiptap/pm/view'
@@ -242,7 +243,7 @@ function tableHandlePlugin(): Plugin {
         const visual = view.nodeDOM(dragPos)
         if (!(visual instanceof HTMLElement)) return
         const zoomEl = document.querySelector('.doc-zoom') as HTMLElement | null
-        const zoom = zoomEl ? parseFloat(getComputedStyle(zoomEl).zoom || '1') || 1 : 1
+        const zoom = displayedCanvasScale(zoomEl)
         const startX = event.clientX
         const startY = event.clientY
         const initialX = Number(node.attrs.tblFloatXTwips) || 0

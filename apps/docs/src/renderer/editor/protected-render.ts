@@ -1662,11 +1662,15 @@ export function wireChartEditing(
   const targets = Array.from(dom.querySelectorAll<HTMLElement>('.doc-chart-cell, .doc-chart-title'))
   if (targets.length === 0) return null
 
+  let originalText: Map<HTMLElement, string> | undefined
   const setEditable = (editable: boolean) => {
+    if (editable) originalText ??= new Map(targets.map((cell) => [cell, protectedText(cell)]))
+    else originalText = undefined
     for (const target of targets)
       target.setAttribute('contenteditable', editable ? 'true' : 'false')
   }
   const commit = () => {
+    if (!originalText) return
     const current = getNode()
     const model = current.attrs.chartDisplay as ChartDisplay | null
     if (!model) return
@@ -1675,26 +1679,27 @@ export function wireChartEditing(
       categories: [...model.categories],
       series: model.series.map((s) => ({ ...s, values: [...s.values] })),
     }
-    const title = dom.querySelector<HTMLElement>('.doc-chart-title')
-    if (title && next.title !== undefined) next.title = protectedText(title).trim()
-    for (const cat of Array.from(dom.querySelectorAll<HTMLElement>('.doc-chart-cat'))) {
-      const c = parseInt(cat.dataset.cat ?? '', 10)
-      if (c >= 0 && c < next.categories.length) next.categories[c] = protectedText(cat).trim()
-    }
-    for (const name of Array.from(
-      dom.querySelectorAll<HTMLElement>('.doc-chart-name.doc-chart-cell'),
-    )) {
-      const s = parseInt(name.dataset.ser ?? '', 10)
-      if (next.series[s]) next.series[s].name = protectedText(name).trim()
-    }
-    for (const cell of Array.from(dom.querySelectorAll<HTMLElement>('.doc-chart-val'))) {
-      const s = parseInt(cell.dataset.ser ?? '', 10)
-      const c = parseInt(cell.dataset.val ?? '', 10)
-      const ser = next.series[s]
-      if (!ser || c < 0 || c >= ser.values.length) continue
-      const parsed = Number(protectedText(cell).trim().replace(/,/g, ''))
-      // unparseable input keeps the original number instead of corrupting the cache
-      if (Number.isFinite(parsed)) ser.values[c] = parsed
+    for (const cell of targets) {
+      const text = protectedText(cell)
+      if (originalText.get(cell) === text) continue
+      originalText.set(cell, text)
+      if (cell.classList.contains('doc-chart-title')) {
+        if (next.title !== undefined) next.title = text.trim()
+      } else if (cell.classList.contains('doc-chart-cat')) {
+        const category = Number(cell.dataset.cat)
+        if (category >= 0 && category < next.categories.length)
+          next.categories[category] = text.trim()
+      } else {
+        const series = next.series[Number(cell.dataset.ser)]
+        if (!series) continue
+        if (cell.classList.contains('doc-chart-name')) series.name = text.trim()
+        else {
+          const index = Number(cell.dataset.val)
+          const value = Number(text.trim().replace(/,/g, ''))
+          if (index >= 0 && index < series.values.length && Number.isFinite(value))
+            series.values[index] = value
+        }
+      }
     }
     if (JSON.stringify(next) === JSON.stringify(model)) return
     const pos = getPos()
