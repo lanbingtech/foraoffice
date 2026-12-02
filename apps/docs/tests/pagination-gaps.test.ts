@@ -151,6 +151,13 @@ describe('in-row table cut decorations', () => {
     expect(el.style.width).toBe('calc(100% + 180px)')
   })
 
+  it('keeps a continuation in its vertical merge across a phantom gap row', () => {
+    const table = document.createElement('table')
+    table.innerHTML =
+      '<tbody><tr><td rowspan="3" data-base-rowspan="2"></td><td></td></tr><tr class="page-gap"><td></td></tr><tr><td></td></tr></tbody>'
+    expect(singleCutCell(table.rows[2])).toBeNull()
+  })
+
   it('multi-cell rows without an anchor / missing rows keep the zero-height cut marker', () => {
     expect(singleCutCell(rowOf(2))).toBeNull()
     expect(singleCutCell(null)).toBeNull()

@@ -1,3 +1,4 @@
+import type { SplitRowBand } from './split-row-bands'
 import { Extension } from '@tiptap/core'
 import { Plugin, PluginKey, type EditorState, type Transaction } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
@@ -709,6 +710,7 @@ export function makeGapEl(m: GapMetrics, kind: GapKind, cols?: number): HTMLElem
 
 /** Page gap anchor: el = top-level page-leading block (inserted before it); pos = document position at a mid-paragraph/mid-table break */
 export type PageGapSpec = {
+  splitBand?: SplitRowBand
   metrics: GapMetrics
   /** Previous page's bottom footnote area (a ready-made positioned/sized element) and its content signature (change triggers rebuild) */
   notes?: HTMLElement
@@ -760,10 +762,11 @@ export function setPageGaps(
    *  (not page-gap: page-boundary consumers must not count it as a page) */
   firstPageEls?: { els: HTMLElement[]; key: string },
   batch?: LayoutBatch,
+  splitDecorations: Decoration[] = [],
 ): Map<number, number> {
   const positions = new TopLevelPositions(view)
   const pageStarts = new Map<number, number>()
-  const decos: Decoration[] = []
+  const decos: Decoration[] = [...splitDecorations]
   if (firstPageEls?.els.length) {
     decos.push(
       Decoration.widget(
@@ -843,7 +846,7 @@ export function setPageGaps(
     if (gap.page !== undefined) pageStarts.set(gap.page, pos)
     // boundaryY in the key: a reused widget must not keep a stale boundary
     // (cols too: a table-structure edit must rebuild the spanning cell)
-    const mKey = `${metrics.marginTop},${metrics.marginBottom},${metrics.bodyMarginBottom ?? -1},${metrics.marginLeft},${metrics.marginRight},${Math.round(gap.pullUp ?? 0)},${Math.round(gap.boundaryY ?? -1)},${gap.cols ?? 0},${Math.round(metrics.pageLeft ?? -1)},${metrics.sectionMarginLeft},${metrics.sectionMarginRight},${metrics.cropSides ? Object.values(metrics.cropSides).join(',') : ''}`
+    const mKey = `${gap.splitBand?.rowOffset ?? ''},${metrics.marginTop},${metrics.marginBottom},${metrics.bodyMarginBottom ?? -1},${metrics.marginLeft},${metrics.marginRight},${Math.round(gap.pullUp ?? 0)},${Math.round(gap.boundaryY ?? -1)},${gap.cols ?? 0},${Math.round(metrics.pageLeft ?? -1)},${metrics.sectionMarginLeft},${metrics.sectionMarginRight},${metrics.cropSides ? Object.values(metrics.cropSides).join(',') : ''}`
     const build = (as: GapKind) => {
       const el = makeGapEl(metrics, as, gap.cols)
       // margins don't apply to table-rows and cuts are zero-height markers;
@@ -851,6 +854,10 @@ export function setPageGaps(
       if (gap.pullUp && as !== 'cut' && as !== 'table') el.style.marginTop = `-${gap.pullUp}px`
       // notes and header/footer strips live on the gap's paper box; a zero-height
       // cut marker has none and carries neither
+      if (gap.splitBand) {
+        el.classList.add('page-gap-split-row')
+        el.dataset.rowOffset = String(gap.splitBand.rowOffset)
+      }
       const paper = el.classList.contains('page-gap-paper')
         ? el
         : el.querySelector('.page-gap-paper')
@@ -873,7 +880,7 @@ export function setPageGaps(
       toDOM,
       inlineDOM: kind === 'block' ? () => build('inline') : undefined,
     }
-    decos.push(Decoration.widget(pos, toDOM, spec))
+    decos.push(Decoration.widget(gap.splitBand?.widgetPos ?? pos, toDOM, spec))
     // repeated header rows (w:tblHeader) directly after the table gap: one widget per
     // cloned tr, side 0 so they land between the gap (side -1) and the split row
     if (kind === 'table' && gap.repeatHeaderEls?.length) {
@@ -2197,6 +2204,18 @@ export function clampCellImageTops(pm: HTMLElement, factor: number): void {
  * same as block/inline gap boxes.
  */
 export function alignTableGapFills(pm: HTMLElement, factor: number): void {
+  for (const gap of pm.querySelectorAll<HTMLElement>('.page-gap-split-row')) {
+    const row = gap.closest('tr')
+    const parent = gap.offsetParent as HTMLElement | null
+    if (!parent || !row) continue
+    const parentBox = parent.getBoundingClientRect()
+    const paper = pm.getBoundingClientRect()
+    const pageX = parseFloat(gap.style.getPropertyValue('--gap-page-x')) || 0
+    const pageWidth = parseFloat(gap.style.getPropertyValue('--gap-page-w')) || paper.width / factor
+    gap.style.top = `${(row.getBoundingClientRect().top - parentBox.top) / factor + Number(gap.dataset.rowOffset) - parent.clientTop}px`
+    gap.style.left = `${(paper.left - parentBox.left) / factor + pageX - parent.clientLeft}px`
+    gap.style.width = `${pageWidth}px`
+  }
   const fills = pm.querySelectorAll<HTMLElement>('.page-gap-table-fill')
   if (fills.length === 0) return
   // 0.1px-rounded without forced decimals: serialized style values round-trip

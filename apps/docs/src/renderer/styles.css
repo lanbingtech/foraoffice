@@ -5552,6 +5552,29 @@ th[data-rev-fmt] {
   z-index: 1;
 }
 
+/* Split-row geometry belongs to the editable canvas. Natural measurements and
+   output use the authored table, with its original row heights and alignment. */
+.editor-scroll .ProseMirror:not(.measuring-natural, .exporting-html) .page-split-row {
+  height: var(--page-split-row) !important;
+}
+.editor-scroll .ProseMirror:not(.measuring-natural, .exporting-html) .page-split-cell {
+  padding-bottom: var(--page-split-cell) !important;
+}
+.editor-scroll
+  .ProseMirror:not(.measuring-natural, .exporting-html)
+  .page-split-cell
+  > :not(.ProseMirror-widget) {
+  translate: 0 calc(var(--page-split-move, 0px) + var(--page-split-align, 0px));
+}
+.editor-scroll .ProseMirror:not(.measuring-natural, .exporting-html) .page-split-run {
+  position: relative;
+  top: var(--page-split-run);
+}
+.page-gap.page-gap-split-row {
+  position: absolute;
+  margin: 0 !important;
+}
+
 /* In-table gap at a row boundary. A real spanning cell isolates collapsed
    borders/backgrounds from the page gutter; the inner fill paints paper /
    canvas / paper bands without inheriting table-cell decoration. */

@@ -1,9 +1,16 @@
 # Docs SDK versioning and delivery
 
-The Docs SDK is a private development package, currently version `0.1.1`, built
+The Docs SDK is a private development package, currently version `0.1.2`, built
 from the Docs workspace version. It can be copied, packed and installed locally;
 this project does not promise a published registry package or signed desktop
 installers merely because the corresponding build commands exist.
+
+## 0.1.2
+
+Dragging an internal column border preserves the displayed table width and its
+position on the page, including in documents with different section margins.
+In the native editing surface, a page break inside a multi-cell table row
+shows the page margins and gutter across the table.
 
 ## 0.1.1
 

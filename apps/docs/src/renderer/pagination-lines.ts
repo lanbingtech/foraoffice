@@ -823,6 +823,30 @@ export function rowSplitRuleStyle(r: RowSplitRule): string {
   return 'visibility:hidden'
 }
 
+/** A row can turn in several cells at different source positions. Each cell
+ * child paints only its own visible portion, with its own vertical shift. */
+export function fragmentTargetOffset(
+  rules: readonly RowSplitRule[],
+  cell: number,
+  child: number,
+  yInChild: number,
+  childHeight: number,
+): number | undefined {
+  let dy = 0
+  let top = 0
+  let bottom = childHeight
+  for (const rule of rules) {
+    if (rule.cell !== cell || (rule.tail ? child < rule.child : child !== rule.child)) continue
+    if (rule.hide) return
+    if (rule.dy !== undefined) dy = rule.dy
+    if (rule.clipTop !== undefined || rule.clipBottom !== undefined) {
+      top = rule.clipTop ?? 0
+      bottom = childHeight - (rule.clipBottom ?? 0)
+    }
+  }
+  return yInChild >= top && yInChild < bottom ? dy : undefined
+}
+
 export function rowSplitRulePage(slices: readonly { start: number }[], y: number): number {
   let pg = 0
   while (pg + 1 < slices.length && slices[pg + 1].start <= y + ROW_SEAM_TOL_PX) pg++
@@ -1037,10 +1061,15 @@ function rowCutYs(
       (r.top - elTop - gapAbove(r.top)) / zoomFactor - rowTop,
       (r.bottom - elTop - gapAbove(r.bottom)) / zoomFactor - rowTop,
     ]
+    // A split-row paper band is mounted directly in a cell. Slicing rules
+    // index authored children, including when the previous band is still mounted.
+    const children = Array.from(cell.children).filter(
+      (child) => !child.classList.contains('ProseMirror-widget'),
+    )
     const childIndexOf = (node: Node | null): number => {
       let e: Node | null = node
       while (e && e.parentNode !== cell) e = e.parentNode
-      return e ? Array.prototype.indexOf.call(cell.children, e) : -1
+      return e instanceof Element ? children.indexOf(e) : -1
     }
     const paraIdOf = (para: Element | null, child: number) => {
       if (!para) return -1 - child
@@ -1100,7 +1129,8 @@ function rowCutYs(
     }
     if (bands.length > 0) cellBands.push(bands)
     for (const list of byPara.values()) paraBands.push(list)
-    if (cellsOk) cellBoxes.push(cellBoxOf(cell as HTMLElement, entries, zoomFactor, toBand))
+    if (cellsOk)
+      cellBoxes.push(cellBoxOf(cell as HTMLElement, children, entries, zoomFactor, toBand))
   }
   const contentBottom = cellBands.reduce(
     (max, bands) => bands.reduce((m, [, b]) => Math.max(m, b), max),
@@ -1125,6 +1155,7 @@ function rowCutYs(
  *  removed here (Word aligns within each row fragment, not the whole row) */
 function cellBoxOf(
   cell: HTMLElement,
+  children: Element[],
   entries: Array<{ band: [number, number]; child: number; para: number }>,
   zoomFactor: number,
   toBand: (r: DOMRect) => [number, number],
@@ -1132,7 +1163,7 @@ function cellBoxOf(
   const va = cell.style.verticalAlign
   let alignDy = 0
   let alignFrac = 0
-  const first = cell.firstElementChild
+  const first = children[0]
   if ((va === 'middle' || va === 'bottom') && first && entries.length > 0) {
     alignFrac = va === 'middle' ? 0.5 : 1
     // rects are zoomed, computed lengths are not
@@ -1150,7 +1181,7 @@ function cellBoxOf(
         band: [e.band[0] - alignDy, e.band[1] - alignDy] as [number, number],
       }))
     : entries
-  const childBox = Array.from(cell.children, (ch): [number, number] => {
+  const childBox = children.map((ch): [number, number] => {
     const [t, b] = toBand(ch.getBoundingClientRect())
     return [t - alignDy, b - alignDy]
   })
@@ -1158,12 +1189,9 @@ function cellBoxOf(
   // last line or the paragraph does not end on the page; a continuation that
   // opens at a new paragraph keeps that paragraph's space-before, except when
   // the previous paragraph's HTML auto space-after already collapsed it
-  const childAfter = Array.from(
-    cell.children,
-    (ch) => parseFloat(getComputedStyle(ch).marginBottom) || 0,
-  )
-  const childBefore = Array.from(cell.children, (ch, i) =>
-    i > 0 && cell.children[i - 1].classList.contains('sp-auto-a')
+  const childAfter = children.map((ch) => parseFloat(getComputedStyle(ch).marginBottom) || 0)
+  const childBefore = children.map((ch, i) =>
+    i > 0 && children[i - 1].classList.contains('sp-auto-a')
       ? 0
       : parseFloat(getComputedStyle(ch).marginTop) || 0,
   )
@@ -1466,7 +1494,10 @@ function lineStartCharOffset(node: Text, lineTop: number, zoomFactor: number): n
   return ans
 }
 
-const toAnchor = (ln: { node: Text | Element; top: number }, zoomFactor: number): LineAnchor =>
+export const lineRectAnchor = (
+  ln: { node: Text | Element; top: number },
+  zoomFactor: number,
+): LineAnchor =>
   ln.node instanceof Element
     ? { node: ln.node, charOffset: 0 }
     : { node: ln.node, charOffset: lineStartCharOffset(ln.node, ln.top, zoomFactor) }
@@ -1483,7 +1514,7 @@ export function lineStartAnchor(
   rectsOf: DomLineRectsFn = domLineRects,
 ): LineAnchor | null {
   for (const ln of rectsOf(el, zoomFactor)) {
-    if (Math.abs(ln.offset - offsetInBlock) < 1.5) return toAnchor(ln, zoomFactor)
+    if (Math.abs(ln.offset - offsetInBlock) < 1.5) return lineRectAnchor(ln, zoomFactor)
   }
   return null
 }
@@ -1496,7 +1527,7 @@ export function nextLineAnchor(
   rectsOf: DomLineRectsFn = domLineRects,
 ): LineAnchor | null {
   for (const ln of rectsOf(el, zoomFactor)) {
-    if (ln.offset >= offsetInBlock - 1.5) return toAnchor(ln, zoomFactor)
+    if (ln.offset >= offsetInBlock - 1.5) return lineRectAnchor(ln, zoomFactor)
   }
   return null
 }
@@ -1554,7 +1585,11 @@ function cellContentBottom(cell: Element): number {
  */
 function insideVerticalMerge(row: Element): boolean {
   const table = (row as HTMLTableRowElement).closest('table')
-  const rows = table ? Array.from(table.rows) : []
+  const rows = table
+    ? Array.from(table.rows).filter(
+        (tr) => !tr.classList.contains('page-gap') && !tr.classList.contains('page-repeat-header'),
+      )
+    : []
   const i = rows.indexOf(row as HTMLTableRowElement)
   if (i < 0) return false
   for (let k = 0; k <= i; k++) {

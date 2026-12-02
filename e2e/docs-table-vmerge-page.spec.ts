@@ -15,7 +15,7 @@
  * This drives the real editor with the issue's shape \u2014 rowspan-7 groups,
  * ordered-list description cells \u2014 and asserts what a reader would check:
  * every row stays at its content height, no page-tall row appears, and no
- * full-height gap band is inserted inside a merged table's cells.
+ * in-flow gap band is inserted inside a merged table's cells.
  */
 import { test, expect, type Page } from '@playwright/test'
 import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
@@ -195,7 +195,7 @@ test.describe('a vertically merged table crossing pages', () => {
       expect(pages).toBeGreaterThan(2)
       expect(pages).toBeLessThan(15)
 
-      // no full-height gap band inside any cell of a merged table: the bug
+      // No in-flow gap band inside a merged cell: the bug
       // anchored 220px bands between the spans of a list item
       const bandsInMergedCells = await page.evaluate(() => {
         let count = 0
@@ -204,7 +204,9 @@ test.describe('a vertically merged table crossing pages', () => {
             (td) => Number((td as HTMLTableCellElement).getAttribute('rowspan') || 1) > 1,
           )
           if (!merged) continue
-          count += table.querySelectorAll('td .page-gap:not(.page-gap-cut)').length
+          count += Array.from(table.querySelectorAll('td .page-gap')).filter(
+            (band) => getComputedStyle(band).position !== 'absolute',
+          ).length
         }
         return count
       })

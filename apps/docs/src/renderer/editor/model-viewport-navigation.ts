@@ -1,35 +1,10 @@
 import type { ModelFlowSource } from '../pagination-model'
 import type { paginateModelDocument } from '../pagination-model-layout'
-import { outerTableRows, rowSplitRulePage } from '../pagination-lines'
+import { fragmentTargetOffset, outerTableRows, rowSplitRulePage } from '../pagination-lines'
 import { effectiveBottomPx, effectiveTopPx } from '../pagination-sections'
-import type { RowSplitRule } from '../pagination-types'
 import type { ModelViewportPage } from './model-viewport-layout'
 
 type Layout = Awaited<ReturnType<typeof paginateModelDocument>>
-
-/** A row can turn in several cells at different source positions. Each cell
- * child paints only its own visible portion, with its own vertical shift. */
-export function fragmentTargetOffset(
-  rules: readonly RowSplitRule[],
-  cell: number,
-  child: number,
-  yInChild: number,
-  childHeight: number,
-): number | undefined {
-  let dy = 0
-  let top = 0
-  let bottom = childHeight
-  for (const rule of rules) {
-    if (rule.cell !== cell || (rule.tail ? child < rule.child : child !== rule.child)) continue
-    if (rule.hide) return
-    if (rule.dy !== undefined) dy = rule.dy
-    if (rule.clipTop !== undefined || rule.clipBottom !== undefined) {
-      top = rule.clipTop ?? 0
-      bottom = childHeight - (rule.clipBottom ?? 0)
-    }
-  }
-  return yInChild >= top && yInChild < bottom ? dy : undefined
-}
 
 /** Locate one source caret against retained page geometry. Only its source
  * block and neighbors are mounted, including when a block spans many pages. */

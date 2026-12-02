@@ -295,6 +295,12 @@ import {
   type PassResume,
 } from './pagination'
 import {
+  alignSplitRowContent,
+  splitRowBand,
+  splitRowDecorations,
+  type SplitRowBand,
+} from './editor/split-row-bands'
+import {
   GAP_BAND,
   alignGapHfStrips,
   alignTableGapFills,
@@ -5305,6 +5311,7 @@ export function App({
       const tGaps0 = performance.now()
       if (editor) {
         const gaps: PageGapSpec[] = []
+        const splitBands: SplitRowBand[] = []
         // in-table gap height per split floating table (its anchor paragraph
         // skips the same distance to start beside the last portion)
         const carryGaps = new Map<number, number>()
@@ -5857,7 +5864,15 @@ export function App({
                 missCut(`cell lead has no ProseMirror position`)
                 return
               }
-              const cutCell = singleCutCell(cutRow, anchor, factor)
+              const split = measured.rowSplits.find(
+                (patch) => patch.blockTop === b.top && patch.row === lead.row,
+              )
+              // A planned multi-cell row owns all its fragments, even after a
+              // shorter column ends partway through a three-page row.
+              const cutCell =
+                split && cutRow instanceof HTMLTableRowElement && cutRow.cells.length > 1
+                  ? null
+                  : singleCutCell(cutRow, anchor, factor)
               if (cutCell) {
                 // single-column row: insert a real inline gap band; bleed to the paper
                 // edges from the anchor's block (the widget's containing block)
@@ -5879,8 +5894,36 @@ export function App({
                   ...hfProps,
                 })
               } else {
-                // multi-cell row: keep the zero-height dashed marker (no hfProps — it can't host header/footer strips)
-                gaps.push({ pos, kind: 'cut', page: k + 1, metrics })
+                const band =
+                  cutRow instanceof HTMLTableRowElement
+                    ? splitRowBand(
+                        editor.view,
+                        cutRow,
+                        b.el.getBoundingClientRect().top + (lead.lineOffset ?? 0) * factor,
+                        metrics.marginTop + GAP_BAND + metrics.marginBottom + pad,
+                        factor,
+                        split,
+                        slices,
+                        k,
+                        rowFills.find((fill) => fill.blockTop === b.top && fill.row === lead.row),
+                      )
+                    : undefined
+                if (band) {
+                  splitBands.push(band)
+                  gaps.push({
+                    pos,
+                    kind: 'cell',
+                    page: k + 1,
+                    boundaryY: slice.start,
+                    metrics: {
+                      ...metrics,
+                      marginBottom: metrics.marginBottom + pad,
+                      bodyMarginBottom: metrics.marginBottom,
+                    },
+                    splitBand: band,
+                    ...hfProps,
+                  })
+                } else gaps.push({ pos, kind: 'cut', page: k + 1, metrics })
               }
               return
             }
@@ -6049,8 +6092,15 @@ export function App({
         const ledgered = cuts.some((c) => c.gap)
         setFloatVShifts(editor.view, floatVEls, layoutBatch)
         stage('floatV')
+        const splitDecorations = splitRowDecorations(editor.view, splitBands, factor, lineRectsOf)
         pm.classList.remove('measuring-natural')
-        const positionsByCut = setPageGaps(editor.view, gaps, firstPageFloats, layoutBatch)
+        const positionsByCut = setPageGaps(
+          editor.view,
+          gaps,
+          firstPageFloats,
+          layoutBatch,
+          splitDecorations,
+        )
         stage('pageGaps')
         // mixed-column canvas: paint the engine's regions via per-block width/translate decorations
         const colSpecs =
@@ -6145,6 +6195,7 @@ export function App({
         // in-table gap bands live in the spanning cell's coordinate space:
         // re-anchor them to the paper before the strips are measured/aligned
         alignTableGapFills(pm, factor)
+        alignSplitRowContent(editor.view, splitBands, factor)
         stage('tableGapFills')
         if ((secWSpecs.length > 0 || mirrorMargins) && section) {
           const cSet = secList?.[0]?.settings ?? section
