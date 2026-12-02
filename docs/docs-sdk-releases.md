@@ -1,9 +1,14 @@
 # Docs SDK versioning and delivery
 
-The Docs SDK is a private development package, currently version `0.1.2`, built
+The Docs SDK is a private development package, currently version `0.1.3`, built
 from the Docs workspace version. It can be copied, packed and installed locally;
 this project does not promise a published registry package or signed desktop
 installers merely because the corresponding build commands exist.
+
+## 0.1.3
+
+In the paged editor, clicking in text immediately after a drag selection
+places the caret at the click before the next edit.
 
 ## 0.1.2
 

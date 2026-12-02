@@ -106,6 +106,77 @@ function placed(blocks: ViewportContent['blocks']): ViewportContent {
 }
 
 describe('model-backed editing surface', () => {
+  it.each(['before mouseup', 'after mouseup'])(
+    'commits a plain click when the old drag sync runs %s',
+    (timing) => {
+      const { surface, read } = fixture()
+      surface.publish({
+        publication: 1,
+        revision: 0,
+        sequence: 1,
+        content: placed([{ from: 5, to: 10, box: box(30, 400) }]),
+      })
+      const view = surface.view!
+      const line = view.dom.querySelector('p')!
+      vi.spyOn(view, 'posAtCoords').mockReturnValue({ pos: 3, inside: 0 })
+      view.focus()
+      expect(read().state.selection.empty).toBe(false)
+      line.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
+      // The browser places its caret before reporting selectionchange. A pending
+      // selectionToDOM from the drag may run immediately after mouseup.
+      const native = window.getSelection()!
+      native.collapse(line.firstChild!, 2)
+      if (timing === 'before mouseup')
+        native.setBaseAndExtent(line.firstChild!, 1, line.firstChild!, 0)
+      line.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }))
+      expect([read().state.selection.anchor, read().state.selection.head]).toEqual([8, 8])
+      view.dispatch(view.state.tr.insertText('!'))
+      expect(read().state.doc.child(1).textContent).toBe('DE!F')
+    },
+  )
+
+  it('leaves modified clicks, inline atoms, existing carets and read-only text to the native view', () => {
+    for (const editable of [true, false]) {
+      const { surface, read } = fixture(editable)
+      surface.publish({
+        publication: 1,
+        revision: 0,
+        sequence: 1,
+        content: placed([{ from: 5, to: 10, box: box(30, 400) }]),
+      })
+      const view = surface.view!
+      const block = view.state.doc.firstChild!
+      const click = (event: MouseEventInit, node = block) =>
+        view.props.handleClickOn!(view, 3, node, 0, new MouseEvent('mouseup', event), true)
+      // A 2px drag across a narrow character can still be classified as a click.
+      const native = window.getSelection()!
+      const line = view.dom.querySelector('p')!
+      const text = line.firstChild!
+      vi.spyOn(view, 'posAtCoords').mockReturnValue({ pos: 2, inside: 0 })
+      line.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 20, buttons: 1 }))
+      line.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 18, buttons: 1 }))
+      native.setBaseAndExtent(text, 1, text, 0)
+      line.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: 18 }))
+      expect(native.toString()).toBe('D')
+      expect([read().state.selection.anchor, read().state.selection.head]).toEqual([7, 6])
+      native.collapse(text, 2)
+      for (const event of [
+        { shiftKey: true },
+        { metaKey: true },
+        { ctrlKey: true },
+        { altKey: true },
+        { button: 1 },
+      ])
+        expect(click(event)).toBe(false)
+      expect(click({}, picture('one'))).toBe(false)
+      expect(read().state.selection.empty).toBe(false)
+      if (!editable) expect(click({})).toBe(false)
+      else {
+        view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 3)))
+        expect(click({})).toBe(false)
+      }
+    }
+  })
   it('extends to the document end and deletes the entire selection beyond the mounted page', () => {
     const { surface, read } = fixture()
     surface.publish({

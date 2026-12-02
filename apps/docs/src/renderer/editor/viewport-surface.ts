@@ -589,7 +589,69 @@ export function createViewportSurface(
     commit(source, transaction, projected)
   }
 
+  let pressedRange: { selection: TextSelection; x: number; y: number } | undefined
+
+  // A completed text click must reach the owner before the preceding drag's
+  // deferred DOM selection sync can restore its old range in Chromium.
+  const collapseClickedText: NonNullable<EditorProps['handleClickOn']> = (
+    local,
+    hit,
+    node,
+    _nodePos,
+    event,
+    direct,
+  ) => {
+    if (
+      !direct ||
+      !(node.isText || node.isTextblock) ||
+      !(local.state.selection instanceof TextSelection) ||
+      local.state.selection.empty ||
+      !local.editable ||
+      local.composing ||
+      sourceCompositionKey.getState(options.readSource().state) ||
+      event.button !== 0 ||
+      event.shiftKey ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey
+    )
+      return false
+    const native = local.dom.ownerDocument.getSelection()
+    if (!native?.focusNode || !local.dom.contains(native.focusNode)) return false
+    let pos = local.posAtDOM(native.focusNode, native.focusOffset)
+    if (!native.isCollapsed) {
+      // A drag of just a few pixels can already select one character. Keep that
+      // range. Only the original range, restored over this click by the previous
+      // drag's timer, can be replaced with the text position we hit.
+      const press = pressedRange
+      if (
+        !press ||
+        !press.selection.eq(local.state.selection) ||
+        !native.anchorNode ||
+        !local.dom.contains(native.anchorNode) ||
+        local.posAtDOM(native.anchorNode, native.anchorOffset) !== press.selection.anchor ||
+        pos !== press.selection.head
+      )
+        return false
+      const moved = event.clientX !== press.x || event.clientY !== press.y
+      if (moved && hit >= press.selection.from && hit <= press.selection.to) return false
+      pos = hit
+    }
+    if (!local.state.doc.resolve(pos).parent.inlineContent) return false
+    local.dispatch(
+      local.state.tr
+        .setSelection(TextSelection.create(local.state.doc, pos))
+        .setMeta('pointer', true),
+    )
+    return true
+  }
+
   const adoptParkedCaret = (local: EditorView, event: MouseEvent): boolean => {
+    const selection = local.state.selection
+    pressedRange =
+      selection instanceof TextSelection && !selection.empty
+        ? { selection, x: event.clientX, y: event.clientY }
+        : undefined
     if (event.button === 0 && event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
       const source = options.readSource()
       const head = hitTest({ left: event.clientX, top: event.clientY })?.pos
@@ -1016,6 +1078,7 @@ export function createViewportSurface(
       decorations,
       nodeViews: options.nodeViews?.(source.state),
       handleKeyDown,
+      handleClickOn: collapseClickedText,
       handleDOMEvents: {
         ...(beforePaste ? { paste: beforePaste } : {}),
         focus: ownerFocusEvent('focus'),
