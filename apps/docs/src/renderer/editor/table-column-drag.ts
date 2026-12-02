@@ -1,3 +1,4 @@
+import type { Node as PmNode } from '@tiptap/pm/model'
 import type { EditorView } from '@tiptap/pm/view'
 import { Plugin, PluginKey } from '@tiptap/pm/state'
 import { columnResizingPluginKey } from '@tiptap/pm/tables'
@@ -21,8 +22,9 @@ export function dragColumnBorder(
   if (col < 0 || col >= widths.length || !Number.isFinite(delta)) return widths
   if (col < widths.length - 1) {
     const pair = widths[col] + widths[col + 1]
-    const floor = Math.min(minimum, pair / 2)
-    const left = Math.min(pair - floor, Math.max(floor, widths[col] + delta))
+    const minLeft = Math.min(minimum, widths[col])
+    const minRight = Math.min(minimum, widths[col + 1])
+    const left = Math.min(pair - minRight, Math.max(minLeft, widths[col] + delta))
     widths[col] = left
     widths[col + 1] = pair - left
     return widths
@@ -57,12 +59,6 @@ function tableDomAt(view: EditorView, tableStart: number): HTMLTableElement | nu
   let dom: Node | null = view.domAtPos(tableStart).node
   while (dom && dom.nodeName !== 'TABLE') dom = dom.parentNode
   return dom as HTMLTableElement | null
-}
-
-function sectionContentWidth(view: EditorView, fallback: number): number {
-  const raw = getComputedStyle(view.dom).getPropertyValue('--section-content-w')
-  const width = Number.parseFloat(raw)
-  return Number.isFinite(width) && width > 0 ? width : fallback
 }
 
 export interface Preview {
@@ -128,7 +124,11 @@ export function restorePreview(preview: Preview): void {
  * (which let the whole table shrink or spill past the margin, genoffice#1156)
  * never starts; the library still owns hover detection and the handle widget.
  */
-function startDrag(view: EditorView, event: MouseEvent): boolean {
+function startDrag(
+  view: EditorView,
+  event: MouseEvent,
+  gridBorderPx: (table: PmNode) => number,
+): boolean {
   if (!view.editable || event.button !== 0) return false
   const resize = columnResizingPluginKey.getState(view.state) as
     { activeHandle: number; dragging: unknown } | undefined
@@ -138,22 +138,46 @@ function startDrag(view: EditorView, event: MouseEvent): boolean {
   const tableStart = $cell.start(-1)
   const table = tableDomAt(view, tableStart)
   if (!table) return false
-  const maxWidth = sectionContentWidth(view, table.parentElement?.clientWidth || 624)
-  const grid = tableGridAtCell(view.state, cellPos, maxWidth)
+  const style = getComputedStyle(table)
+  const maxWidth =
+    Number.parseFloat(style.getPropertyValue('--doc-content-w')) ||
+    Number.parseFloat(style.getPropertyValue('--section-content-w')) ||
+    table.parentElement?.clientWidth ||
+    624
+  // A responsive or clamped grid can differ from the imported widths. Freeze
+  // the displayed box in unzoomed CSS pixels, excluding the borders added by renderHTML.
+  const cssWidth = style.width.endsWith('px') ? Number.parseFloat(style.width) : 0
+  const grid = tableGridAtCell(
+    view.state,
+    cellPos,
+    maxWidth,
+    cssWidth - gridBorderPx($cell.node(-1)),
+  )
   if (!grid) return false
   const started = startPreview(table, grid.widths.length)
   if (!started) return false
   const preview: Preview = started
 
-  const start = grid.widths
+  let start = grid.widths
   const startTotal = start.reduce((sum, width) => sum + width, 0)
+  if (style.tableLayout === 'auto') {
+    // AutoFit Contents can size the columns independently of the imported grid.
+    const columns = Array.from(
+      preview.colgroup.children,
+      (col) => col.getBoundingClientRect().width,
+    )
+    if (columns.length === start.length && columns.every((width) => width > 0)) {
+      const measured = columns.reduce((sum, width) => sum + width, 0)
+      start = columns.map((width) => (width / measured) * startTotal)
+    }
+  }
   const rect = table.getBoundingClientRect()
   // screen px per model px: folds in the canvas zoom and any clamp of the
   // rendered width, so the border stays under the pointer at every zoom
   const screenPerModel = rect.width > 0 ? rect.width / startTotal : 1
   // CSS px per model px (CSS zoom leaves offsetWidth unscaled)
-  const cssPerModel = table.offsetWidth > 0 ? table.offsetWidth / startTotal : 1
-  const rtl = getComputedStyle(table).direction === 'rtl'
+  const startCssWidth = cssWidth || table.offsetWidth || startTotal
+  const rtl = style.direction === 'rtl'
   const startX = event.clientX
   const win = view.dom.ownerDocument.defaultView ?? window
   let current = start
@@ -164,12 +188,12 @@ function startDrag(view: EditorView, event: MouseEvent): boolean {
   }
   const paint = (widths: number[]) => {
     const total = widths.reduce((sum, width) => sum + width, 0)
-    paintPreview(preview, widths, total * cssPerModel)
+    paintPreview(preview, widths, startCssWidth + total - startTotal)
   }
 
   const cleanup = () => {
     win.removeEventListener('mousemove', move)
-    win.removeEventListener('mouseup', finish)
+    win.removeEventListener('mouseup', finish, true)
     win.removeEventListener('keydown', cancel, true)
     view.dispatch(view.state.tr.setMeta(columnResizingPluginKey, { setDragging: null }))
   }
@@ -205,18 +229,20 @@ function startDrag(view: EditorView, event: MouseEvent): boolean {
   )
   paint(start)
   win.addEventListener('mousemove', move)
-  win.addEventListener('mouseup', finish)
+  // Finish this already-constrained drag before the editor's fallback mouseup
+  // can queue another resize for prosemirror-tables' native handler.
+  win.addEventListener('mouseup', finish, true)
   win.addEventListener('keydown', cancel, true)
   event.preventDefault()
   return true
 }
 
-export function tableColumnDrag(): Plugin {
+export function tableColumnDrag(gridBorderPx: (table: PmNode) => number): Plugin {
   return new Plugin({
     key: tableColumnDragKey,
     props: {
       handleDOMEvents: {
-        mousedown: (view, event) => startDrag(view, event),
+        mousedown: (view, event) => startDrag(view, event, gridBorderPx),
       },
     },
   })

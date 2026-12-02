@@ -112,12 +112,7 @@ function tableGridWidths(
   return widths
 }
 
-function writeGridWidths(
-  state: { doc: PmNode },
-  tr: Transaction,
-  target: GridTarget,
-  widths: number[],
-): Transaction {
+function writeGridWidths(tr: Transaction, target: GridTarget, widths: number[]): Transaction {
   const { map, table, tableStart } = target
   const seen = new Set<number>()
   for (let row = 0; row < map.height; row++) {
@@ -126,28 +121,27 @@ function writeGridWidths(
       if (seen.has(cellPos)) continue
       seen.add(cellPos)
       const pos = tableStart + cellPos
-      const cell = state.doc.nodeAt(pos)
-      if (!cell) continue
       const cellRect = map.findCell(cellPos)
-      tr = tr.setNodeMarkup(pos, undefined, {
-        ...cell.attrs,
-        colwidth: widths.slice(cellRect.left, cellRect.right),
-      })
+      tr.setNodeAttribute(pos, 'colwidth', widths.slice(cellRect.left, cellRect.right))
     }
   }
   const total = widths.reduce((sum, width) => sum + width, 0)
   // Word turns an AutoFit table into a fixed grid the moment a border is
   // dragged; leaving 'window' would keep rendering it at the full content width
-  const autoFit =
-    table.attrs.tblAutoFit === 'fixed' ? {} : { tblAutoFit: 'fixed', tblAutoFitEdited: true }
-  tr = tr.setNodeMarkup(tableStart - 1, undefined, {
-    ...table.attrs,
-    ...autoFit,
-    widthPx: total,
-    widthPct: null,
-    colWidthsPct: widths.map((width) => (width / total) * 100),
-  })
+  // Attribute steps keep the table's range and its mixed-section placement
+  // decoration intact until the next pagination pass.
+  const pos = tableStart - 1
+  if (table.attrs.tblAutoFit !== 'fixed') {
+    tr.setNodeAttribute(pos, 'tblAutoFit', 'fixed').setNodeAttribute(pos, 'tblAutoFitEdited', true)
+  }
   return tr
+    .setNodeAttribute(pos, 'widthPx', total)
+    .setNodeAttribute(pos, 'widthPct', null)
+    .setNodeAttribute(
+      pos,
+      'colWidthsPct',
+      widths.map((width) => (width / total) * 100),
+    )
 }
 
 function resizeColumns(
@@ -167,7 +161,7 @@ function resizeColumns(
   const widths = fitColumnWidths(current, requested, maxWidthPx)
   const changed = widths.some((width, index) => Math.abs(width - current[index]) > 0.01)
   if (!changed && desiredPx !== null) return true
-  dispatch?.(writeGridWidths(state, state.tr, target, widths))
+  dispatch?.(writeGridWidths(state.tr, target, widths))
   return true
 }
 
@@ -202,9 +196,7 @@ export function distributeSelectedColumns(maxWidthPx: number): Command {
     const avg = current.slice(from, to).reduce((sum, w) => sum + w, 0) / Math.max(1, to - from)
     const requested = new Map<number, number>()
     for (let col = from; col < to; col++) requested.set(col, avg)
-    dispatch?.(
-      writeGridWidths(state, state.tr, target, fitColumnWidths(current, requested, maxWidthPx)),
-    )
+    dispatch?.(writeGridWidths(state.tr, target, fitColumnWidths(current, requested, maxWidthPx)))
     return true
   }
 }
@@ -226,6 +218,7 @@ export function tableGridAtCell(
   state: EditorState,
   cellPos: number,
   maxWidthPx: number,
+  renderedGridPx?: number,
 ): TableGridAtCell | null {
   const target = targetFromCellPos(state, cellPos)
   if (!target) return null
@@ -238,6 +231,7 @@ export function tableGridAtCell(
   const attrs = target.table.attrs
   const declaredTotal = current.reduce((sum, width) => sum + width, 0)
   const total =
+    finiteWidth(renderedGridPx, 0) ||
     finiteWidth(attrs.widthPx, 0) ||
     (attrs.widthPct ? (Number(attrs.widthPct) / 100) * maxWidthPx : 0) ||
     declaredTotal
@@ -258,7 +252,7 @@ export function setTableGridAtCell(cellPos: number, widths: number[]): Command {
     if (!target || widths.length !== target.map.width) return false
     if (!widths.every((width) => Number.isFinite(width) && width > 0)) return false
     const rounded = widths.map((width) => Math.max(1, Math.round(width * 100) / 100))
-    dispatch?.(writeGridWidths(state, state.tr, target, rounded))
+    dispatch?.(writeGridWidths(state.tr, target, rounded))
     return true
   }
 }

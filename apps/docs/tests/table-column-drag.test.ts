@@ -4,6 +4,7 @@ import { parseDocx } from '@genoffice/docx-engine'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildDocx } from '../../../packages/docx-engine/tests/helpers/build-docx'
 import { blocksToPmDoc, pmTableToModel, type PmNode } from '../src/renderer/editor/convert'
+import { setColumnLayout } from '../src/renderer/editor/column-layout'
 import { editorExtensions } from '../src/renderer/editor/extensions'
 import { dragColumnBorder, tableColumnDragKey } from '../src/renderer/editor/table-column-drag'
 
@@ -31,6 +32,12 @@ describe('dragColumnBorder (Word border drag)', () => {
   it('stops at the minimum column width on either side of the border', () => {
     expect(dragColumnBorder([200, 200, 200], 0, 500, 624)).toEqual([360, 40, 200])
     expect(dragColumnBorder([200, 200, 200], 0, -500, 624)).toEqual([40, 360, 200])
+  })
+
+  it('keeps an existing narrow column at its width until its border moves', () => {
+    expect(dragColumnBorder([6, 648, 6], 0, 0, 660)).toEqual([6, 648, 6])
+    expect(dragColumnBorder([6, 648, 6], 1, 0, 660)).toEqual([6, 648, 6])
+    expect(dragColumnBorder([6, 648, 6], 0, 12, 660)).toEqual([18, 636, 6])
   })
 
   it('moves the table edge with the last border, never past the content width', () => {
@@ -126,6 +133,30 @@ describe('Word-style column border drag in the editor', () => {
     editor.destroy()
   })
 
+  it('keeps a mixed-section table on its sheet and freezes its displayed grid on drop', async () => {
+    const { editor, cells, table } = await openTable()
+    setColumnLayout(editor.view, [
+      { el: table, contentWPx: 620, marginLeftPx: 80, pageDx: 164.4, dx: 0, dy: 0 },
+    ])
+    // This imported 800px grid is displayed at 620px in its section.
+    // jsdom does not resolve the CSS layout, so supply the used box width.
+    editor.view.dom.style.setProperty('--section-content-w', '450px')
+    table.style.width = '620px'
+    vi.spyOn(table, 'getBoundingClientRect').mockReturnValue({ width: 620 } as DOMRect)
+    expect(pressHandle(editor, cells[0], 204)).toBe(true)
+    window.dispatchEvent(mouse('mousemove', 228))
+    table.querySelector('td')!.dispatchEvent(mouse('mouseup', 228, 0))
+    await new Promise((resolve) => setTimeout(resolve, 5))
+
+    // Check the replacement NodeView before any pagination pass can repair it.
+    const committed = editor.view.dom.querySelector('table')!
+    expect(committed.classList.contains('doc-col-block')).toBe(true)
+    expect(committed.style.getPropertyValue('--page-cx')).toBe('164.4px')
+    const widths = gridOf(editor)
+    expect(widths).toEqual([231, 183, 207])
+    editor.destroy()
+  })
+
   it('Escape cancels the drag and restores the table', async () => {
     const { editor, cells, table } = await openTable()
     const styleBefore = table.getAttribute('style')
@@ -141,6 +172,24 @@ describe('Word-style column border drag in the editor', () => {
     ).toEqual(colsBefore)
     window.dispatchEvent(mouse('mouseup', 600, 0))
     expect(gridOf(editor)).toEqual([267, 267, 267])
+    editor.destroy()
+  })
+
+  it('starts an AutoFit Contents drag at the visible column boundaries', async () => {
+    const { editor, cells, table } = await openTable()
+    table.style.tableLayout = 'auto'
+    table.style.width = '660px'
+    const cols = table.querySelector('colgroup')!
+    cols.replaceChildren()
+    vi.spyOn(HTMLTableColElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+      this: HTMLTableColElement,
+    ) {
+      return { width: this === cols.children[1] ? 648 : 6 } as DOMRect
+    })
+    expect(pressHandle(editor, cells[0], 6)).toBe(true)
+    expect(parseFloat(cols.querySelector('col')!.style.width)).toBeCloseTo((6 / 660) * 100)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(cols.children).toHaveLength(0)
     editor.destroy()
   })
 

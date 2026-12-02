@@ -2969,6 +2969,12 @@ function spacingBorderPx(node: PmNode, cols: number): number[] {
   return cellSpacingBorderPx(cols, (node.attrs.borders as TableBordersAttr | null) ?? undefined)
 }
 
+function tableGridBorderPx(node: PmNode): number {
+  return node.attrs.cellSpacingTwips
+    ? spacingBorderPx(node, tableColCount(node)).reduce((sum, w) => sum + w, 0)
+    : outerBorderPx(node.attrs.borders as TableBordersAttr | null, tableEdgeBorders(node))
+}
+
 /** edge borders of a PM table; grid columns follow colspan/rowspan since convert.ts
  *  drops vMerge continuation cells from the row */
 export function tableEdgeBorders(node: PmNode): { left: BorderLine[]; right: BorderLine[] } {
@@ -3135,12 +3141,7 @@ export const DocTable = Node.create({
     // Word keeps the horizontal position, only the text no longer wraps beside it
     const suppressedFloatX = suppressedFloatLeftCss(node.attrs)
     // the collapsed box also spans the outer half-borders (Word straddles the outer gridlines)
-    const widthPx = node.attrs.widthPx
-      ? Number(node.attrs.widthPx) +
-        (node.attrs.cellSpacingTwips
-          ? spacingBorderPx(node, tableColCount(node)).reduce((sum, w) => sum + w, 0)
-          : outerBorderPx(node.attrs.borders as TableBordersAttr | null, tableEdgeBorders(node)))
-      : null
+    const widthPx = node.attrs.widthPx ? Number(node.attrs.widthPx) + tableGridBorderPx(node) : null
     const widthInput: TableWidthInput = {
       widthPx,
       widthPct: node.attrs.widthPct ? Number(node.attrs.widthPct) : null,
@@ -3627,7 +3628,7 @@ export const NativeTableSupport = Extension.create({
           },
         },
       }),
-      tableColumnDrag(),
+      tableColumnDrag(tableGridBorderPx),
       tableRowDrag(),
       columnResizing({ View: null, cellMinWidth: 40, lastColumnResizable: true }),
       tableEditing({ allowTableNodeSelection: true }),
