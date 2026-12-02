@@ -61,6 +61,7 @@ import { linkTarget } from './editor/link-actions'
 import { FieldDialog } from './components/FieldDialog'
 import { DocumentCanvas } from './components/DocumentCanvas'
 import { locatePageLead } from './editor/page-lead-anchor'
+import { sourceCompositionKey } from './editor/source-composition'
 import { AuthoredDocument, AuthoredEditor } from './editor/authored-document'
 import {
   activePrintCapture,
@@ -146,6 +147,7 @@ import {
   type PictureWatermarkSpec,
   type Watermark,
   type WatermarkSpec,
+  readSections,
   type CommentImage,
 } from '@genoffice/docx-engine'
 import type { AiDocContent, MenuCommand, MergeDataSource, OpenDocxResult } from '../shared/ipc'
@@ -468,7 +470,7 @@ import {
 import { installSelectionBar } from './editor/selection-bar'
 import type { CompareEntry } from './editor/compare'
 import { collectHeadings } from './editor/headings'
-import { applyTocPageDisplays, backfillTocAnchors } from './editor/toc-refresh'
+import { applyTocPageDisplays, backfillTocAnchors, tocBookmarkPages } from './editor/toc-refresh'
 import { setSelectionAlign } from './editor/direction'
 
 import {
@@ -1423,7 +1425,12 @@ export function App({
 
   const editorRef = useRef<Editor | null>(null)
   const zoteroControllerRef = useRef<ZoteroDocumentController | null>(null)
-  const [modelOwner, setModelOwner] = useState<AuthoredDocument | null>(null)
+  const [authoredBody, setAuthoredBody] = useState<{
+    owner: AuthoredDocument
+    native: boolean
+  } | null>(null)
+  const openedOwner = authoredBody?.owner
+  const modelOwner = authoredBody && !authoredBody.native ? authoredBody.owner : null
   const [modelPending, setModelPending] = useState(false)
   const [modelViewportEnabled] = useState(() => {
     try {
@@ -1688,8 +1695,110 @@ export function App({
       forceRender()
     },
   })
-  const editor = modelOwner?.editor ?? nativeEditor
-  useEffect(() => () => modelOwner?.destroy(), [modelOwner])
+  const editor = openedOwner?.editor ?? nativeEditor
+  useEffect(() => () => openedOwner?.destroy(), [openedOwner])
+  const liveOwner = useRef(openedOwner)
+  liveOwner.current = openedOwner
+  const nativeHandoff = useRef<{
+    holder: HTMLElement
+    scrollTop: number
+    focus: boolean
+    selection: EditorState['selection']
+  } | null>(null)
+  const deferredNativeScroll = useRef<{
+    owner: AuthoredDocument
+    top: number
+    selection: EditorState['selection']
+  } | null>(null)
+  const pendingNative = useRef<(() => void) | undefined>(undefined)
+  useEffect(() => () => pendingNative.current?.(), [openedOwner])
+  const showNativeBody = useCallback(() => {
+    const body = modelOwner
+    const host = modelHost.current
+    if (
+      !body ||
+      liveOwner.current !== body ||
+      !host ||
+      body.editor.isDestroyed ||
+      body.editor.nativeMounted
+    )
+      return
+    if (sourceCompositionKey.getState(body.read().state)) {
+      if (!pendingNative.current) {
+        const afterInput = () => {
+          if (sourceCompositionKey.getState(body.read().state)) return
+          pendingNative.current?.()
+          queueMicrotask(showNativeBody)
+        }
+        body.editor.on('transaction', afterInput)
+        pendingNative.current = () => {
+          body.editor.off('transaction', afterInput)
+          pendingNative.current = undefined
+        }
+      }
+      return
+    }
+    const holder = document.createElement('div')
+    const scrollTop = scrollContainerRef.current?.scrollTop ?? 0
+    const focus = host.contains(document.activeElement)
+    host.append(holder)
+    try {
+      body.editor.mountNative(holder)
+    } catch (error) {
+      holder.remove()
+      throw error
+    }
+    nativeHandoff.current = { holder, scrollTop, focus, selection: body.editor.state.selection }
+    modelSession.current?.destroy()
+    modelSession.current = null
+    setAuthoredBody({ owner: body, native: true })
+    setModelPending(false)
+  }, [modelOwner])
+  useLayoutEffect(() => {
+    const handoff = nativeHandoff.current
+    if (!handoff) return
+    nativeHandoff.current = null
+    // EditorContent has moved the mounted view into its React-owned wrapper.
+    if (!handoff.holder.childElementCount) handoff.holder.remove()
+    if (handoff.focus) openedOwner?.editor.view.focus()
+    const scroll = scrollContainerRef.current
+    if (scroll && openedOwner?.editor.state.selection.eq(handoff.selection)) {
+      scroll.scrollTop = handoff.scrollTop
+      if (Math.abs(scroll.scrollTop - handoff.scrollTop) > 1)
+        deferredNativeScroll.current = {
+          owner: openedOwner,
+          top: handoff.scrollTop,
+          selection: handoff.selection,
+        }
+    }
+  }, [modelOwner, openedOwner])
+  useLayoutEffect(() => {
+    const pending = deferredNativeScroll.current
+    const scroll = scrollContainerRef.current
+    if (!pending || !scroll) return
+    const discard = () => {
+      deferredNativeScroll.current = null
+    }
+    if (
+      pending.owner !== openedOwner ||
+      !openedOwner.editor.state.selection.eq(pending.selection)
+    ) {
+      discard()
+      return
+    }
+    if (pageLayoutRef.current) {
+      scroll.scrollTop = pending.top
+      discard()
+      return
+    }
+    // The raw native body can be much shorter until its page gaps are ready.
+    // An intervening user navigation supersedes restoration of the old offset.
+    const events = ['wheel', 'pointerdown', 'touchstart', 'keydown'] as const
+    for (const event of events) scroll.addEventListener(event, discard, { passive: true })
+    return () => {
+      for (const event of events) scroll.removeEventListener(event, discard)
+    }
+  }, [openedOwner, modelOwner, layoutRev])
   useEffect(() => {
     saveTrackChangesOptions(tcOptions)
     trackChangesOptionsState.current = tcOptions
@@ -2342,7 +2451,10 @@ export function App({
 
   // Split pane: keep the read-only bottom copy in sync with the editor (debounced)
   useEffect(() => {
-    if (!splitView || !editor || modelOwner) return
+    if (!splitView || !editor) {
+      setSplitHtml('')
+      return
+    }
     const sync = () => setSplitHtml(scriptFontHtml(editor.getHTML()))
     sync()
     let timer = 0
@@ -2355,7 +2467,7 @@ export function App({
       window.clearTimeout(timer)
       editor.off('update', onUpdate)
     }
-  }, [splitView, editor, modelOwner])
+  }, [splitView, editor])
 
   // Mixed-paper menu export: after the preview mounts and renders, the merge export resumes automatically
   const pendingMixedExportRef = useRef<PendingPdfExport | false>(false)
@@ -2428,56 +2540,66 @@ export function App({
     [modelOwner],
   )
   fileCtxRef.current = {
+    documentForSave: modelOwner
+      ? async (state) => (await modelSession.current?.documentForSave(state)) ?? state.doc
+      : undefined,
     getCommittedDocument: () => fileCtxRef.current.doc,
     getHtmlFlow: () => htmlFlow.current,
     captureOutputBody,
     commitDocumentState: (operation) => flushSync(operation),
-    prepareBody:
-      modelViewportEnabled && nativeEditor
-        ? ({ source, configure, signal }) => {
-            signal.throwIfAborted()
-            const owner = new AuthoredEditor(editorExtensions)
-            try {
-              configure(owner)
-              owner.setOptions({ editorProps: nativeEditor.options.editorProps })
-              const sourceDocument = owner.schema.nodeFromJSON(source)
-              owner.on('update', nativeEditor.options.onUpdate)
-              owner.on('focus', nativeEditor.options.onFocus)
-              owner.on('selectionUpdate', nativeEditor.options.onSelectionUpdate)
-              return {
-                editor: owner,
-                activate: () => {
-                  // Layout plugins derive their initial decorations from this
-                  // document's committed typography and spacing settings.
-                  const body = new AuthoredDocument(owner, sourceDocument, (accepted) => {
-                    if (accepted.some((tr) => tr.docChanged)) {
-                      pageLayoutRef.current = null
-                      setModelPending(true)
-                    }
-                    modelSession.current?.refresh(accepted)
-                  })
-                  if (!modelOwner) {
-                    // React detaches the old EditorContent. Retain a blank
-                    // native editor for New and for files using that surface.
-                    nativeEditor.view.updateState(
-                      EditorState.create({
-                        schema: nativeEditor.schema,
-                        plugins: nativeEditor.state.plugins,
-                      }),
-                    )
+    canPrepareBody: (parsed, tier) =>
+      (!!modelViewportEnabled || (!embedded && tier === 'lite')) &&
+      !parsed.footnotes.length &&
+      !parsed.endnotes.length &&
+      !parsed.inks.length &&
+      readSections(parsed).every(
+        (part) => sectionColumns(part) === 1 && !sectionVertical(part.settings),
+      ),
+    prepareBody: nativeEditor
+      ? ({ source, configure, signal }) => {
+          signal.throwIfAborted()
+          const owner = new AuthoredEditor(editorExtensions)
+          try {
+            configure(owner)
+            owner.setOptions({ editorProps: nativeEditor.options.editorProps })
+            const sourceDocument = owner.schema.nodeFromJSON(source)
+            owner.on('update', nativeEditor.options.onUpdate)
+            owner.on('focus', nativeEditor.options.onFocus)
+            owner.on('selectionUpdate', nativeEditor.options.onSelectionUpdate)
+            return {
+              editor: owner,
+              activate: () => {
+                // Layout plugins derive their initial decorations from this
+                // document's committed typography and spacing settings.
+                const body = new AuthoredDocument(owner, sourceDocument, (accepted) => {
+                  if (accepted.some((tr) => tr.docChanged)) {
+                    pageLayoutRef.current = null
+                    setModelPending(true)
                   }
-                  setModelPending(true)
-                  setPageInfo({ current: 1, total: 1 })
-                  setModelOwner(body)
-                },
-                discard: () => owner.destroy(),
-              }
-            } catch (error) {
-              owner.destroy()
-              throw error
+                  modelSession.current?.refresh(accepted)
+                })
+                if (!modelOwner) {
+                  // React detaches the old EditorContent. Retain a blank
+                  // native editor for New and for files using that surface.
+                  nativeEditor.view.updateState(
+                    EditorState.create({
+                      schema: nativeEditor.schema,
+                      plugins: nativeEditor.state.plugins,
+                    }),
+                  )
+                }
+                setModelPending(true)
+                setPageInfo({ current: 1, total: 1 })
+                setAuthoredBody({ owner: body, native: false })
+              },
+              discard: () => owner.destroy(),
             }
+          } catch (error) {
+            owner.destroy()
+            throw error
           }
-        : undefined,
+        }
+      : undefined,
     editor,
     doc,
     dirtyRef,
@@ -4254,7 +4376,7 @@ export function App({
   useLayoutEffect(() => {
     const host = modelHost.current
     const scroller = scrollContainerRef.current
-    const sourceEditor = modelOwner?.editor ?? nativeEditor
+    const sourceEditor = editor
     htmlFlow.current = undefined
     htmlFirstPageFloats.current = undefined
     if (!sourceEditor || !scroller || !doc || !section || !planProps) return
@@ -4346,7 +4468,7 @@ export function App({
       )
     }
     htmlFirstPageFloats.current = firstPageFloats
-    if (!modelOwner || !host) {
+    if (!modelOwner || !host || modelOwner.editor.nativeMounted) {
       htmlFlow.current = (...args) => makeFlow(paperGeometry().geoms)(...args)
       return
     }
@@ -4390,7 +4512,7 @@ export function App({
       tocSource: doc.parsed.blocks,
       firstPageFloats,
       isolated:
-        modelViewportEnabled === 'isolated'
+        modelViewportEnabled !== '1'
           ? { environment: modelLayoutEnvironment(doc.parsed), attributes, source: sourceData }
           : undefined,
       paintPaper: (page, cut, total, sectionPages) =>
@@ -4446,7 +4568,11 @@ export function App({
         setModelPending(false)
         setLayoutRev((value) => value + 1)
       },
-      onError: (error) => setStatus(t('appOpenFailed', { error: String(error) })),
+      onUnavailable: showNativeBody,
+      onError: (error) => {
+        setStatus(t('appOpenFailed', { error: String(error) }))
+        showNativeBody()
+      },
     }
     if (modelSession.current) {
       pageLayoutRef.current = null
@@ -4457,7 +4583,8 @@ export function App({
     return () => scroller.removeEventListener('scroll', locate)
   }, [
     modelOwner,
-    nativeEditor,
+    editor,
+    showNativeBody,
     modelViewportEnabled,
     doc,
     section,
@@ -4484,6 +4611,40 @@ export function App({
     pendingWatermarkImage,
     viewMode,
     readMode,
+  ])
+
+  useLayoutEffect(() => {
+    if (
+      modelOwner &&
+      (inkAnnotations.length ||
+        inkTool !== 'select' ||
+        isProtected ||
+        readMode ||
+        viewMode !== 'print' ||
+        multipageMode ||
+        hfAreaEditRequest ||
+        hfEditing ||
+        footnotes.length ||
+        endnotes.length ||
+        hasVertical ||
+        colMode !== 'none')
+    )
+      showNativeBody()
+  }, [
+    modelOwner,
+    inkAnnotations,
+    inkTool,
+    isProtected,
+    readMode,
+    viewMode,
+    multipageMode,
+    hfAreaEditRequest,
+    hfEditing,
+    footnotes,
+    endnotes,
+    hasVertical,
+    colMode,
+    showNativeBody,
   ])
 
   // real TOC page-number backfill: each heading's (docHeading) page from the
@@ -5124,7 +5285,8 @@ export function App({
           return formatPageNumber(nums[idx - 1] ?? idx, fmt)
         })
         const tr = editor.state.tr
-        if (applyTocPageDisplays(editor.state.doc, tr, headings, displays)) {
+        const pageOfBookmark = tocBookmarkPages(doc?.parsed.blocks ?? [], { blocks, cuts })
+        if (applyTocPageDisplays(editor.state.doc, tr, headings, displays, pageOfBookmark)) {
           tr.setMeta('addToHistory', false)
           const before = editor.state.doc
           editor.view.dispatch(tr)
@@ -7371,6 +7533,10 @@ export function App({
     const si = Number(el.dataset.hfSection ?? 0)
     const variant = (el.dataset.hfVariant as HfView | undefined) ?? 'default'
     const pageIdx = Number(el.dataset.hfPageIdx ?? 0)
+    if (modelOwner) {
+      openHfEditorRef.current(kind, pageIdx)
+      return
+    }
     const page = el.dataset.hfPage ?? '1'
     const resolved = hfResolveAt(si, kind, variant)
     const value = resolved.value ?? { text: '' }
@@ -7435,7 +7601,17 @@ export function App({
   const lastPageNoText = lastPageNo?.text ?? String(pageInfo.total)
   const lastPageIdx = Math.max(0, pageInfo.total - 1)
   /** open the strip editor for `kind` on page `pageIdx` (default: the document's first header / last footer) */
+  const nativeStoryRequest = useRef<{
+    owner: AuthoredDocument
+    kind: 'header' | 'footer'
+    pageIdx?: number
+  } | null>(null)
   const openHfEditor = (kind: 'header' | 'footer', pageIdx?: number) => {
+    if (modelOwner) {
+      nativeStoryRequest.current = { owner: modelOwner, kind, pageIdx }
+      showNativeBody()
+      return
+    }
     hfEditorRef.current?.exit()
     const edge =
       pageIdx === undefined || (kind === 'header' ? pageIdx === 0 : pageIdx === lastPageIdx)
@@ -7449,6 +7625,26 @@ export function App({
   }
   const openHfEditorRef = useRef(openHfEditor)
   openHfEditorRef.current = openHfEditor
+  useLayoutEffect(() => {
+    const request = nativeStoryRequest.current
+    if (!request || modelOwner) return
+    if (request.owner !== openedOwner) {
+      nativeStoryRequest.current = null
+      return
+    }
+    const { kind, pageIdx } = request
+    const edge =
+      pageIdx === undefined || (kind === 'header' ? pageIdx === 0 : pageIdx === lastPageIdx)
+    if (
+      !edge &&
+      !modelHost.current?.querySelector(
+        `.page-gap-hf.page-hf-${kind}[data-hf-page-idx="${pageIdx}"]`,
+      )
+    )
+      return
+    nativeStoryRequest.current = null
+    openHfEditorRef.current(kind, pageIdx)
+  }, [openedOwner, modelOwner, lastPageIdx, layoutRev])
   // floating header pictures: moved and resized in header editing, reached from
   // the body by a double-click (Word)
   const hfFloatEditRef = useRef({ open: openHfEditor, commit: commitHfPictureAt, editable: false })
@@ -7571,7 +7767,7 @@ export function App({
   // the image viewer stays on the context menu
   const onDocDoubleClick = useCallback((e: ReactMouseEvent) => {
     const target = e.target as HTMLElement
-    if (!target.closest('.doc-page')) return
+    if (!target.closest('.doc-page, [data-model-viewport]')) return
     const gap = target.closest('.page-gap-hf') as HTMLElement | null
     if (gap) startGapHfEditRef.current(gap)
   }, [])
@@ -8322,8 +8518,8 @@ export function App({
     printAutoOpenedPreviewRef.current = false
     docsCommands.releaseAll()
     docsAnnotations.reset()
-    if (!prepared && modelOwner && nativeEditor) {
-      setModelOwner(null)
+    if (!prepared && openedOwner && nativeEditor) {
+      setAuthoredBody(null)
       return nativeEditor
     }
   }
@@ -9578,7 +9774,7 @@ export function App({
                               }
                             />
                           )}
-                        {!modelOwner && <EditorContent editor={nativeEditor} />}
+                        {!modelOwner && <EditorContent editor={editor} />}
                         {/* footnotes already shown per page in page gaps aren't repeated at the end (last page's footnotes still live here) */}
                         {!modelOwner && (
                           <PageFootnotes
@@ -9692,7 +9888,7 @@ export function App({
                   <div className="start-screen start-booting">{t('appStartOpening')}</div>
                 )}
               </main>
-              {doc && !modelOwner && splitView && (
+              {doc && splitView && (
                 <div className="split-pane">
                   <div className="split-pane-bar">
                     <span>{t('appSplitPaneLabel')}</span>

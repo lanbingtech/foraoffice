@@ -1,6 +1,10 @@
 import type { Node as DocumentNode } from '@tiptap/pm/model'
 import { EditorState } from '@tiptap/pm/state'
 import { AuthoredEditor } from './editor/authored-document'
+import {
+  measureLayoutKeyboardBoundaries,
+  type DocumentKeyboardBoundaries,
+} from './editor/document-keyboard-boundary'
 import { editorExtensions } from './editor/extensions'
 import { createModelMeasurePreparation } from './editor/model-measure-presentation'
 import { createModelMeasureWindow } from './editor/model-measure-window'
@@ -117,6 +121,7 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
     begin: Begin
     items: SourceBlock[]
     layout: Layout
+    keyboardBoundaries: DocumentKeyboardBoundaries
     natural?: ModelLayoutSeed
   }[] = []
   let active:
@@ -211,7 +216,11 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
     // projected decorations. Page/locate requests use this distinct view in order.
     let reader: ModelFlowSource | undefined
     let publishedPages = 0
-    function publish(layout: Layout, partial: boolean) {
+    function publish(
+      layout: Layout,
+      partial: boolean,
+      keyboardBoundaries?: DocumentKeyboardBoundaries,
+    ) {
       signal.throwIfAborted()
       const pages = modelViewportPages(layout, settings, init!.fallback)
       if (partial) pages.pop()
@@ -230,7 +239,7 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
         revision: begin.revision,
         publication,
         partial,
-        layout: { ...geometry, out: output },
+        layout: { ...geometry, out: output, keyboardBoundaries },
       })
     }
     const hit = completed.findIndex(
@@ -239,7 +248,7 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
     if (hit >= 0) {
       const [entry] = completed.splice(hit, 1)
       completed.unshift(entry)
-      publish({ ...entry.layout, document: doc }, false)
+      publish({ ...entry.layout, document: doc }, false, entry.keyboardBoundaries)
       return
     }
     const source = sourceFor(signal)
@@ -277,8 +286,13 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
         },
         begin.prefix ? (layout) => publish(layout, true) : undefined,
       )
-      publish(complete, false)
-      completed.unshift({ begin, items, layout: complete, natural })
+      const keyboardBoundaries = await measureLayoutKeyboardBoundaries(
+        { ...source, rowFills: complete.rowFills },
+        complete,
+        settings,
+      )
+      publish(complete, false, keyboardBoundaries)
+      completed.unshift({ begin, items, layout: complete, natural, keyboardBoundaries })
       if (completed.length > 2) completed.pop()
     } finally {
       source.window.destroy()

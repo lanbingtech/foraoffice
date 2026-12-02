@@ -45,6 +45,32 @@ export class AuthoredEditor extends Editor {
     })
   }
 
+  nativeMounted = false
+
+  /** Mount the same authoritative state, including history and stored marks.
+   * Tiptap installs a new plugin configuration on mount; do that on an empty
+   * body before attaching the actual state and constructing its native DOM. */
+  mountNative(host: HTMLElement): void {
+    if (this.nativeMounted) return
+    const state = this.state
+    const dispatch = this.dispatchAuthored
+    const accept = this.acceptAuthored
+    this.dispatchAuthored = undefined
+    this.acceptAuthored = undefined
+    try {
+      super.view.updateState(EditorState.create({ schema: this.schema }))
+      this.mount(host)
+      super.view.updateState(state)
+      this.nativeMounted = true
+    } catch (error) {
+      this.unmount()
+      super.view.updateState(state)
+      this.dispatchAuthored = dispatch
+      this.acceptAuthored = accept
+      throw error
+    }
+  }
+
   applyAuthored(transaction: Transaction): void {
     if (this.beforeAcceptance) throw new Error('Cannot dispatch from beforeTransaction')
     super.view.dispatch(transaction)

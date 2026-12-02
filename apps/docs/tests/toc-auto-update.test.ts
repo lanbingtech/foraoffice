@@ -9,7 +9,11 @@ import { generateTocFieldXml, parseDocx } from '@genoffice/docx-engine'
 import { buildDocx } from '../../../packages/docx-engine/tests/helpers/build-docx'
 import { blocksToPmDoc, pmDocToSavePlan, type PmNode } from '../src/renderer/editor/convert'
 import { editorExtensions } from '../src/renderer/editor/extensions'
-import { applyTocPageDisplays, refreshOutputToc } from '../src/renderer/editor/toc-refresh'
+import {
+  applyTocPageDisplays,
+  refreshOutputToc,
+  tocBookmarkPages,
+} from '../src/renderer/editor/toc-refresh'
 import { createModelMeasureWindow } from '../src/renderer/editor/model-measure-window'
 import { completedOutputLayout } from '../src/renderer/editor/model-viewport-session'
 
@@ -81,6 +85,58 @@ function tocRights(editor: Editor): string[] {
 }
 
 describe('applyTocPageDisplays', () => {
+  it('saves the page of a plain PAGEREF bookmark without making the entry a hyperlink', async () => {
+    const title = 'Summary'
+    const [entry] = generateTocFieldXml([{ level: 1, text: title, pageNo: 19 }])
+    const pageRef =
+      '<w:r><w:fldChar w:fldCharType="begin"/></w:r>' +
+      '<w:r><w:instrText> PAGE</w:instrText></w:r><w:r><w:instrText>REF &quot;Second&quot; </w:instrText></w:r>' +
+      '<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>19</w:t></w:r>' +
+      '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+    const heading = (id: number, name: string) =>
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:bookmarkStart w:id="${id}" w:name="${name}"/>` +
+      `<w:r><w:t>${title}</w:t></w:r><w:bookmarkEnd w:id="${id}"/></w:p>`
+    const parsed = await parseDocx(
+      await buildDocx({
+        bodyXml:
+          entry.replace('<w:r><w:rPr><w:noProof/></w:rPr><w:t>19</w:t></w:r>', pageRef) +
+          heading(1, 'First') +
+          heading(2, 'Second'),
+      }),
+    )
+    const editor = new Editor({
+      element: document.createElement('div'),
+      extensions: editorExtensions,
+      content: blocksToPmDoc(parsed.blocks) as never,
+    })
+    liveEditors.push(editor)
+    const pages = tocBookmarkPages(parsed.blocks, {
+      blocks: parsed.blocks.map(({ docxIndex }, i) => ({
+        docxIndex: docxIndex ?? undefined,
+        top: i * 100,
+      })),
+      cuts: [
+        { start: 0, display: 'i' },
+        { start: 150, display: 'ii' },
+      ],
+    })
+    const tr = editor.state.tr
+    const headings = [1, 2].map((pos) => ({ text: title, level: 1, pos }))
+    expect(applyTocPageDisplays(editor.state.doc, tr, headings, ['i', 'ii'], pages)).toBe(true)
+    expect(tr.doc.firstChild!.attrs.fieldDisplay.right).toBe('ii')
+    expect(tr.doc.firstChild!.attrs.fieldDisplay.anchor).toBeUndefined()
+    const unmatched = editor.state.tr
+    expect(
+      applyTocPageDisplays(
+        editor.state.doc,
+        unmatched,
+        [{ text: 'Unrelated', level: 1, pos: 1 }],
+        ['i'],
+        pages,
+      ),
+    ).toBe(false)
+    expect(unmatched.doc.firstChild!.attrs.fieldDisplay.right).toBe('19')
+  })
   it('invalidates the previous TOC geometry when a paper change keeps the same document', async () => {
     const { editor } = await openBlankDoc()
     const doc = editor.state.doc

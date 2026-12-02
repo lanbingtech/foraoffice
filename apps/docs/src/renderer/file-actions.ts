@@ -72,7 +72,7 @@ import { hfSaveOptions, type HfSectionState } from './hf-sections'
 import { fetchDocBytes } from './doc-bytes'
 import { parseDocxOffThread } from './parse-off-thread'
 import { PHASED_APPEND } from './editor/streaming-tail-guard'
-import { docTextLength, docWeight, openTierFor } from './large-document'
+import { docTextLength, docWeight, openTierFor, type OpenTier } from './large-document'
 import { documentToMarkdown } from './export-markdown'
 import { docStyleCss } from './doc-style-css'
 import { applyDocumentGlobals, configureImportedEditor } from './model-layout-environment'
@@ -163,6 +163,7 @@ export interface PreparedBody {
 
 export interface FileActionContext {
   beforeDocumentReplace?(prepared?: boolean): Editor | void
+  canPrepareBody?(parsed: ParsedDocFull, tier: OpenTier): boolean
   prepareBody?(input: {
     source: PmNode
     parsed: ParsedDocFull
@@ -171,6 +172,7 @@ export interface FileActionContext {
   }): PreparedBody | null | Promise<PreparedBody | null>
   /** Publish a replacement or saved baseline and its authored stores before lifecycle completion. */
   commitDocumentState?(operation: () => void): void
+  documentForSave?(state: EditorState): Promise<ProseMirrorNode>
   captureOutputBody?(signal: AbortSignal, state?: EditorState): Promise<CapturedOutputBody>
   editor: Editor | null
   doc: DocState | null
@@ -674,7 +676,8 @@ export async function loadFile(
       tier !== 'readOnly' &&
       !result.hosted?.readOnly &&
       !parsed.protection?.enforced &&
-      !parsed.writeProtection?.hash
+      !parsed.writeProtection?.hash &&
+      (ctx.canPrepareBody?.(parsed, tier) ?? true)
     ) {
       source = blocksToPmDoc(parsed.blocks, readSections(parsed), pmDocOptions(parsed))
       preparation = new AbortController()
@@ -1105,7 +1108,12 @@ export async function buildDocBytes(
   if (docGeneration !== generation) return null
   const { doc, editor } = ctx
   if (!doc || !editor) return null
-  const pmJson = pmOverride ?? (editor.getJSON() as PmNode)
+  const pmJson =
+    pmOverride ??
+    (ctx.documentForSave && ctx.dirtyRef.current
+      ? ((await ctx.documentForSave(editor.state)).toJSON() as PmNode)
+      : (editor.getJSON() as PmNode))
+  if (docGeneration !== generation) return null
   const plan = pmDocToSavePlan(pmJson, doc.parsed.blocks)
   // chart data edits patch the chart's own zip part, not the body XML
   const partXml: Record<string, string> = {}
@@ -1859,7 +1867,7 @@ export function printDoc(ctx: FileActionContext): void {
 }
 
 function authoredOutputState(ctx: FileActionContext): EditorState | undefined {
-  if (!(ctx.editor instanceof AuthoredEditor)) return
+  if (!(ctx.editor instanceof AuthoredEditor) || ctx.editor.nativeMounted) return
   window.dispatchEvent(new Event('ai-docs-commit-tables'))
   return ctx.editor.state
 }
@@ -1868,7 +1876,7 @@ function nativeTocOutputState(ctx: Pick<FileActionContext, 'editor' | 'dirtyRef'
   const editor = ctx.editor
   if (
     !editor ||
-    editor instanceof AuthoredEditor ||
+    (editor instanceof AuthoredEditor && !editor.nativeMounted) ||
     !editor.view.dom.querySelector('.doc-toc-page')
   )
     return

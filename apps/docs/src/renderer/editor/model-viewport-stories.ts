@@ -63,6 +63,7 @@ export function modelPageStories(options: {
         },
       })
       Object.assign(strip.style, {
+        pointerEvents: 'auto',
         left: `${left}px`,
         width: `${box.contentWidth}px`,
         transform: 'none',

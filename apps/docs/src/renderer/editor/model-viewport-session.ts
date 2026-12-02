@@ -1,6 +1,8 @@
 import type { Block, SectionSettings } from '@genoffice/docx-engine'
 import type { Editor } from '@tiptap/core'
-import type { EditorState, Transaction } from '@tiptap/pm/state'
+import { TextSelection, type EditorState, type Transaction } from '@tiptap/pm/state'
+import { readDocumentKeyboardBoundary } from './document-keyboard-boundary'
+import type { WireLayout } from '../model-layout-protocol'
 import type { EditorView } from '@tiptap/pm/view'
 import { sectionPageCounts } from '../pagination-slices'
 import { alignJoinedParagraphs } from '../pagination-measure'
@@ -13,8 +15,15 @@ import { mapPlanElements, type PlanOf } from '../pagination-plan'
 import type { ModelRowFills } from '../pagination-model-tables'
 import { paginateModelDocument, type ModelPageSettings } from '../pagination-model-layout'
 import type { AuthoredDocument } from './authored-document'
-import { refreshOutputToc, type TocGeometry } from './toc-refresh'
+import {
+  applyTocPageDisplays,
+  measuredHeadingPages,
+  refreshOutputToc,
+  tocBookmarkPages,
+  type TocGeometry,
+} from './toc-refresh'
 import { locateModelViewportTarget } from './model-viewport-navigation'
+import { installViewportPointerSelection } from './viewport-pointer-selection'
 import {
   modelViewportPages,
   readModelViewportPage,
@@ -26,7 +35,8 @@ import {
   type ViewportSurface,
 } from './viewport-surface'
 
-type Layout = Awaited<ReturnType<typeof paginateModelDocument>>
+type Layout = Awaited<ReturnType<typeof paginateModelDocument>> &
+  Pick<WireLayout, 'keyboardBoundaries'>
 type Publication = {
   partial: boolean
   layout: Layout
@@ -100,6 +110,7 @@ export interface ModelViewportOptions {
   ): DocumentFragment
   onPrefix?(pages: ModelViewportPage[]): void
   onLayout(layout: Layout, pages: ModelViewportPage[]): void
+  onUnavailable?(page: number, reason: string): void
   onError(error: unknown): void
 }
 
@@ -231,6 +242,7 @@ export function startModelViewport(options: ModelViewportOptions) {
   let revision = -1
   let seed: ModelLayoutSeed | undefined
   let editTimer = 0
+  let completeLayout: (() => Promise<void>) | undefined
   let publication = 0
   let generation = 0
   let disposed = false
@@ -247,19 +259,29 @@ export function startModelViewport(options: ModelViewportOptions) {
       }
     | undefined
   const mounts = new Map<number, PageMount>()
+  installViewportPointerSelection(
+    canvas,
+    owner,
+    (target) => {
+      for (const { surface } of mounts.values()) {
+        if (surface.view?.dom.contains(target)) return surface
+      }
+    },
+    lifetime.signal,
+  )
   let dispatching: number | undefined
   let active: number | undefined
   let sequence = 0
-  let navigation: { source: Publication; position: number; revision: number } | undefined
+  let navigation: { document: EditorState['doc']; position: number; focus?: boolean } | undefined
   let navigationSequence = 0
   function navigate(request: ViewportRangeRequest) {
-    if (!result || request.revision !== revision) return
+    const source = owner.read()
+    if (request.revision !== source.revision) return
     if (request.reason === 'navigation' || request.reason === 'selection') {
-      if (result.layout.document !== owner.read().state.doc) return
       navigation = {
-        source: result,
+        document: source.state.doc,
         position: request.target?.from ?? request.selection.head,
-        revision,
+        focus: request.focus,
       }
       navigationSequence++
     }
@@ -292,6 +314,37 @@ export function startModelViewport(options: ModelViewportOptions) {
       },
       editable: () => editor.options.editable !== false,
       requestRange: navigate,
+      documentBoundary: (edge, extend) => {
+        const layout = completedOutputLayout(result, owner.read().state.doc)
+        const position = layout?.keyboardBoundaries?.[edge]
+        if (position != null) return position
+        // A pending or unsupported layout has no reliable visual caret boundary.
+        // Complete this command on the same document in its native presentation.
+        options.onUnavailable?.(index, 'document-keyboard-boundary')
+        if (!owner.editor.nativeMounted) return undefined
+        const view = owner.editor.view
+        view.focus()
+        const { state } = view
+        const target = readDocumentKeyboardBoundary(view, edge)
+        if (target == null) {
+          // A document without a text caret keeps the native browser's selection rules.
+          view.dom.ownerDocument
+            .getSelection()
+            ?.modify(
+              extend ? 'extend' : 'move',
+              edge === 'end' ? 'forward' : 'backward',
+              'documentboundary',
+            )
+        } else {
+          const head = state.doc.resolve(target)
+          view.dispatch(
+            state.tr
+              .setSelection(TextSelection.between(extend ? state.selection.$anchor : head, head))
+              .scrollIntoView(),
+          )
+        }
+        return 'handled'
+      },
       nodeViews: () => editor.extensionManager.nodeViews,
       attributes: { class: 'tiptap doc-page' },
       clipboard: {
@@ -310,6 +363,7 @@ export function startModelViewport(options: ModelViewportOptions) {
     }
     root.addEventListener('focusin', () => {
       active = index
+      schedule()
     })
     return { root, body, stories, surface, publication: -1 }
   }
@@ -325,8 +379,9 @@ export function startModelViewport(options: ModelViewportOptions) {
         const current: Publication | undefined = result
         if (!current || current.signal.aborted) break
         const request = navigation
-        navigation = undefined
-        if (request && request.source === current && request.revision === revision) {
+        if (request && owner.read().state.doc !== request.document) navigation = undefined
+        let focusPage: number | undefined
+        if (request && navigation === request && request.document === current.layout.document) {
           const serial = navigationSequence
           const target = await current.locate(request.position, active)
           if (
@@ -336,7 +391,10 @@ export function startModelViewport(options: ModelViewportOptions) {
             serial !== navigationSequence
           )
             continue
+          if (target || !current.partial) navigation = undefined
           if (target) {
+            if (request.focus && canvas.contains(host.ownerDocument.activeElement))
+              focusPage = target.index
             const scale = canvas.offsetWidth
               ? canvas.getBoundingClientRect().width / canvas.offsetWidth
               : 1
@@ -361,7 +419,10 @@ export function startModelViewport(options: ModelViewportOptions) {
         if (visible.size === 0 && current.pages.length)
           visible.add(top < 0 ? 0 : current.pages.length - 1)
         for (const [i, mount] of mounts) {
-          if (visible.has(i) || mount.surface.view?.composing) continue
+          // Wheel scrolling preserves the caret and pending keyboard input, even
+          // when the paragraph is outside the viewport. Only one root owns focus.
+          if (visible.has(i) || mount.surface.view?.composing || mount.surface.view?.hasFocus())
+            continue
           removePage(mount)
           mounts.delete(i)
           if (active === i) active = undefined
@@ -404,6 +465,10 @@ export function startModelViewport(options: ModelViewportOptions) {
           )
             break
           if ('unavailable' in body) {
+            if (options.onUnavailable) {
+              options.onUnavailable(i, body.unavailable)
+              return
+            }
             mount.body.hidden = true
             if (mount.repeat) mount.repeat.layer.hidden = true
             mount.publication = publication
@@ -454,6 +519,17 @@ export function startModelViewport(options: ModelViewportOptions) {
           if (status === 'needs-range')
             throw new Error(`Page ${i + 1} cannot map its content to the document`)
           mount.publication = publication
+        }
+        if (
+          focusPage !== undefined &&
+          !disposed &&
+          result === current &&
+          !navigation &&
+          active === focusPage &&
+          (host.ownerDocument.activeElement === host.ownerDocument.body ||
+            canvas.contains(host.ownerDocument.activeElement))
+        ) {
+          mounts.get(focusPage)?.surface.view?.focus()
         }
       } while (pending)
     } catch (error) {
@@ -559,13 +635,14 @@ export function startModelViewport(options: ModelViewportOptions) {
       }
     }
     win.clearTimeout(editTimer)
-    const start = () => {
-      void calculate().catch((error) => {
+    let calculation: Promise<void> | undefined
+    const start = () =>
+      (calculation ??= calculate().catch((error) => {
         if (!signal.aborted && !disposed) options.onError(error)
-      })
-    }
+      }))
+    completeLayout = start
     if (result) editTimer = win.setTimeout(start, 80)
-    else start()
+    else void start()
   }
   function reconfigure(next: ModelViewportOptions) {
     // A style or section change invalidates layout, while the live editing
@@ -598,6 +675,28 @@ export function startModelViewport(options: ModelViewportOptions) {
   return {
     refresh,
     reconfigure,
+    async documentForSave(state: EditorState) {
+      const doc = state.doc
+      if (!doc.content.content.some((node) => node.attrs.fieldDisplay?.kind === 'tocLine'))
+        return doc
+      let current: typeof completeLayout
+      do {
+        if (disposed || owner.read().state.doc !== doc || !completeLayout) return doc
+        current = completeLayout
+        win.clearTimeout(editTimer)
+        await current()
+      } while (current !== completeLayout)
+      const layout = completedOutputLayout(result, doc)
+      if (!layout?.cuts.length) return doc
+      const { headings, displays } = measuredHeadingPages(
+        doc,
+        layout,
+        owner.editor.storage.listNumbering?.styles,
+      )
+      const tr = state.tr
+      const pageOfBookmark = tocBookmarkPages(options.tocSource ?? [], layout)
+      return applyTocPageDisplays(doc, tr, headings, displays, pageOfBookmark) ? tr.doc : doc
+    },
     async captureOutputBody(
       caller: AbortSignal,
       state = owner.read().state,

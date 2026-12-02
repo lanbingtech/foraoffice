@@ -26,13 +26,20 @@ export function applyTocPageDisplays(
   tr: Transaction,
   headings: HeadingRef[],
   displays: Array<string | undefined>,
+  pageOfBookmark?: (name: string) => string | undefined,
 ): boolean {
-  return visitTocPageDisplays(doc, headings, displays, (pos, right) => {
-    const attrs = doc.nodeAt(pos)!.attrs
-    if (attrs.fieldDisplay.right === right) return false
-    tr.setNodeMarkup(pos, undefined, { ...attrs, fieldDisplay: { ...attrs.fieldDisplay, right } })
-    return true
-  })
+  return visitTocPageDisplays(
+    doc,
+    headings,
+    displays,
+    (pos, right) => {
+      const attrs = doc.nodeAt(pos)!.attrs
+      if (attrs.fieldDisplay.right === right) return false
+      tr.setNodeMarkup(pos, undefined, { ...attrs, fieldDisplay: { ...attrs.fieldDisplay, right } })
+      return true
+    },
+    pageOfBookmark,
+  )
 }
 
 function visitTocPageDisplays(
@@ -40,6 +47,7 @@ function visitTocPageDisplays(
   headings: HeadingRef[],
   displays: Array<string | undefined>,
   update: (pos: number, right: string) => boolean,
+  pageOfBookmark?: (name: string) => string | undefined,
 ): boolean {
   const pagesOfTitle = new Map<string, Array<string | undefined>>()
   headings.forEach((h, i) => {
@@ -57,14 +65,20 @@ function visitTocPageDisplays(
       kind?: string
       left?: string
       right?: string
+      anchor?: string
+      pageRef?: string
     } | null
     if (field?.kind !== 'tocLine') return
     const key = (field.left ?? '').trim()
     const list = pagesOfTitle.get(key)
+    // Only fields matched to authored headings participate in automatic save
+    // refresh. Other cached field results belong to the imported document.
     if (!list) return
     const nth = seen.get(key) ?? 0
     seen.set(key, nth + 1)
-    const right = list[Math.min(nth, list.length - 1)]
+    const anchor = field.pageRef ?? field.anchor
+    const bookmarked = list.length > 1 && anchor ? pageOfBookmark?.(anchor) : undefined
+    const right = bookmarked ?? list[Math.min(nth, list.length - 1)]
     if (right !== undefined && update(offset, right)) changed = true
   })
   return changed
@@ -82,31 +96,46 @@ function writePage(page: Element, right: string): boolean {
   return true
 }
 
+export function tocBookmarkPages(source: readonly TocBlock[], { blocks, cuts }: TocGeometry) {
+  // Most documents have no linked TOC. Build the index only when a line uses it.
+  let pages: Map<string, string> | undefined
+  return (name: string) => {
+    if (!cuts.length) return undefined
+    if (!pages) {
+      pages = new Map()
+      const tops = new Map(blocks.map((b) => [b.docxIndex, b.top]))
+      for (const b of source) {
+        if (b.docxIndex == null || (!b.bookmarks?.length && !b.hiddenBookmarks?.length)) continue
+        const top = tops.get(b.docxIndex)
+        if (top === undefined) continue
+        const page = cuts[pageOfY(cuts, top)].display
+        for (const anchor of b.bookmarks ?? []) pages.set(anchor, page)
+        for (const anchor of b.hiddenBookmarks ?? []) pages.set(anchor, page)
+      }
+    }
+    return pages.get(name)
+  }
+}
+
 export function backfillTocAnchors(
   lines: Iterable<HTMLElement>,
   source: readonly TocBlock[],
-  { blocks, cuts }: TocGeometry,
+  geometry: TocGeometry,
   dirty: boolean,
   assign = writePage,
 ) {
-  if (!cuts.length) return
-  const anchors = new Map<string, number>()
-  for (const b of source) {
-    if (b.docxIndex == null) continue
-    for (const name of b.bookmarks ?? []) anchors.set(name, b.docxIndex)
-    for (const name of b.hiddenBookmarks ?? []) anchors.set(name, b.docxIndex)
-  }
-  const tops = new Map(blocks.map((b) => [b.docxIndex, b.top]))
-  backfillTocPageDom(
-    lines,
-    (name) => {
-      const idx = anchors.get(name)
-      const top = idx === undefined ? undefined : tops.get(idx)
-      return top === undefined ? undefined : cuts[pageOfY(cuts, top)]?.display
-    },
-    dirty,
-    assign,
-  )
+  backfillTocPageDom(lines, tocBookmarkPages(source, geometry), dirty, assign)
+}
+
+/** Pages of the measured headings in document order, including section numbering. */
+export function measuredHeadingPages(doc: PmNode, geometry: TocGeometry, styles?: HeadingStyles) {
+  const headings = collectHeadings(doc, styles)
+  const tops = new Map(geometry.blocks.map((b) => [b.sourcePos, b.top]))
+  const displays = headings.map(({ pos }) => {
+    const top = tops.get(pos)
+    return top === undefined ? undefined : geometry.cuts[pageOfY(geometry.cuts, top)]?.display
+  })
+  return { headings, displays }
 }
 
 /** Populate field results on the frozen output view without changing the editable document. */
@@ -127,12 +156,7 @@ export function refreshOutputToc(
     return true
   }
   if (dirty) {
-    const headings = collectHeadings(view.state.doc, styles)
-    const tops = new Map(geometry.blocks.map((b) => [b.sourcePos, b.top]))
-    const displays = headings.map(({ pos }) => {
-      const top = tops.get(pos)
-      return top === undefined ? undefined : geometry.cuts[pageOfY(geometry.cuts, top)]?.display
-    })
+    const { headings, displays } = measuredHeadingPages(view.state.doc, geometry, styles)
     visitTocPageDisplays(view.state.doc, headings, displays, (pos, right) => {
       const node = view.nodeDOM(pos)
       const page = node instanceof Element && node.querySelector('.doc-toc-page')
