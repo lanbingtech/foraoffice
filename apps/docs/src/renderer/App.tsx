@@ -32,6 +32,7 @@ import type { CSSProperties, MouseEvent as ReactMouseEvent, SetStateAction } fro
 import { flushSync } from 'react-dom'
 import { EditorContent, useEditor } from '@tiptap/react'
 import type { Editor } from '@tiptap/core'
+import type { EditorView } from '@tiptap/pm/view'
 import { handleDocsControl, type ControlRequest } from './control'
 import { DOMParser as PmDOMParser, Slice as PmSlice } from '@tiptap/pm/model'
 import {
@@ -61,11 +62,24 @@ import { FieldDialog } from './components/FieldDialog'
 import { DocumentCanvas } from './components/DocumentCanvas'
 import { locatePageLead } from './editor/page-lead-anchor'
 import { AuthoredDocument, AuthoredEditor } from './editor/authored-document'
+import {
+  activePrintCapture,
+  cancelGroupedPrint,
+  outputResourcesSignal,
+  PRINT_CANVAS_PARKED,
+  PRINT_CANVAS_RESUMED,
+} from './print-capture'
 import { createModelMeasureWindow } from './editor/model-measure-window'
+import { withoutScreenTypography, type HtmlFlowFactory } from './editor/model-html-typography'
 import { createModelMeasurePreparation } from './editor/model-measure-presentation'
 import { modelLayoutEnvironment } from './model-layout-environment'
-import { modelPageStories } from './editor/model-viewport-stories'
-import { startModelViewport, type ModelViewportOptions } from './editor/model-viewport-session'
+import { modelPageStories, storyFloatImages } from './editor/model-viewport-stories'
+import {
+  captureModelOutputBody,
+  type CapturedOutputBody,
+  startModelViewport,
+  type ModelViewportOptions,
+} from './editor/model-viewport-session'
 import type { ModelPageSettings } from './pagination-model-layout'
 import { markdownPasteHtml } from './editor/markdown-paste'
 import { pasteTextSlice, singleCellPasteText } from './editor/paste-text'
@@ -186,7 +200,11 @@ import { EquationModal } from './components/EquationModal'
 import { HeaderFooterArea } from './components/HeaderFooterArea'
 import { PageFootnotes, PageEndnotes } from './components/PageNoteAreas'
 import type { NoteKind } from './note-format'
-import { PaginationPreview } from './components/PaginationPreview'
+import {
+  PaginationPreview,
+  settleHtmlPaperFields,
+  type OutputPaperSettings,
+} from './components/PaginationPreview'
 import { imageParaPaginationMeta, paraPaginationMeta, tableWidowOff } from './editor/para-flags'
 import {
   buildBlockPlan,
@@ -450,7 +468,7 @@ import {
 import { installSelectionBar } from './editor/selection-bar'
 import type { CompareEntry } from './editor/compare'
 import { collectHeadings } from './editor/headings'
-import { applyTocPageDisplays, backfillTocPageDom } from './editor/toc-refresh'
+import { applyTocPageDisplays, backfillTocAnchors } from './editor/toc-refresh'
 import { setSelectionAlign } from './editor/direction'
 
 import {
@@ -540,6 +558,7 @@ import {
   exportImages as exportImagesImpl,
   loadFile as loadFileImpl,
   newFile as newFileImpl,
+  openPagePreview,
   printDoc as printDocImpl,
   save as saveImpl,
   saveExplicit,
@@ -548,6 +567,8 @@ import {
   currentDocGeneration,
   type FileActionContext,
   type PendingPdfExport,
+  type RenderPrintPages,
+  type PreviewExportState,
 } from './file-actions'
 import { BlockIndex } from './pagination-index'
 import { isPhasedContentPending } from './phased-content'
@@ -996,7 +1017,59 @@ export function App({
   const [readMode, setReadMode] = useState(false)
   const [showGrid, setShowGrid] = useState(false)
   const [splitView, setSplitView] = useState(false)
-  const [showPagePreview, setShowPagePreview] = useState(false)
+  // A model-backed preview keeps the immutable editing revision selected by its command.
+  const nextPreviewKey = useRef(0)
+  const [previewSource, setPreviewSource] = useState<{
+    key: number
+    state?: EditorState
+    document?: EditorState['doc']
+    layoutVersion: unknown
+    backgroundOutput: boolean
+    dirty: boolean
+  } | null>(null)
+  const previewPageRenderer = useRef<RenderPrintPages | undefined>(undefined)
+  const showPagePreview = !!previewSource
+  const [readyPreview, setReadyPreview] = useState<{
+    source: typeof previewSource
+    count: number
+  } | null>(null)
+  const previewReady = !!previewSource && previewSource === readyPreview?.source
+  const onPreviewReady = useCallback(
+    (count: number, renderPages?: RenderPrintPages) => {
+      previewPageRenderer.current = renderPages
+      setReadyPreview({ source: previewSource, count })
+    },
+    [previewSource],
+  )
+  const setShowPagePreview = useCallback(
+    (show: boolean, state?: EditorState, backgroundOutput = false) => {
+      if (activePrintCapture()) return
+      if (!show) {
+        previewPageRenderer.current = undefined
+        setReadyPreview(null)
+        setPreviewSource(null)
+        return
+      }
+      const next = {
+        key: ++nextPreviewKey.current,
+        state,
+        document: state?.doc ?? fileCtxRef.current.editor?.state.doc,
+        layoutVersion: fileCtxRef.current.getOutputLayoutVersion?.(),
+        backgroundOutput,
+        dirty: dirtyRef.current,
+      }
+      setPreviewSource((previous) => {
+        return previous &&
+          previous.document === next.document &&
+          !!previous.state === !!next.state &&
+          previous.dirty === next.dirty &&
+          previous.layoutVersion === next.layoutVersion
+          ? previous
+          : next
+      })
+    },
+    [],
+  )
   const [splitHtml, setSplitHtml] = useState('')
   const [showFind, setShowFind] = useState(false)
   const [imageDragOver, setImageDragOver] = useState(false)
@@ -1011,6 +1084,7 @@ export function App({
   const cutsNow = useCallback(() => pageLayoutRef.current?.cuts, [])
   /** runs the debounced pagination pass now (set by the scheduler effect) */
   const flushPaginationRef = useRef<() => void>(() => {})
+  const parkedCanvasFonts = useRef<{ doc: DocState; reprobeHf: boolean } | null>(null)
   /** the current pass's layout, after any pending pass: readers that need
    *  the document as it stands (TOC numbers, the preview snapshot) */
   const layoutNow = useCallback((): PageLayout | null => {
@@ -2292,17 +2366,71 @@ export function App({
   const showPrintDialogRef = useRef(false)
   showPrintDialogRef.current = showPrintDialog
   // Chromium is capturing the live .pv-page sheets: Escape / Close must not unmount them
-  const [exportLocksPreview, setExportLocksPreview] = useState(false)
+  const [previewExportState, setPreviewExportState] = useState<PreviewExportState>('idle')
   // the dialog auto-opened the pagination preview: close it again with the dialog
   const printAutoOpenedPreviewRef = useRef(false)
 
   /** App state bundle for the extracted file actions (file-actions.ts); refreshed every render. */
+  const htmlFlow = useRef<HtmlFlowFactory | undefined>(undefined)
+  const htmlFirstPageFloats = useRef<ModelViewportOptions['firstPageFloats']>(undefined)
   const fileCtxRef = useRef<FileActionContext>(null as unknown as FileActionContext)
   // style-pane previews patch the parsed styles; a font-settle rebuild must keep them
   const liveStylesRef = useRef<{ parsed: ParsedDocFull; styles: Map<string, StyleInfo> } | null>(
     null,
   )
+  const htmlPaperSettings = useRef<OutputPaperSettings | null>(null)
+  const captureOutputBody = useCallback(
+    (
+      signal: AbortSignal,
+      state?: EditorState,
+      dirty = dirtyRef.current,
+      purpose: 'html' | 'paged' = 'html',
+    ) => {
+      const ctx = fileCtxRef.current
+      const paper = htmlPaperSettings.current
+      const canceled = AbortSignal.any([signal, outputResourcesSignal()])
+      const settle = paper
+        ? (
+            view: EditorView,
+            fields: NonNullable<CapturedOutputBody['refreshToc']>,
+            blockPlans?: CapturedOutputBody['blockPlans'],
+          ) => settleHtmlPaperFields(view, blockPlans ? { ...paper, blockPlans } : paper, fields)
+        : undefined
+      if (modelOwner) {
+        const session = modelSession.current
+        if (!session || ctx.editor !== modelOwner.editor)
+          throw new DOMException('Document output session is no longer active', 'AbortError')
+        return session.captureOutputBody(canceled, state, dirty, purpose, settle)
+      }
+      const source = htmlFlow.current
+      const editor = ctx.editor
+      const scroller = scrollContainerRef.current
+      const host = editor?.view.dom.closest<HTMLElement>('.page-wrap')
+      if (!editor || !state || !ctx.doc || !host || !scroller || !source || !settle)
+        throw new Error('Document paper geometry is unavailable')
+      return captureModelOutputBody(
+        { editor, host, scroller, source, firstPageFloats: htmlFirstPageFloats.current },
+        state,
+        canceled,
+        new Map(),
+        { dirty, source: ctx.doc.parsed.blocks },
+      ).then((body) => {
+        if (purpose === 'paged') return body
+        try {
+          settle(body.view, body.refreshToc!, body.blockPlans)
+          return body
+        } catch (error) {
+          body.destroy()
+          throw error
+        }
+      })
+    },
+    [modelOwner],
+  )
   fileCtxRef.current = {
+    getCommittedDocument: () => fileCtxRef.current.doc,
+    getHtmlFlow: () => htmlFlow.current,
+    captureOutputBody,
     commitDocumentState: (operation) => flushSync(operation),
     prepareBody:
       modelViewportEnabled && nativeEditor
@@ -2356,8 +2484,15 @@ export function App({
     saveInFlightRef,
     saveIncompleteRef,
     pendingMixedExportRef,
+    getPreviewPageRenderer: () => previewPageRenderer.current,
+    previewIsStale: () =>
+      !!previewSource &&
+      (previewSource.document !== fileCtxRef.current.editor?.state.doc ||
+        previewSource.dirty !== dirtyRef.current ||
+        previewSource.layoutVersion !== fileCtxRef.current.getOutputLayoutVersion?.()),
     bumpPendingExportTick: () => setPendingExportTick((n) => n + 1),
     printAutoOpenedPreviewRef,
+    setPreviewExportState,
     setShowPrintDialog,
     setStatus,
     setRecent,
@@ -3230,9 +3365,7 @@ export function App({
   )
   const exportImages = useCallback(() => exportImagesImpl(fileCtxRef.current), [])
   const printDoc = useCallback(() => printDocImpl(fileCtxRef.current), [])
-  const showPreview = useCallback(() => {
-    if (canOutputDocument(fileCtxRef.current, 'appPrintFailed')) setShowPagePreview(true)
-  }, [])
+  const showPreview = useCallback(() => openPagePreview(fileCtxRef.current), [])
 
   // for real-device verification: trigger export directly via CDP (same as __pageDebug)
   useEffect(() => {
@@ -3279,52 +3412,34 @@ export function App({
       setStatus(t('appExportPdfCanceled'))
       return
     }
-    // The ref keeps holding `pending` while the wait runs; every settle path
-    // must claim it (identity check + clear in one sync segment), so a loop
-    // superseded by a newer deferral dies silently instead of double-settling
-    // or exporting concurrently.
-    const claim = () => {
-      if (pendingMixedExportRef.current !== pending) return false
-      pendingMixedExportRef.current = false
-      return true
-    }
-    const timer = window.setTimeout(async () => {
-      // preview pages mount asynchronously; the export needs at least one.
-      // Never re-enter exportPdf without a page: the pageless paths would
-      // defer again (unbounded loop) or repeat an already-failed direct print.
-      for (let i = 0; i < 40 && !document.querySelector('.pv-page'); i++) {
-        await new Promise((r) => window.setTimeout(r, 250))
-        if (pendingMixedExportRef.current !== pending) return
-        if (!document.querySelector('.pagination-preview')) {
-          if (!claim()) return
-          pending.resolve(false)
-          setStatus(t('appExportPdfCanceled'))
-          return
-        }
-      }
-      if (!claim()) return
-      if (!document.querySelector('.pv-page')) {
-        pending.resolve(false)
-        setStatus(t('appExportPdfFailed', { error: 'pagination preview produced no pages' }))
-        return
-      }
-      setExportLocksPreview(true)
-      const ok = await exportPdf(pending.outPath).catch(() => false)
-      setExportLocksPreview(false)
-      // a Print the user started meanwhile owns the preview now
+    // Large output bodies can still be waiting for their fonts or images.
+    // Resume only after React has committed the complete set of preview sheets.
+    if (!previewReady) return
+    pendingMixedExportRef.current = false
+    void pending.resume().then((ok) => {
       if (pending.closePreview && !showPrintDialogRef.current) setShowPagePreview(false)
       pending.resolve(ok)
-    }, 1200)
-    return () => window.clearTimeout(timer)
-  }, [showPagePreview, pendingExportTick, exportPdf])
+    })
+  }, [showPagePreview, previewReady, pendingExportTick, setShowPagePreview])
+
+  const previewFailed = (error: unknown) => {
+    const pending = pendingMixedExportRef.current
+    pendingMixedExportRef.current = false
+    if (pending) pending.resolve(false)
+    printAutoOpenedPreviewRef.current = false
+    setShowPrintDialog(false)
+    setShowPagePreview(false)
+    setStatus(t(pending ? 'appExportPdfFailed' : 'appPrintFailed', { error: String(error) }))
+  }
 
   const closePrintDialog = useCallback(() => {
+    if (activePrintCapture()) return
     setShowPrintDialog(false)
     if (printAutoOpenedPreviewRef.current) {
       printAutoOpenedPreviewRef.current = false
       setShowPagePreview(false)
     }
-  }, [])
+  }, [setShowPagePreview])
 
   // ---- References: footnotes / endnotes ----
 
@@ -3964,9 +4079,9 @@ export function App({
   // the BlockPlan of the current editor state keyed by rendered element; built
   // per measure so a transaction between passes cannot leave it stale
   const blockPlans = useCallback(
-    (): PlanOf | undefined =>
-      editor && planProps
-        ? planByElement(editor.state.doc, editor.view, planProps, floatShiftsOf(editor.state))
+    (view = editor?.view): PlanOf | undefined =>
+      view && planProps
+        ? planByElement(view.state.doc, view, planProps, floatShiftsOf(view.state))
         : undefined,
     [editor, planProps],
   )
@@ -4139,17 +4254,105 @@ export function App({
   useLayoutEffect(() => {
     const host = modelHost.current
     const scroller = scrollContainerRef.current
-    if (!modelOwner || !host || !scroller || !doc || !section || !planProps) return
-    const hfHeights = hfSections.length ? hfHeightsOf(hfSections) : [singleHfPx]
-    const geoms = hfSections.length
-      ? colGeomsFor(sectionGeoms(hfSections, hfHeights, evenOddHf))
-      : [
+    const sourceEditor = modelOwner?.editor ?? nativeEditor
+    htmlFlow.current = undefined
+    htmlFirstPageFloats.current = undefined
+    if (!sourceEditor || !scroller || !doc || !section || !planProps) return
+    const paperGeometry = () => {
+      const hfHeights = hfSections.length ? hfHeightsOf(hfSections) : [singleHfPx]
+      const geoms = hfSections.length
+        ? colGeomsFor(sectionGeoms(hfSections, hfHeights, evenOddHf))
+        : [
+            {
+              contentHeight: twipsToPx(section.pageHeight) - effTopSingle - effBottomSingle,
+              forceBreak: false,
+              ...singleVariantGeom,
+            },
+          ]
+      return { hfHeights, geoms }
+    }
+    const sourceData = (state: EditorState) => ({
+      doc: state.doc,
+      plans: buildBlockPlan(state.doc, planProps, floatShiftsOf(state)),
+      marginTopPx: canvasTop,
+      hasVertical,
+      metaOf: blockMetaOf,
+    })
+    const pageLanguage = doc.parsed.autoHyphenation && doc.parsed.docDefaults?.lang
+    const attributes = { class: 'doc-page', ...(pageLanguage ? { lang: pageLanguage } : {}) }
+    const makeFlow =
+      (geoms: SectionGeom[]): HtmlFlowFactory =>
+      (state, measureHost, signal, purpose) => {
+        const data = sourceData(state)
+        const window = createModelMeasureWindow(
+          measureHost,
+          purpose === 'html-typography' || (purpose === 'output' && !modelOwner)
+            ? withoutScreenTypography(state)
+            : state,
           {
-            contentHeight: twipsToPx(section.pageHeight) - effTopSingle - effBottomSingle,
-            forceBreak: false,
-            ...singleVariantGeom,
+            attributes,
+            nodeViews: sourceEditor.extensionManager.nodeViews,
+            markViews: sourceEditor.extensionManager.markViews,
           },
-        ]
+        )
+        const prepare = createModelMeasurePreparation({
+          source: state,
+          sections: hfSections,
+          geoms,
+          plans: data.plans,
+          balanced: doc.parsed.balanceDbcsSpacing === true,
+          layoutOnlyImages: purpose ? 'output' : false,
+          signal,
+        })
+        return { ...data, signal, prepare, window }
+      }
+    const firstPageFloats = () => {
+      if (viewMode !== 'print' || readMode) return []
+      const first = hfSections[0]
+      const set = first?.settings ?? section
+      const pageNo = first?.pageNumberStart ?? 1
+      const variant = hfVariantOf(
+        hfSections.length > 1 ? first?.titlePg : titlePg,
+        true,
+        evenOddHf,
+        pageNo,
+      )
+      const images = hfResolveAt(0, 'header', variant).images
+      const floats = storyFloatImages(images, watermarkDirty, pendingWatermarkImage)
+      const margins = pageMargins(set, pageNo, mirrorMargins)
+      const hf = hfVariantReservedPx(
+        hfSections.length ? hfHeightsOf(hfSections)[0] : singleHfPx,
+        variant,
+      )
+      const box = sectionPageBox(set)
+      return floats.map((image) =>
+        makeHfFloatImgEl(
+          image,
+          {
+            pageW: box.width,
+            pageH: box.height,
+            marginLeft: twipsToPx(margins.left),
+            marginRight: twipsToPx(margins.right),
+            marginTop: effectiveTopPx(set, hf.headerPx),
+            marginBottom: effectiveBottomPx(set, hf.footerPx),
+            headerDist: box.headerDist,
+            sectMarginTop: twipsToPx(set.marginTop),
+            sectMarginBottom: twipsToPx(set.marginBottom),
+            paperX: pageLeftPx(set, paperWidthPx(hfSections, set)),
+            hostLeft: twipsToPx(set.marginLeft),
+          },
+          'lead',
+        ),
+      )
+    }
+    htmlFirstPageFloats.current = firstPageFloats
+    if (!modelOwner || !host) {
+      htmlFlow.current = (...args) => makeFlow(paperGeometry().geoms)(...args)
+      return
+    }
+    const { hfHeights, geoms } = paperGeometry()
+    const flow = makeFlow(geoms)
+    htmlFlow.current = flow
     const last = hfSections.at(-1)?.settings ?? section
     const settings: ModelPageSettings = {
       sections: hfSections,
@@ -4183,16 +4386,9 @@ export function App({
           : { current, total: frames.length },
       )
     }
-    const sourceData = (state: EditorState) => ({
-      doc: state.doc,
-      plans: buildBlockPlan(state.doc, planProps, floatShiftsOf(state)),
-      marginTopPx: canvasTop,
-      hasVertical,
-      metaOf: blockMetaOf,
-    })
-    const pageLanguage = doc.parsed.autoHyphenation && doc.parsed.docDefaults?.lang
-    const attributes = { class: 'doc-page', ...(pageLanguage ? { lang: pageLanguage } : {}) }
     const options: ModelViewportOptions = {
+      tocSource: doc.parsed.blocks,
+      firstPageFloats,
       isolated:
         modelViewportEnabled === 'isolated'
           ? { environment: modelLayoutEnvironment(doc.parsed), attributes, source: sourceData }
@@ -4216,24 +4412,7 @@ export function App({
       fallback: section,
       mirrorMargins,
       settings: () => settings,
-      source: (state, measureHost, signal) => {
-        const data = sourceData(state)
-        const editor = modelOwner.editor
-        const window = createModelMeasureWindow(measureHost, state, {
-          attributes,
-          nodeViews: editor.extensionManager.nodeViews,
-          markViews: editor.extensionManager.markViews,
-        })
-        const prepare = createModelMeasurePreparation({
-          source: state,
-          sections: hfSections,
-          geoms,
-          plans: data.plans,
-          balanced: doc.parsed.balanceDbcsSpacing === true,
-          signal,
-        })
-        return { ...data, signal, prepare, window }
-      },
+      source: flow,
       onPrefix: (pages) => {
         frames = pages
         locate()
@@ -4278,6 +4457,7 @@ export function App({
     return () => scroller.removeEventListener('scroll', locate)
   }, [
     modelOwner,
+    nativeEditor,
     modelViewportEnabled,
     doc,
     section,
@@ -4302,6 +4482,8 @@ export function App({
     hfResolveAt,
     watermarkDirty,
     pendingWatermarkImage,
+    viewMode,
+    readMode,
   ])
 
   // real TOC page-number backfill: each heading's (docHeading) page from the
@@ -4326,6 +4508,7 @@ export function App({
 
   // status-bar page number: real page slicing (same algorithm as the pagination preview). Edits remeasure with debounce; scrolling only relocates
   useEffect(() => {
+    if (parkedCanvasFonts.current?.doc !== doc) parkedCanvasFonts.current = null
     if (modelOwner) return
     if (!doc || !section) {
       setPageInfo({ current: 1, total: 1 })
@@ -4336,6 +4519,9 @@ export function App({
     }
     const scroller = document.querySelector('.editor-scroll')
     if (!scroller) return
+    const appRoot = scroller.closest('.app')
+    const canvasParked = () => appRoot?.hasAttribute('data-pv-exporting')
+    let pendingPass = false
     // Stored page geometry uses document pixels. The paragraph layout of printed
     // paper is stable at every display scale. Read full page cuts in document
     // coordinates and locate scroll/caret positions in painted coordinates.
@@ -4590,9 +4776,13 @@ export function App({
       }
       return blocksKeepSlicing(items, slices, factor) || reject('geometry')
     }
-    const remeasure = () => {
+    const remeasure = (force = false) => {
       if (disposed) return
       timer = null
+      // Only a finished print snapshot parks the live canvas. Keep edit/flow
+      // invalidations intact until the canvas returns or a reader asks for it.
+      pendingPass = !force && !!canvasParked()
+      if (pendingPass) return
       lastPassAt = performance.now()
       const edited = fastEdits
       fastEdits = new Set()
@@ -4991,15 +5181,11 @@ export function App({
             // row-anchored logos render inside the strip (off their anchor row), not on the float layer
             const split = (imgs?: HfImage[] | null) => ({
               images: imgs?.filter((img) => !img.floating || hfImageHangsOnPara(img)),
-              floats: [
-                ...(kind === 'header' && pendingWatermarkImage ? [pendingWatermarkImage] : []),
-                ...(imgs?.filter(
-                  (img) =>
-                    img.floating &&
-                    !hfImageHangsOnPara(img) &&
-                    !(watermarkDirty && (img.wordArt || img.watermark)),
-                ) ?? []),
-              ],
+              floats: storyFloatImages(
+                imgs,
+                watermarkDirty,
+                kind === 'header' ? pendingWatermarkImage : null,
+              ),
             })
             const si = secList ? Math.min(slices[pageIdx].section, secList.length - 1) : 0
             const variant: HfView = cuts[pageIdx].hf.variant
@@ -5587,26 +5773,7 @@ export function App({
           // a pristine open keeps the file's cached results like the refresh above
           const tocLines = pm.querySelectorAll<HTMLElement>('.doc-toc-line[data-toc-anchor]')
           if (tocLines.length > 0 && slices.length > 0) {
-            const anchorIdx = new Map<string, number>()
-            for (const b of parsed.blocks) {
-              if (b.docxIndex == null) continue
-              for (const a of b.hiddenBookmarks ?? []) anchorIdx.set(a, b.docxIndex)
-            }
-            const topByIdx = new Map<number, number>()
-            for (const b of blocks) {
-              if (b.docxIndex != null) topByIdx.set(b.docxIndex, b.top)
-            }
-            backfillTocPageDom(
-              tocLines,
-              (anchor) => {
-                const idx = anchorIdx.get(anchor)
-                const top = idx === undefined ? undefined : topByIdx.get(idx)
-                if (top === undefined) return undefined
-                // pageAt is 1-based; pageNoTextOf indexes nums/slices 0-based
-                return pageNoTextOf(Math.max(0, Math.min(pageOfY(slices, top), slices.length - 1)))
-              },
-              dirtyRef.current,
-            )
+            backfillTocAnchors(tocLines, parsed.blocks, { blocks, cuts }, dirtyRef.current)
           }
         }
         tGapsBuild = performance.now() - tGaps0
@@ -6100,11 +6267,6 @@ export function App({
     // state fills in: a synchronous whole-document pass per run made a long
     // open quadratic, so the paced scheduler takes it (the last chunk's update
     // still lands a full pass once the tail has settled)
-    flushPaginationRef.current = () => {
-      if (timer === null) return
-      window.clearTimeout(timer)
-      remeasure()
-    }
     if (isPhasedContentPending()) onUpdate()
     else remeasure()
     // async @font-face loading triggers a full reflow (line-break points change); pagination
@@ -6112,7 +6274,7 @@ export function App({
     // header/footer strips probed under a fallback face re-measure too
     // (debounced: loadingdone fires per face, thousands of times on CJK documents)
     let hfTimer: number | undefined
-    const onFontsChanged = (reprobeHf: boolean) => {
+    const applyFontChange = (reprobeHf: boolean) => {
       bumpLineSampleFontEpoch()
       // strut metrics measured under a fallback face before a bundled font loaded
       if (takeSettledMetricFaces()) {
@@ -6130,6 +6292,36 @@ export function App({
         hfTimer = window.setTimeout(() => setHfMeasureEpoch((e) => e + 1), 300)
       }
       onUpdate()
+    }
+    const flushParkedFonts = () => {
+      const change = parkedCanvasFonts.current
+      if (change?.doc !== doc) return
+      parkedCanvasFonts.current = null
+      applyFontChange(change.reprobeHf)
+    }
+    const onFontsChanged = (reprobeHf: boolean) => {
+      if (disposed) return
+      if (canvasParked()) {
+        // Chromium activates fonts on each switch to print media. Both the
+        // ready promise and loadingdone can settle while the canvas is hidden.
+        parkedCanvasFonts.current = {
+          doc,
+          reprobeHf: reprobeHf || !!parkedCanvasFonts.current?.reprobeHf,
+        }
+        return
+      }
+      applyFontChange(reprobeHf)
+    }
+    const resumeCanvas = () => {
+      flushParkedFonts()
+      if (pendingPass && timer === null) onUpdate()
+    }
+    appRoot?.addEventListener(PRINT_CANVAS_RESUMED, resumeCanvas)
+    flushPaginationRef.current = () => {
+      flushParkedFonts()
+      if (!pendingPass && timer === null) return
+      if (timer !== null) window.clearTimeout(timer)
+      remeasure(true)
     }
     // the epoch bump re-runs this effect; an already-settled ready promise must not re-probe
     const fontsLoading = document.fonts.status === 'loading'
@@ -6181,6 +6373,7 @@ export function App({
       flushPaginationRef.current = () => {}
       if (timer) window.clearTimeout(timer)
       if (hfTimer) window.clearTimeout(hfTimer)
+      appRoot?.removeEventListener(PRINT_CANVAS_RESUMED, resumeCanvas)
       document.fonts.removeEventListener('loadingdone', onLoadingDone)
       scroller.removeEventListener('scroll', locate)
       editor?.off('update', onDocUpdate)
@@ -7932,6 +8125,29 @@ export function App({
   if (!authoredStores.every((value, index) => value === authoredStoresRef.current[index]))
     authoredStoresRef.current = authoredStores
   const runtimeStateVersion = authoredStoresRef.current
+  // The body is captured independently. A directory picker can stay open while
+  // host commands change a story, its page geometry or the print presentation.
+  const outputLayoutVersion = useRef<object>(null)
+  outputLayoutVersion.current = useMemo(
+    () => ({}),
+    [
+      runtimeStateVersion,
+      doc?.parsed,
+      header,
+      footer,
+      watermarkDirty,
+      docCss,
+      liveLineFactor,
+      revisionDisplay,
+      revisionFilter,
+      balloonMode,
+      commentsUi.cards,
+      tcOptions.balloonLines,
+      viewMode,
+      readMode,
+    ],
+  )
+  fileCtxRef.current.getOutputLayoutVersion = () => outputLayoutVersion.current
   const runtimeDocumentRef = useRef<RuntimeDocument | null>(null)
   runtimeDocumentRef.current =
     editor && doc && !tornDown
@@ -8101,6 +8317,9 @@ export function App({
   )
   if (runtimeDocumentRef.current) runtimeDocumentRef.current.annotations = docsAnnotations
   fileCtxRef.current.beforeDocumentReplace = (prepared) => {
+    setShowPagePreview(false)
+    setShowPrintDialog(false)
+    printAutoOpenedPreviewRef.current = false
     docsCommands.releaseAll()
     docsAnnotations.reset()
     if (!prepared && modelOwner && nativeEditor) {
@@ -8771,6 +8990,36 @@ export function App({
     )
   }, [editor, showMarks, sections, lang])
 
+  // Revision and comment selectors inherit from the app root, including on
+  // frozen paper. Keep their presentation until the final batch releases it.
+  const appRootRef = useRef<HTMLDivElement>(null)
+  const appClasses = `app ${readMode ? 'read-mode' : ''}${commentsUi.panel ? ' comments-pane-open' : ''}${revisionDisplay !== 'all' ? ` rev-display-${revisionDisplay}` : ''}${balloonsActive && balloonMode === 'revisions' ? ' rev-balloon' : ''}${revisionFilter.insDel ? '' : ' rev-hide-insdel'}${revisionFilter.format ? '' : ' rev-hide-format'}${tcOptions.balloonLines ? '' : ' markup-no-lines'}`
+  const balloons = balloonsActive ? balloonMode : undefined
+  const reviewPresentation = useMemo(
+    () => ({
+      className: appClasses,
+      balloons,
+      cards: commentsUi.cards,
+      authorStyle: revisionAuthorStyle,
+      optionsStyle: tcOptionsStyle,
+    }),
+    [appClasses, balloons, commentsUi.cards, revisionAuthorStyle, tcOptionsStyle],
+  )
+  const [printedReview, setPrintedReview] = useState<typeof reviewPresentation | null>(null)
+  useLayoutEffect(() => {
+    const root = appRootRef.current
+    if (!editor || !root) return
+    const park = () => setPrintedReview(reviewPresentation)
+    const resume = () => setPrintedReview(null)
+    root.addEventListener(PRINT_CANVAS_PARKED, park)
+    root.addEventListener(PRINT_CANVAS_RESUMED, resume)
+    return () => {
+      root.removeEventListener(PRINT_CANVAS_PARKED, park)
+      root.removeEventListener(PRINT_CANVAS_RESUMED, resume)
+    }
+  }, [reviewPresentation, editor])
+  const presentation = printedReview ?? reviewPresentation
+
   if (!editor) return null
 
   // canvas geometry is anchored to the first section (stable across cursor moves);
@@ -8879,18 +9128,74 @@ export function App({
     tableGridlines ? 'show-table-gridlines' : '',
   ].join(' ')
 
+  const paperSettings: OutputPaperSettings | null =
+    doc && section
+      ? {
+          section,
+          canvasTop,
+          blockPlans,
+          sections,
+          delSectBreaks,
+          hfParts: doc.parsed.hfParts ?? {},
+          legacyBands,
+          colFlow: viewMode === 'print' ? colFlow : null,
+          colMode: viewMode === 'print' ? colMode : 'none',
+          blockMetaOf,
+          endnoteItems,
+          hf: {
+            header: hfPhantom ? hfWithPhantom(header, hfPhantom, doc.parsed.headerImages) : header,
+            footer: hfPhantom ? hfFooterLine(footer, hfPhantom) : footer,
+            ...hfVariants,
+            ...(hfPhantom
+              ? {
+                  footerFirst: hfFooterLine(hfVariants.footerFirst, hfPhantom),
+                  footerEven: hfFooterLine(hfVariants.footerEven, hfPhantom),
+                  headerFirst: hfWithPhantom(
+                    hfVariants.headerFirst,
+                    hfPhantom,
+                    doc.parsed.headerFirst?.images,
+                  ),
+                  headerEven: hfWithPhantom(
+                    hfVariants.headerEven,
+                    hfPhantom,
+                    doc.parsed.headerEven?.images,
+                  ),
+                }
+              : {}),
+            titlePg,
+            evenOddHf,
+            images: {
+              header: doc.parsed.headerImages ?? undefined,
+              footer: doc.parsed.footerImages ?? undefined,
+              headerFirst: doc.parsed.headerFirst?.images,
+              footerFirst: doc.parsed.footerFirst?.images,
+              headerEven: doc.parsed.headerEven?.images,
+              footerEven: doc.parsed.footerEven?.images,
+            },
+          },
+          resolveHf: (secs, si, kind, variant) =>
+            hfLayoutResolved(
+              kind,
+              resolveHf({ ...hfState, sections: secs }, si, kind, variant),
+              hfPhantom,
+            ),
+        }
+      : null
+  htmlPaperSettings.current = paperSettings
+
   return (
     <div
-      className={`app ${readMode ? 'read-mode' : ''}${commentsUi.panel ? ' comments-pane-open' : ''}${revisionDisplay !== 'all' ? ` rev-display-${revisionDisplay}` : ''}${balloonsActive && balloonMode === 'revisions' ? ' rev-balloon' : ''}${revisionFilter.insDel ? '' : ' rev-hide-insdel'}${revisionFilter.format ? '' : ' rev-hide-format'}${tcOptions.balloonLines ? '' : ' markup-no-lines'}`}
-      data-balloons={balloonsActive ? balloonMode : undefined}
-      data-comment-cards={commentsUi.cards ? '' : undefined}
+      ref={appRootRef}
+      className={presentation.className}
+      data-balloons={presentation.balloons}
+      data-comment-cards={presentation.cards ? '' : undefined}
       data-comment-focus={commentFocus?.id}
       data-comment-popup={commentPopup ?? undefined}
     >
       <ToastHost />
       {docCss && <style data-doc-css="">{docCss}</style>}
-      {revisionAuthorStyle && <style data-rev-authors="">{revisionAuthorStyle}</style>}
-      {tcOptionsStyle && <style data-rev-options="">{tcOptionsStyle}</style>}
+      {presentation.authorStyle && <style data-rev-authors="">{presentation.authorStyle}</style>}
+      {presentation.optionsStyle && <style data-rev-options="">{presentation.optionsStyle}</style>}
       {liveLineFactor != null && (
         <style data-doc-css="">{`.doc-page { --doc-line-factor:${liveLineFactor} }`}</style>
       )}
@@ -9844,69 +10149,32 @@ export function App({
         />
       )}
 
-      {doc && editor && !modelOwner && showPagePreview && section && (
+      {doc && editor && showPagePreview && paperSettings && (
         <PaginationPreview
+          key={previewSource.key}
+          backgroundOutput={previewSource.backgroundOutput}
           documentView={editor.view}
-          section={section}
-          canvasTop={canvasTop}
-          layout={layoutNow}
-          blockPlans={blockPlans}
-          sections={sections}
+          captureOutputBody={
+            modelOwner || previewSource.state
+              ? (signal) =>
+                  captureOutputBody(signal, previewSource.state, previewSource.dirty, 'paged')
+              : undefined
+          }
+          onReady={onPreviewReady}
+          onError={previewFailed}
+          {...paperSettings}
+          layout={modelOwner || previewSource.state ? undefined : layoutNow}
           mirrorMargins={mirrorMargins}
-          delSectBreaks={delSectBreaks}
-          hfParts={doc.parsed.hfParts ?? {}}
-          legacyBands={legacyBands}
-          colFlow={viewMode === 'print' ? colFlow : null}
-          colMode={viewMode === 'print' ? colMode : 'none'}
-          hf={{
-            header: hfPhantom ? hfWithPhantom(header, hfPhantom, doc.parsed.headerImages) : header,
-            footer: hfPhantom ? hfFooterLine(footer, hfPhantom) : footer,
-            ...hfVariants,
-            ...(hfPhantom
-              ? {
-                  footerFirst: hfFooterLine(hfVariants.footerFirst, hfPhantom),
-                  footerEven: hfFooterLine(hfVariants.footerEven, hfPhantom),
-                  headerFirst: hfWithPhantom(
-                    hfVariants.headerFirst,
-                    hfPhantom,
-                    doc.parsed.headerFirst?.images,
-                  ),
-                  headerEven: hfWithPhantom(
-                    hfVariants.headerEven,
-                    hfPhantom,
-                    doc.parsed.headerEven?.images,
-                  ),
-                }
-              : {}),
-            titlePg,
-            evenOddHf,
-            images: {
-              header: doc.parsed.headerImages ?? undefined,
-              footer: doc.parsed.footerImages ?? undefined,
-              headerFirst: doc.parsed.headerFirst?.images,
-              footerFirst: doc.parsed.footerFirst?.images,
-              headerEven: doc.parsed.headerEven?.images,
-              footerEven: doc.parsed.footerEven?.images,
-            },
-          }}
           watermarkDirty={watermarkDirty}
           pendingWatermark={pendingWatermarkImage}
-          blockMetaOf={blockMetaOf}
           pageFootnotesOf={pageFootnotesOf}
           footnotesBeneathText={doc.parsed.footnoteProps?.pos === 'beneathText'}
-          endnoteItems={endnoteItems}
-          resolveHf={(secs, si, kind, variant) =>
-            hfLayoutResolved(
-              kind,
-              resolveHf({ ...hfState, sections: secs }, si, kind, variant),
-              hfPhantom,
-            )
-          }
           comments={commentsUi.cards ? comments : []}
           anchorBlocks={doc.parsed.blocks}
-          revisionView={balloonsActive && balloonMode !== 'inline' ? editor?.view : null}
+          revisionBalloons={balloonsActive && balloonMode !== 'inline'}
           balloonKinds={balloonRevKinds(balloonMode)}
           clearPageGaps={() => {
+            if (modelOwner || previewSource.state) return
             // column-layout decorations stay: the preview measures with the block widths
             // (line boxes must keep column wrapping); transforms are neutralized by its
             // measuring-columns state. Row-fill heights stay too: a split declared-height
@@ -9922,19 +10190,26 @@ export function App({
               clearFloatShifts(wrap as HTMLElement)
             }
           }}
-          onExportPdf={() => void exportPdf()}
+          onExportPdf={() => void exportPdfImpl(fileCtxRef.current, undefined, 'preview')}
           onClose={() => {
-            if (!exportLocksPreview) setShowPagePreview(false)
+            if (previewExportState === 'cancelable') cancelGroupedPrint()
+            else if (previewExportState === 'idle') setShowPagePreview(false)
           }}
-          suppressEscape={showPrintDialog || exportLocksPreview}
+          closeDisabled={previewExportState === 'locked'}
+          suppressEscape={showPrintDialog || previewExportState === 'locked'}
         />
       )}
 
       {doc && showPrintDialog && (
         <PrintDialog
+          key={`print-dialog-${previewSource?.key}`}
+          currentPage={pageInfo.current}
+          pageCount={previewReady ? readyPreview.count : 0}
+          renderPages={previewReady ? previewPageRenderer.current : undefined}
+          exportState={previewExportState}
           onClose={closePrintDialog}
           setStatus={setStatus}
-          canPrint={() => canOutputDocument(fileCtxRef.current, 'appPrintFailed')}
+          canPrint={() => previewExportState === 'idle' && canOutputDocument(fileCtxRef.current)}
         />
       )}
 

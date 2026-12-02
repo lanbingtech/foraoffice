@@ -5,6 +5,7 @@ import { applyModelRowFills } from '../src/renderer/pagination-model-tables'
 import { createModelMeasureWindow } from '../src/renderer/editor/model-measure-window'
 import {
   measureModelFlow,
+  readNaturalModelWindow,
   sliceModelFlow,
   type ModelFlowSource,
 } from '../src/renderer/pagination-model'
@@ -420,6 +421,19 @@ describe('model-backed pagination', () => {
       /source block 0 within the 66-block measurement window/,
     )
     expect(host.childElementCount).toBe(0)
+  })
+
+  it('keeps a visible float and its entire wrapped range together for HTML typography', async () => {
+    const { source, windows } = setup(120, (i) =>
+      i === 0 ? { style: 'float:left;margin-bottom:5000px' } : null,
+    )
+    try {
+      const { end } = await readNaturalModelWindow(source, 0, true)
+      expect(end).toBe(120)
+      expect(windows).toEqual([65, 66, 120])
+    } finally {
+      source.window.destroy()
+    }
   })
 
   it('includes each source block once and folds spacing across window seams', async () => {

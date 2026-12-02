@@ -8,6 +8,21 @@ import { effectiveBottomPx, effectiveTopPx, sectionPageBox } from '../pagination
 import { hfImageHangsOnPara, hfStripGeom, makeGapHfEl, makeHfFloatImgEl } from './hf-dom'
 import type { ModelViewportPage } from './model-viewport-layout'
 
+export function storyFloatImages(
+  images: HfImage[] | null | undefined,
+  watermarkDirty: boolean,
+  pending: HfImage | null,
+) {
+  const floats = (images ?? []).filter(
+    (img) =>
+      img.floating &&
+      !hfImageHangsOnPara(img) &&
+      !(watermarkDirty && (img.wordArt || img.watermark)),
+  )
+  if (pending) floats.unshift(pending)
+  return floats
+}
+
 /** The strip and floating image factories are shared with the normal page gaps.
  * This sheet has its own page origin, independent of the preceding gap. */
 export function modelPageStories(options: {
@@ -65,13 +80,11 @@ export function modelPageStories(options: {
       })
       fragment.append(strip)
     }
-    const floats = (images ?? []).filter(
-      (img) =>
-        img.floating &&
-        !hfImageHangsOnPara(img) &&
-        !(options.watermarkDirty && (img.wordArt || img.watermark)),
+    const floats = storyFloatImages(
+      images,
+      options.watermarkDirty,
+      kind === 'header' ? options.pendingWatermark : null,
     )
-    if (kind === 'header' && options.pendingWatermark) floats.unshift(options.pendingWatermark)
     if (floats.length) {
       const marginTop = effectiveTopPx(section, cut.hf.headerPx)
       const layer = document.createElement('div')

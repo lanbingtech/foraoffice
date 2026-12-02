@@ -2,7 +2,20 @@
 import { tDocsNative as tMain } from '../shared/native-i18n'
 import { createHash, randomUUID } from 'node:crypto'
 import { handOffBytes } from './byte-handoff'
+import {
+  cleanUpTempPdfs,
+  pdfOutputWriter,
+  readExportPdfChunk,
+  removeTempPdf,
+} from './image-export-pdf'
 import { disposeLayoutRenderer, registerLayoutRenderer } from './layout-renderer'
+import {
+  exportImageBatch,
+  grantImageRaster,
+  releaseImageRaster,
+  retryImageRasterCleanup,
+} from './image-raster'
+import type { ImageExportBatch } from '../shared/ipc'
 import { RecoveryCopies } from '../services/recovery-copies'
 import { archiveOriginal as archiveDocxOriginal } from '../services/original-archive'
 import {
@@ -176,7 +189,7 @@ import {
   readLazyMedia,
   registerLazyMediaProtocol,
 } from './lazy-media'
-import { inlineLazyMediaInHtml } from './lazy-media-inline'
+import { writeStandaloneHtml } from './lazy-media-inline'
 import {
   commitDocPasswordSave,
   currentDocPasswordIntentRevision,
@@ -204,6 +217,8 @@ import {
 import { printPdfViaCups } from '@genoffice/electron-utils/print-cups'
 import { printOutcome } from '@genoffice/electron-utils/print-job'
 import { addPdfInternalLinks } from './pdf-links'
+import { mergePrintParts } from './merge-print-parts'
+import { windowsPrinterPaper, printWindowsPdfParts } from './windows-pdf-print'
 import {
   assignStarredGroup,
   dropStarredItems,
@@ -617,10 +632,6 @@ function canPdfWrite(wcId: number, filePath: string): boolean {
 const imageExportTemps = new Map<number, Set<string>>()
 const imageExportDirs = new Map<number, Set<string>>()
 
-function isImageExportTemp(wcId: number, filePath: string): boolean {
-  return imageExportTemps.get(wcId)?.has(filePath) === true
-}
-
 // Word's Ignore All lasts for the document session. Chromium has no
 // per-document skip list, so the word sits in the custom dictionary while a
 // renderer holds it and leaves when the last holder goes; the journal pulls
@@ -640,14 +651,44 @@ function releaseSpellIgnores(wcId: number): void {
   if (changed) journalIgnoredWords()
 }
 
+function revokeImageExports(wcId: number): void {
+  cleanUpTempPdfs(imageExportTemps.get(wcId))
+  for (const path of imageExportTemps.get(wcId) ?? []) {
+    pdfWritablePaths.get(wcId)?.delete(path)
+    void releaseImageRaster(path).catch((error) =>
+      console.warn('[docs] Image export cleanup failed:', error),
+    )
+  }
+  imageExportTemps.get(wcId)?.clear()
+  imageExportTemps.delete(wcId)
+  imageExportDirs.delete(wcId)
+}
+
+const imageOwners = new WeakMap<WebContents, { epoch: number }>()
+function imageOwner(contents: WebContents) {
+  const existing = imageOwners.get(contents)
+  if (existing) return existing
+  const owner = { epoch: 0 }
+  imageOwners.set(contents, owner)
+  const id = contents.id
+  const revoke = () => {
+    owner.epoch++
+    revokeImageExports(id)
+  }
+  contents.on('did-start-navigation', (event) => {
+    if (event.isMainFrame && !event.isSameDocument) revoke()
+  })
+  contents.on('render-process-gone', revoke)
+  contents.once('destroyed', revoke)
+  return owner
+}
+
 function dropDocWriter(wcId: number): void {
   releaseSpellIgnores(wcId)
   docWritablePaths.delete(wcId)
   pdfWritablePaths.delete(wcId)
   openDocByWc.delete(wcId)
-  for (const p of imageExportTemps.get(wcId) ?? []) void rm(p, { force: true })
-  imageExportTemps.delete(wcId)
-  imageExportDirs.delete(wcId)
+  revokeImageExports(wcId)
   docDiskStates.delete(wcId)
   forgetLazyMediaOwner(wcId)
   // Destroyed renderers count as torn down too: window-close paths never run
@@ -694,6 +735,7 @@ async function diskChangedExternally(wcId: number, filePath: string): Promise<bo
  * workaround), so the orphan must lose write access and stop its timers — otherwise
  * its 30s recovery loop resurrects content the user already discarded. */
 export function teardownDocsRenderer(contents: WebContents): void {
+  revokeImageExports(contents.id)
   disposeLayoutRenderer(contents)
   teardownZoteroIpc(contents)
   tornDownWcIds.add(contents.id)
@@ -1647,6 +1689,15 @@ const reissuedDoc = (
 ): { dataUrl?: string } => (encrypted && hashes.size > 0 ? { dataUrl: handOffBytes(plain) } : {})
 
 /** document/attachment/window IPC (everything except the AI proxy above) */
+function printPaper(contents: WebContents, w: number, h: number, scale?: number) {
+  return contents.printToPDF({
+    printBackground: true,
+    pageSize: { width: w / TWIPS_PER_INCH, height: h / TWIPS_PER_INCH },
+    margins: { top: 0, bottom: 0, left: 0, right: 0 },
+    ...printScaleOption(scale),
+  })
+}
+
 export function registerDocsIpc(): void {
   registerZoteroIpc()
   void app.whenReady().then(registerLazyMediaProtocol)
@@ -2486,6 +2537,13 @@ export function registerDocsIpc(): void {
     return printers.map((p) => ({ name: p.name, displayName: p.displayName || p.name }))
   })
 
+  if (process.platform === 'win32') {
+    ipcMain.handle('docs:get-print-paper', (_event, job: unknown) => windowsPrinterPaper(job))
+    ipcMain.handle('docs:print-pdf-parts', (event, parts: string[], job: unknown, paper: unknown) =>
+      printWindowsPdfParts(event.sender, parts, job, paper),
+    )
+  }
+
   ipcMain.handle('docs:print', async (event, scale?: number, job?: unknown, paper?: unknown) => {
     // print the calling tab's own content; zero margins — the docx page padding provides them.
     // Resolves when the system dialog is dismissed (or the silent job is queued); the print
@@ -2557,6 +2615,11 @@ export function registerDocsIpc(): void {
         filePath = result.filePath
         allowPdfWrite(event.sender.id, filePath)
       }
+      const writePdf = pdfOutputWriter(
+        filePath,
+        imageExportTemps.get(event.sender.id),
+        openGeneratedFile,
+      )
       try {
         const printed = await event.sender.printToPDF({
           printBackground: true,
@@ -2569,8 +2632,7 @@ export function registerDocsIpc(): void {
           ...pdfScale(scale),
         })
         const data = await withInternalLinks(printed, links)
-        await atomicWriteFile(filePath, data)
-        if (!isImageExportTemp(event.sender.id, filePath)) openGeneratedFile(filePath)
+        await writePdf(data)
         return { ok: true, path: filePath }
       } catch (err) {
         // path is already authorized, so the renderer can retry chunked to the same target
@@ -2588,6 +2650,12 @@ export function registerDocsIpc(): void {
   })
 
   ipcMain.handle('docs:pick-export-images-target', async (event) => {
+    if (event.senderFrame !== event.sender.mainFrame || tornDownWcIds.has(event.sender.id))
+      return null
+    const owner = imageOwner(event.sender)
+    const epoch = owner.epoch
+    retryImageRasterCleanup()
+    cleanUpTempPdfs()
     let dir = testExportDir
     if (!dir) {
       const r = await openDialog(event, {
@@ -2596,28 +2664,59 @@ export function registerDocsIpc(): void {
       })
       dir = r.canceled ? null : (r.filePaths[0] ?? null)
     }
-    if (!dir) return null
+    if (
+      !dir ||
+      epoch !== owner.epoch ||
+      event.sender.isDestroyed() ||
+      tornDownWcIds.has(event.sender.id)
+    )
+      return null
     const wcId = event.sender.id
     const pdfPath = join(tmpdir(), `genoffice-docs-images-${randomUUID()}.pdf`)
     allowPdfWrite(wcId, pdfPath)
     imageExportTemps.set(wcId, (imageExportTemps.get(wcId) ?? new Set()).add(pdfPath))
     imageExportDirs.set(wcId, (imageExportDirs.get(wcId) ?? new Set()).add(dir))
-    return { dir, pdfPath }
+    grantImageRaster(wcId, pdfPath, dir)
+    return { dir, pdfPath, chunkedPdf: true, rasterBatches: true }
   })
 
-  ipcMain.handle('docs:take-export-pdf', async (event, pdfPath: string) => {
+  ipcMain.handle('docs:export-image-batch', (event, batch: ImageExportBatch) => {
+    if (
+      event.senderFrame !== event.sender.mainFrame ||
+      !imageExportTemps.get(event.sender.id)?.has(batch?.pdfPath) ||
+      (!('finish' in batch) && !validPrintGeometry(batch.w, batch.h, batch.scale))
+    )
+      return { ok: false, error: 'Invalid image export request' }
+    const entry = new URL('image-raster.html', rendererUrl(runtime.rendererUrl, 'docs')).href
+    return exportImageBatch(
+      event.sender,
+      batch,
+      (b) => printPaper(event.sender, b.w, b.h, b.scale),
+      entry,
+      join(dirname(runtime.preloadPath), 'image-raster.js'),
+    )
+  })
+
+  ipcMain.handle('docs:read-export-pdf-chunk', (event, path: unknown, offset: unknown) =>
+    readExportPdfChunk(imageExportTemps.get(event.sender.id), path, offset),
+  )
+
+  ipcMain.handle('docs:take-export-pdf', async (event, pdfPath: string, discardOnly?: boolean) => {
     const temps = imageExportTemps.get(event.sender.id)
     if (typeof pdfPath !== 'string' || !temps?.has(pdfPath)) {
       return { ok: false, error: 'not an image-export temp file' }
     }
     temps.delete(pdfPath)
+    pdfWritablePaths.get(event.sender.id)?.delete(pdfPath)
     try {
+      await releaseImageRaster(pdfPath)
+      if (discardOnly === true) return { ok: true }
       const data = await readFile(pdfPath)
       return { ok: true, base64: data.toString('base64') }
     } catch (err) {
       return { ok: false, error: String(err) }
     } finally {
-      await rm(pdfPath, { force: true })
+      await removeTempPdf(pdfPath)
     }
   })
 
@@ -2663,10 +2762,7 @@ export function registerDocsIpc(): void {
         allowPdfWrite(event.sender.id, filePath)
       }
       try {
-        await atomicWriteFile(
-          filePath,
-          Buffer.from(await inlineLazyMediaInHtml(html, readLazyMedia), 'utf8'),
-        )
+        await writeStandaloneHtml(filePath, html, readLazyMedia)
         openGeneratedFile(filePath)
         return { ok: true, path: filePath }
       } catch (err) {
@@ -2728,15 +2824,7 @@ export function registerDocsIpc(): void {
         return { ok: false, error: 'invalid page size or scale' }
       }
       try {
-        const data = await event.sender.printToPDF({
-          printBackground: true,
-          pageSize: {
-            width: pageWidthTwips / TWIPS_PER_INCH,
-            height: pageHeightTwips / TWIPS_PER_INCH,
-          },
-          margins: { top: 0, bottom: 0, left: 0, right: 0 },
-          ...pdfScale(scale),
-        })
+        const data = await printPaper(event.sender, pageWidthTwips, pageHeightTwips, scale)
         return { ok: true, base64: data.toString('base64') }
       } catch (err) {
         return { ok: false, error: String(err) }
@@ -2768,17 +2856,13 @@ export function registerDocsIpc(): void {
         filePath = result.filePath
         allowPdfWrite(event.sender.id, filePath)
       }
+      const writePdf = pdfOutputWriter(
+        filePath,
+        imageExportTemps.get(event.sender.id),
+        openGeneratedFile,
+      )
       try {
-        const { PDFDocument } = await import('pdf-lib')
-        const merged = await PDFDocument.create()
-        for (const b64 of base64Parts) {
-          const part = await PDFDocument.load(Buffer.from(b64, 'base64'))
-          const pages = await merged.copyPages(part, part.getPageIndices())
-          for (const page of pages) merged.addPage(page)
-        }
-        if (Array.isArray(links) && links.length > 0) addPdfInternalLinks(merged, links)
-        await atomicWriteFile(filePath, Buffer.from(await merged.save()))
-        if (!isImageExportTemp(event.sender.id, filePath)) openGeneratedFile(filePath)
+        await writePdf(await mergePrintParts(base64Parts, Array.isArray(links) ? links : undefined))
         return { ok: true, path: filePath }
       } catch (err) {
         return { ok: false, error: String(err) }

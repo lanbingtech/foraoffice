@@ -101,3 +101,25 @@ it.each(['error', 'broken', 'abort'])(
     expect(decode).not.toHaveBeenCalled()
   },
 )
+
+it.each(['loaded', 'error', 'broken', 'abort'])('settles a print image on %s', async (kind) => {
+  const { img, decode } = image()
+  img.loading = 'lazy'
+  if (kind === 'broken')
+    Object.defineProperties(img, { complete: { value: true }, naturalWidth: { value: 0 } })
+  const job = new AbortController()
+  const ready = waitForMeasurementResources(root, job.signal, 'output')
+  expect(img.loading).toBe('eager')
+  if (kind === 'abort') {
+    job.abort()
+    await expect(ready).rejects.toHaveProperty('name', 'AbortError')
+  } else {
+    if (kind === 'error') img.dispatchEvent(new Event('error'))
+    if (kind === 'loaded') {
+      Object.defineProperty(img, 'complete', { value: true })
+      img.dispatchEvent(new Event('load'))
+    }
+    await ready
+  }
+  expect(decode).not.toHaveBeenCalled()
+})

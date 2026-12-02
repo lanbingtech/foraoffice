@@ -45,6 +45,7 @@ export default defineConfig({
         input: {
           index: resolve(__dirname, 'src/preload/index.ts'),
           layout: resolve(__dirname, 'src/preload/layout.ts'),
+          'image-raster': resolve(__dirname, 'src/preload/image-raster.ts'),
         },
       },
     },
@@ -57,6 +58,7 @@ export default defineConfig({
         input: {
           index: resolve(__dirname, 'src/renderer/index.html'),
           layout: resolve(__dirname, 'src/renderer/layout.html'),
+          'image-raster': resolve(__dirname, 'src/renderer/image-raster.html'),
         },
       },
     },

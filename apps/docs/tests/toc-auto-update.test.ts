@@ -3,13 +3,15 @@
  * page was auto-refreshed after repagination must save the refreshed number
  * (the genXml still carries the number from generation time).
  */
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor } from '@tiptap/core'
 import { generateTocFieldXml, parseDocx } from '@genoffice/docx-engine'
 import { buildDocx } from '../../../packages/docx-engine/tests/helpers/build-docx'
 import { blocksToPmDoc, pmDocToSavePlan, type PmNode } from '../src/renderer/editor/convert'
 import { editorExtensions } from '../src/renderer/editor/extensions'
-import { applyTocPageDisplays } from '../src/renderer/editor/toc-refresh'
+import { applyTocPageDisplays, refreshOutputToc } from '../src/renderer/editor/toc-refresh'
+import { createModelMeasureWindow } from '../src/renderer/editor/model-measure-window'
+import { completedOutputLayout } from '../src/renderer/editor/model-viewport-session'
 
 /** Editors created during the current test; destroyed in afterEach so ProseMirror's
  * DOMObserver timers can't fire after the JSDOM environment is torn down. */
@@ -79,6 +81,86 @@ function tocRights(editor: Editor): string[] {
 }
 
 describe('applyTocPageDisplays', () => {
+  it('invalidates the previous TOC geometry when a paper change keeps the same document', async () => {
+    const { editor } = await openBlankDoc()
+    const doc = editor.state.doc
+    const settings = new AbortController()
+    const previous = { layout: { document: doc }, signal: settings.signal, partial: false }
+    expect(completedOutputLayout(previous, doc)).toBe(previous.layout)
+    settings.abort()
+    expect(completedOutputLayout(previous, doc)).toBeUndefined()
+    const next = { layout: { document: doc }, signal: new AbortController().signal, partial: true }
+    expect(completedOutputLayout(next, doc)).toBeUndefined()
+    expect(completedOutputLayout({ ...next, partial: false }, doc)).toBe(next.layout)
+  })
+
+  it('refreshes private output with section display numbers, keeping the source and pristine caches', async () => {
+    const { editor } = await openBlankDoc()
+    const line = tocLineNode('Preface', '19')
+    editor.commands.insertContentAt(0, [
+      {
+        ...line,
+        attrs: {
+          ...line.attrs,
+          fieldDisplay: { ...line.attrs.fieldDisplay, anchor: 'ChapterOne' },
+        },
+      },
+      tocLineNode('Preface', '21'),
+      { type: 'docHeading', attrs: { level: 1 }, content: [{ type: 'text', text: 'Preface' }] },
+    ] as never)
+    const source = editor.state
+    const paper = createModelMeasureWindow(document.createElement('div'), source, {
+      nodeViews: editor.extensionManager.nodeViews,
+    })
+    try {
+      const view = paper.render(0, source.doc.childCount).view
+      const pageText = () =>
+        Array.from(view.dom.querySelectorAll('.doc-toc-page'), (el) => el.textContent)
+      const geometry = {
+        blocks: [
+          { top: 120, sourcePos: 2 },
+          { top: 250, docxIndex: 7 },
+        ],
+        cuts: [
+          { start: 0, display: 'i' },
+          { start: 100, display: 'ii' },
+          { start: 200, display: 'A' },
+        ],
+      }
+      const bookmarks = [{ docxIndex: 7, bookmarks: ['ChapterOne'] }]
+      refreshOutputToc(view, geometry, bookmarks, undefined, false)
+      expect(pageText()).toEqual(['19', '21'])
+      refreshOutputToc(view, geometry, bookmarks, undefined, true)
+      expect(pageText()).toEqual(['A', 'ii'])
+      // The private view may need a second pagination pass after a longer
+      // field moves its tail to a new line. A stable pass reads no heights.
+      const line = view.dom.querySelector<HTMLElement>('.doc-toc-line')!
+      const rect = vi.spyOn(line, 'getBoundingClientRect').mockImplementation(
+        () =>
+          ({
+            height: (line.querySelector('.doc-toc-page')?.textContent?.length ?? 0) > 2 ? 36 : 18,
+          }) as DOMRect,
+      )
+      geometry.cuts[2].display = 'viii'
+      expect(refreshOutputToc(view, geometry, bookmarks, undefined, true, true)).toBe(true)
+      expect(pageText()).toEqual(['viii', 'ii'])
+      rect.mockClear()
+      expect(refreshOutputToc(view, geometry, bookmarks, undefined, true, true)).toBe(false)
+      expect(rect).not.toHaveBeenCalled()
+      // Even when the new result matches the original cached value, the DOM
+      // still contains the previous pass's result and must be updated.
+      geometry.cuts[2].display = '19'
+      geometry.cuts[1].display = '21'
+      expect(refreshOutputToc(view, geometry, bookmarks, undefined, true, true)).toBe(true)
+      expect(pageText()).toEqual(['19', '21'])
+
+      expect(editor.state).toBe(source)
+      expect(tocRights(editor)).toEqual(['19', '21'])
+    } finally {
+      paper.destroy()
+    }
+  })
+
   it('keeps the formatted page string (no Arabic coercion)', async () => {
     const { editor } = await openBlankDoc()
     editor.commands.insertContentAt(0, tocLineNode('Preface', '2'))

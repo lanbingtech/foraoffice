@@ -11,9 +11,11 @@ import type { DocsHostedIdentity } from '../shared/document-host'
  * so state never goes stale.
  */
 import type { Editor } from '@tiptap/core'
+import type { EditorState } from '@tiptap/pm/state'
 import { commentEndpoints } from './editor/comment-endpoints'
 import { mountedDocumentPresentation } from './editor/document-presentation'
 import { AuthoredEditor } from './editor/authored-document'
+import type { CapturedOutputBody } from './editor/model-viewport-session'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { history } from '@tiptap/pm/history'
 import { modelTextOf, type RedactableNode } from './ai/redact-view'
@@ -117,15 +119,36 @@ import { adoptEmbeddedFonts } from './embedded-fonts'
 import { prefetchFaces } from './font-resolve'
 import { defaultEastAsiaFontFor } from './font-list'
 import { clearPrintZoom, setPrintZoom } from './print-zoom'
-import { collectPdfInternalLinks } from './pdf-internal-links'
-import type { PdfInternalLink } from '../shared/ipc'
+import {
+  activePrintCapture,
+  PRINT_CANVAS_PARKED,
+  PRINT_CANVAS_RESUMED,
+  beginPrintCapture,
+  beginOutputResourceChange,
+  cancelGroupedPrint,
+  commitGroupedPrint,
+  PDF_PRINT_GROUP_PAGES,
+  outputResourcesSignal,
+} from './print-capture'
+import { collectPdfInternalLinks, createPdfLinkCollector } from './pdf-internal-links'
+import type { PdfInternalLink, PrintPaper } from '../shared/ipc'
+import { takeImageExportPdf, releaseExportPdf } from './image-export-pdf'
+import { rasterPdfPages } from './raster-pdf-pages'
 import { showToast } from './components/toast-bus'
 import { buildStandaloneHtml } from './html-export'
+import { exportWithNaturalTypography, type HtmlFlowFactory } from './editor/model-html-typography'
 import { aiPanelInitiallyOpen } from '@genoffice/ui/editor'
 
 /** An export waiting for the pagination preview to mount; resolve settles the caller's exportPdf promise. */
+export type RenderPrintPages = (
+  indices: readonly number[],
+  signal: AbortSignal,
+  capture?: Promise<void>,
+) => Promise<void>
+export type PreviewExportState = 'idle' | 'locked' | 'cancelable'
+
 export type PendingPdfExport = {
-  outPath?: string
+  resume(): Promise<boolean>
   resolve: (ok: boolean) => void
   /** the export opened the preview itself and closes it once the PDF is written */
   closePreview: boolean
@@ -148,16 +171,21 @@ export interface FileActionContext {
   }): PreparedBody | null | Promise<PreparedBody | null>
   /** Publish a replacement or saved baseline and its authored stores before lifecycle completion. */
   commitDocumentState?(operation: () => void): void
+  captureOutputBody?(signal: AbortSignal, state?: EditorState): Promise<CapturedOutputBody>
   editor: Editor | null
   doc: DocState | null
+  getCommittedDocument?(): DocState | null
+  getHtmlFlow?(): HtmlFlowFactory | undefined
   dirtyRef: { current: boolean }
   saveInFlightRef: { current: boolean }
   saveIncompleteRef: { current: boolean }
   pendingMixedExportRef: { current: PendingPdfExport | false }
+  getPreviewPageRenderer?: () => RenderPrintPages | undefined
   /** re-arms the deferred-export effect even when the preview is already open */
   bumpPendingExportTick: () => void
   /** the print dialog auto-opened the pagination preview: closing the dialog closes it again */
   printAutoOpenedPreviewRef: { current: boolean }
+  setPreviewExportState?(state: PreviewExportState): void
   setShowPrintDialog: (show: boolean) => void
   setStatus: (status: string) => void
   setRecent: (paths: string[]) => void
@@ -171,7 +199,7 @@ export interface FileActionContext {
   setReadMode: (readMode: boolean) => void
   /** a large document opens with check-as-you-type spelling off */
   setLargeDocSpellOff: (off: boolean) => void
-  setShowPagePreview: (show: boolean) => void
+  setShowPagePreview: (show: boolean, state?: EditorState, backgroundOutput?: boolean) => void
   section: SectionSettings | null
   sectionDirty: boolean
   sections: SectionInfo[]
@@ -231,6 +259,9 @@ export interface FileActionContext {
   fontSettingsVersionRef?: { current: number }
   settleFontSettings?: () => Promise<FileActionContext>
   getDocumentStateVersion?: () => unknown
+  /** Non-body inputs to printed pages, read live across a native output dialog. */
+  getOutputLayoutVersion?: () => unknown
+  previewIsStale?: () => boolean
   styleUpserts: Record<string, StyleUpsert>
   setStyleUpserts: (value: Record<string, StyleUpsert>) => void
   comments: CommentInfo[]
@@ -550,6 +581,32 @@ function focusDocumentStart(editor: Editor): void {
 /** bumped when a document replacement starts; a slower one still parsing must not land */
 let openGeneration = 0
 let preparingBody: AbortController | undefined
+let changingResources: Promise<void> | undefined
+
+/** A candidate needs its own typography to prepare its body. Only the most
+ * recent resource owner may restore the committed document if preparation fails. */
+function changeDocumentResources(ctx: FileActionContext) {
+  const finish = beginOutputResourceChange()
+  let settle!: () => void
+  const change = new Promise<void>((resolve) => {
+    settle = resolve
+  })
+  changingResources = change
+  return async (committed: boolean) => {
+    try {
+      if (!committed && changingResources === change) {
+        const current = (ctx.getCommittedDocument ? ctx.getCommittedDocument() : ctx.doc)?.parsed
+        setLazyMediaHashes(current?.extras.lazyMediaHashes ?? [])
+        setDocFontTable(current?.fontTable)
+        await adoptEmbeddedFonts(current?.embeddedFonts)
+      }
+    } finally {
+      if (changingResources === change) changingResources = undefined
+      settle()
+      finish()
+    }
+  }
+}
 
 function commitDocumentState(ctx: FileActionContext, operation: () => void): void {
   if (ctx.commitDocumentState) ctx.commitDocumentState(operation)
@@ -568,6 +625,8 @@ export async function loadFile(
     return 'password'
   }
   let preparation: AbortController | undefined
+  let finishResourceChange: ReturnType<typeof changeDocumentResources> | undefined
+  let committed = false
   let body: PreparedBody | null = null
   const openingHost = getDocsDocumentHost()
   const currentIntent = () => generation === openGeneration && openingHost === getDocsDocumentHost()
@@ -597,6 +656,10 @@ export async function loadFile(
       // like a parse failure: a tab with no document falls back to a blank one
       return 'failed'
     }
+    cancelGroupedPrint()
+    while (activePrintCapture()) await activePrintCapture()
+    if (!currentOpen()) return 'superseded'
+    finishResourceChange = changeDocumentResources(ctx)
     setLazyMediaHashes(parsed.extras.lazyMediaHashes)
     // before setContent: blockAttrs/marks bake fontTable-driven factors and chains into the DOM
     const adopted = await adoptEmbeddedFonts(parsed.embeddedFonts)
@@ -671,6 +734,7 @@ export async function loadFile(
         hash: result.hash,
         encrypted: result.encrypted,
       })
+      committed = true
       // this tab's document was replaced: a password parked for the previous
       // unsaved draft is stale and must not encrypt this document's saves.
       // Done here, not in the main process's loadDocx — Review > Compare also
@@ -776,8 +840,12 @@ export async function loadFile(
     showToast(t('appOpenFailed', { error: String(err) }), 'error')
     return 'failed'
   } finally {
-    if (preparingBody === preparation) preparingBody = undefined
-    body?.discard()
+    try {
+      if (preparingBody === preparation) preparingBody = undefined
+      body?.discard()
+    } finally {
+      await finishResourceChange?.(committed)
+    }
   }
 }
 
@@ -816,10 +884,16 @@ export async function newFile(ctx: FileActionContext): Promise<boolean | undefin
     if (target.data) return (await loadFile(ctx, hostedOpenResult(target))) === 'ok'
     hosted = { ...target }
   }
+  let finishResourceChange: ReturnType<typeof changeDocumentResources> | undefined
+  let committed = false
   try {
     const bytes = await blankDocxBytes()
     const parsed = await parseDocx(bytes)
     if (!currentNew()) return
+    cancelGroupedPrint()
+    while (activePrintCapture()) await activePrintCapture()
+    if (!currentNew()) return
+    finishResourceChange = changeDocumentResources(ctx)
     setLazyMediaHashes([])
     const adopted = await adoptEmbeddedFonts(parsed.embeddedFonts)
     if (!adopted || !currentNew()) return
@@ -850,6 +924,7 @@ export async function newFile(ctx: FileActionContext): Promise<boolean | undefin
         isBlank: true,
         hosted,
       })
+      committed = true
       // a very large document opened in Read Mode must not leave it on for the new one
       ctx.setReadMode(false)
       ctx.setLargeDocSpellOff(false)
@@ -921,6 +996,8 @@ export async function newFile(ctx: FileActionContext): Promise<boolean | undefin
     if (generation !== openGeneration) return
     ctx.setStatus(t('appNewFailed', { error: String(err) }))
     return false
+  } finally {
+    await finishResourceChange?.(committed)
   }
 }
 
@@ -1580,6 +1657,9 @@ async function saveOnce(
     }
     // parse before the identity check: a document opened during this await must not be rewritten
     const reparsed = await parseDocxOffThread(fullBytes ?? bytes)
+    // A rebase installs its media and font table too. Let the candidate finish,
+    // then recheck identity before touching the committed document's resources.
+    while (changingResources) await changingResources
     // The write belongs to the old document; never attach its path or state to a replacement.
     if (
       docGeneration !== generation ||
@@ -1775,17 +1855,58 @@ async function saveOnce(
  * preview is mounted (visually hidden behind the dialog) as its print source.
  */
 export function printDoc(ctx: FileActionContext): void {
-  if (!ctx.doc || !canOutputDocument(ctx, 'appPrintFailed')) return
-  // the print sheet prints the live preview pages: needs the whole document mounted
+  void openPagePreview(ctx, true)
+}
+
+function authoredOutputState(ctx: FileActionContext): EditorState | undefined {
+  if (!(ctx.editor instanceof AuthoredEditor)) return
+  window.dispatchEvent(new Event('ai-docs-commit-tables'))
+  return ctx.editor.state
+}
+
+function nativeTocOutputState(ctx: Pick<FileActionContext, 'editor' | 'dirtyRef'>) {
+  const editor = ctx.editor
+  if (
+    !editor ||
+    editor instanceof AuthoredEditor ||
+    !editor.view.dom.querySelector('.doc-toc-page')
+  )
+    return
+  // An active protected cell can still hold the first edit outside the PM model.
+  window.dispatchEvent(new Event('ai-docs-commit-tables'))
+  if (
+    ctx.dirtyRef.current ||
+    Array.from(editor.view.dom.querySelectorAll('.doc-toc-page')).some(
+      (page) => !page.textContent?.trim() || page.closest('[data-toc-live]'),
+    )
+  )
+    return editor.state
+}
+
+function pagedOutputState(ctx: FileActionContext) {
+  return authoredOutputState(ctx) ?? nativeTocOutputState(ctx)
+}
+
+export async function openPagePreview(ctx: FileActionContext, print = false): Promise<void> {
+  if (!ctx.doc || !canOutputDocument(ctx)) return
+  if (print && document.querySelector('.print-dialog')) return
   if (isPhasedContentPending()) {
-    void waitForFullContent().then(() => printDoc(ctx))
+    const generation = currentDocGeneration()
+    await waitForFullContent()
+    if (currentDocGeneration() !== generation || !canOutputDocument(ctx)) return
+  }
+  if (activePrintCapture() || ctx.pendingMixedExportRef.current) {
+    ctx.setStatus(t('appExportingPdf'))
     return
   }
-  if (!document.querySelector('.pagination-preview')) {
-    ctx.printAutoOpenedPreviewRef.current = true
-    ctx.setShowPagePreview(true)
+  const alreadyOpen = !!document.querySelector('.pagination-preview')
+  const state = pagedOutputState(ctx)
+  if (!alreadyOpen || state || ctx.previewIsStale?.())
+    ctx.setShowPagePreview(true, state, print && !alreadyOpen)
+  if (print) {
+    if (!alreadyOpen) ctx.printAutoOpenedPreviewRef.current = true
+    ctx.setShowPrintDialog(true)
   }
-  ctx.setShowPrintDialog(true)
 }
 
 type PrintGroup = { w: number; h: number; from: number; to: number }
@@ -1800,6 +1921,104 @@ function chunkPrintGroups(groups: PrintGroup[], size: number): PrintGroup[] {
   return chunked
 }
 
+type PageBatch = { w: number; h: number; indices: number[] }
+type ImageOutput = {
+  capture(
+    batch: PageBatch,
+    scale: number,
+    total: number,
+  ): Promise<{ ok: boolean; error?: string; base64?: never }>
+  finish(): Promise<void>
+  discard(): Promise<void>
+}
+
+async function capturePrintBatches(
+  pages: HTMLElement[],
+  batches: PageBatch[],
+  scale: number,
+  job?: { mount?: RenderPrintPages; signal: AbortSignal },
+  record?: (sheets: HTMLElement[]) => void,
+  images?: ImageOutput,
+): Promise<string[]> {
+  const parts: string[] = []
+  // every printToPDF flips the whole document between print and screen media;
+  // data-pv-exporting parks the covered editor's subtree layout for the export's
+  // duration so each flip only relays out the group's own pages (hundreds of
+  // table-heavy pages otherwise stall Chromium's print for minutes per chunk)
+  const appRoot = document.querySelector('.app')
+  // Parking the toolbar temporarily enlarges the editor viewport. Chromium
+  // clamps its scroll offset at the document end even behind the preview.
+  const scroller = appRoot?.querySelector<HTMLElement>('.editor-scroll')
+  const position = scroller && { top: scroller.scrollTop, left: scroller.scrollLeft }
+  appRoot?.setAttribute('data-pv-exporting', '')
+  try {
+    appRoot?.dispatchEvent(new Event(PRINT_CANVAS_PARKED))
+    const queue = [...batches]
+    while (queue.length) {
+      const { w, h, indices } = queue.shift()!
+      const visible = new Set(indices)
+      pages.forEach((el, i) => {
+        el.classList.toggle('pv-print-skip', !visible.has(i))
+        el.classList.toggle('pv-print-tail', i === indices[indices.length - 1])
+      })
+      if (job?.mount) await job.mount(indices, job.signal, activePrintCapture())
+      job?.signal.throwIfAborted()
+      const part = images
+        ? await images.capture({ w, h, indices }, scale, pages.length)
+        : await getDocsHost().printPdfBuffer(w, h, scale)
+      job?.signal.throwIfAborted()
+      if (part.ok && images) continue
+      if (part.ok && part.base64) {
+        record?.(indices.map((i) => pages[i]))
+        parts.push(part.base64)
+      } else if (indices.length > 1) {
+        // Chromium can reject a heavy batch. Retry smaller batches in page order.
+        const half = Math.ceil(indices.length / 2)
+        queue.unshift(
+          { w, h, indices: indices.slice(0, half) },
+          { w, h, indices: indices.slice(half) },
+        )
+      } else {
+        throw new Error(part.error ?? t('appPrintGroupFailed'))
+      }
+    }
+    return parts
+  } finally {
+    appRoot?.removeAttribute('data-pv-exporting')
+    if (scroller && position) scroller.scrollTo({ ...position, behavior: 'instant' })
+    pages.forEach((page) => page.classList.remove('pv-print-skip', 'pv-print-tail'))
+    appRoot?.dispatchEvent(new Event(PRINT_CANVAS_RESUMED))
+  }
+}
+
+export async function capturePrinterPages(
+  pages: HTMLElement[],
+  selected: number[],
+  paper: PrintPaper,
+  scale: number,
+  job: { mount?: RenderPrintPages; signal: AbortSignal },
+): Promise<string[]> {
+  const batches: PageBatch[] = []
+  let widest = 0
+  for (const index of selected) widest = Math.max(widest, parseFloat(pages[index].style.width))
+  for (let i = 0; i < selected.length; i += PDF_PRINT_GROUP_PAGES) {
+    batches.push({
+      w: paper.widthTwips,
+      h: paper.heightTwips,
+      indices: selected.slice(i, i + PDF_PRINT_GROUP_PAGES),
+    })
+  }
+  // Chromium fits the entire selection to the device. A portrait-only batch
+  // must use the same width as a later batch containing a landscape sheet.
+  const stack = pages[selected[0]].parentElement!
+  stack.style.setProperty('--pv-print-selection-width', `${widest}px`)
+  try {
+    return await capturePrintBatches(pages, batches, scale, job)
+  } finally {
+    stack.style.removeProperty('--pv-print-selection-width')
+  }
+}
+
 async function printGroupsMerged(
   ctx: FileActionContext,
   fileName: string,
@@ -1808,42 +2027,32 @@ async function printGroupsMerged(
   scale: number,
   outPath: string | undefined,
   links: PdfInternalLink[],
+  job?: { mount: RenderPrintPages; signal: AbortSignal },
 ): Promise<boolean> {
-  const parts: string[] = []
-  // every printToPDF flips the whole document between print and screen media;
-  // pv-exporting parks the covered editor's subtree layout for the export's
-  // duration so each flip only relays out the group's own pages (hundreds of
-  // table-heavy pages otherwise stall Chromium's print for minutes per chunk)
-  const appRoot = document.querySelector('.app')
-  appRoot?.classList.add('pv-exporting')
-  try {
-    const queue = [...groups]
-    while (queue.length > 0) {
-      const g = queue.shift() as PrintGroup
-      pvPages.forEach((page, i) => {
-        page.classList.toggle('pv-print-skip', i < g.from || i > g.to)
-        page.classList.toggle('pv-print-tail', i === g.to)
-      })
-      const part = await getDocsHost().printPdfBuffer(g.w, g.h, scale)
-      if (part.ok && part.base64) {
-        parts.push(part.base64)
-        continue
-      }
-      if (g.to > g.from) {
-        // Chromium rejects heavy print jobs non-deterministically; bisect the
-        // failed range so each retry carries fewer pages
-        const mid = Math.floor((g.from + g.to) / 2)
-        queue.unshift({ ...g, to: mid }, { ...g, from: mid + 1 })
-        continue
-      }
-      ctx.setStatus(t('appExportPdfFailed', { error: part.error ?? t('appPrintGroupFailed') }))
-      return false
-    }
-  } finally {
-    appRoot?.classList.remove('pv-exporting')
-    pvPages.forEach((page) => page.classList.remove('pv-print-skip', 'pv-print-tail'))
+  const groupLinks = job && createPdfLinkCollector(ctx.doc!.parsed.blocks)
+  const batches = groups.map(({ w, h, from, to }) => ({
+    w,
+    h,
+    indices: Array.from({ length: to - from + 1 }, (_, i) => from + i),
+  }))
+  const parts = await capturePrintBatches(
+    pvPages,
+    batches,
+    scale,
+    job,
+    groupLinks ? (sheets) => groupLinks.add(sheets) : undefined,
+  )
+  if (job) {
+    // The host now owns the atomic file write and its native save dialog.
+    commitGroupedPrint(job.signal)
+    ctx.setPreviewExportState?.('locked')
   }
-  const result = await getDocsHost().saveMergedPdf(fileName, parts, outPath, links)
+  const result = await getDocsHost().saveMergedPdf(
+    fileName,
+    parts,
+    outPath,
+    groupLinks?.finish() ?? links,
+  )
   const mixed = groups.some((g) => g.w !== groups[0].w || g.h !== groups[0].h)
   ctx.setStatus(
     result.ok
@@ -1858,11 +2067,22 @@ async function printGroupsMerged(
 }
 
 /** Park the export until the preview mounts; the App effect re-runs it and settles the promise. */
-function deferExportToPreview(ctx: FileActionContext, outPath?: string): Promise<boolean> {
+function deferExportToPreview(
+  ctx: FileActionContext,
+  outPath: string | undefined,
+  state: EditorState | undefined,
+  images?: ImageOutput,
+): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     const closePreview = !document.querySelector('.pagination-preview')
-    ctx.pendingMixedExportRef.current = { outPath, resolve, closePreview }
-    ctx.setShowPagePreview(true)
+    const generation = currentDocGeneration()
+    ctx.pendingMixedExportRef.current = {
+      resume: async () =>
+        generation === currentDocGeneration() && exportPdf(ctx, outPath, 'preview', images),
+      resolve,
+      closePreview,
+    }
+    ctx.setShowPagePreview(true, state, closePreview)
     ctx.bumpPendingExportTick()
   })
 }
@@ -1873,42 +2093,50 @@ function deferExportToPreview(ctx: FileActionContext, outPath?: string): Promise
 // through), so the defer path returns without await and the flag clears
 // while the export is parked; the pending ref keeps the export exclusive
 // in the meantime, and the resume call claims (clears) it before re-entering.
-let printJobActive = false
-
-export function canOutputDocument(
-  ctx: FileActionContext,
-  viewOutput?:
-    'appExportPdfFailed' | 'appExportHtmlFailed' | 'appExportImagesFailed' | 'appPrintFailed',
-): boolean {
-  if (viewOutput && ctx.editor instanceof AuthoredEditor) {
-    ctx.setStatus(t(viewOutput, { error: 'This output requires the complete paginated view' }))
-    return false
-  }
+export function canOutputDocument(ctx: FileActionContext): boolean {
+  if (outputResourcesSignal().aborted) return false
   if (!ctx.editor || !hasActiveDocumentDraft(ctx.editor)) return true
   ctx.setStatus(t('appDocumentDraftPending'))
   return false
 }
 
 /** Resolves true only when a PDF was written to disk. */
-export async function exportPdf(ctx: FileActionContext, outPath?: string): Promise<boolean> {
+export async function exportPdf(
+  ctx: FileActionContext,
+  outPath?: string,
+  source?: EditorState | 'preview',
+  images?: ImageOutput,
+): Promise<boolean> {
   const { doc } = ctx
-  if (!doc || !canOutputDocument(ctx, 'appExportPdfFailed')) return false
-  await waitForFullContent()
-  if (!canOutputDocument(ctx)) return false
-  if (printJobActive || ctx.pendingMixedExportRef.current) {
+  if (!doc || !canOutputDocument(ctx)) return false
+  const generation = currentDocGeneration()
+  if (isPhasedContentPending()) await waitForFullContent()
+  if (generation !== currentDocGeneration() || !canOutputDocument(ctx)) return false
+  if (ctx.pendingMixedExportRef.current || activePrintCapture()) {
     ctx.setStatus(t('appExportingPdf'))
     return false
   }
-  printJobActive = true
+  let release: (() => void) | undefined
+  let groupJob: AbortController | undefined
   try {
     ctx.setStatus(t('appExportingPdf'))
+    // Independent commands capture current authored content, including story edits.
+    // The preview toolbar and deferred export both own the sheets already displayed.
+    const state = source === 'preview' ? undefined : (source ?? pagedOutputState(ctx))
+    if (state || (source !== 'preview' && ctx.previewIsStale?.()))
+      return deferExportToPreview(ctx, outPath, state, images)
     // with the pagination preview open: group by actual pv-page size. Mixed paper →
     // print group by group (other pages hidden for printing), then merge in page order
     // with pdf-lib; each page keeps its section's paper size
-    const pvPages = [...document.querySelectorAll('.pv-page')] as HTMLElement[]
+    const pvPages = [...document.querySelectorAll<HTMLElement>('.pagination-preview .pv-page')]
     if (pvPages.length > 0) {
+      const renderPages = ctx.getPreviewPageRenderer?.()
+      if (renderPages || images) groupJob = new AbortController()
+      release = beginPrintCapture(groupJob)
+      if (!release) return false
+      ctx.setPreviewExportState?.(groupJob ? 'cancelable' : 'locked')
       // measured before the print zoom: fractions of each page box
-      const links = collectPdfInternalLinks(pvPages, doc.parsed.blocks)
+      const links = renderPages || images ? [] : collectPdfInternalLinks(pvPages, doc.parsed.blocks)
       const scale = setPrintZoom()
       const pxToTwips = (px: number) => Math.round((px / 96) * 1440)
       let groups: PrintGroup[] = []
@@ -1923,10 +2151,47 @@ export async function exportPdf(ctx: FileActionContext, outPath?: string): Promi
       // one job carries many heavy pages (40 table-heavy pages fail reliably;
       // repeated failed jobs can take down the renderer). Chunk through the
       // group-merge path so each print job stays small.
-      const PRINT_CHUNK = 10
-      if (pvPages.length > PRINT_CHUNK) groups = chunkPrintGroups(groups, PRINT_CHUNK)
+      if (pvPages.length > PDF_PRINT_GROUP_PAGES)
+        groups = chunkPrintGroups(groups, PDF_PRINT_GROUP_PAGES)
+      if (images && groupJob) {
+        ctx.setStatus(t('appExportImagesProgress', { count: pvPages.length }))
+        const signal = groupJob.signal
+        const discard = () => {
+          void images.discard().catch(() => {})
+        }
+        signal.addEventListener('abort', discard, { once: true })
+        try {
+          await capturePrintBatches(
+            pvPages,
+            groups.map(({ w, h, from, to }) => ({
+              w,
+              h,
+              indices: Array.from({ length: to - from + 1 }, (_, i) => from + i),
+            })),
+            scale,
+            { ...(renderPages && { mount: renderPages }), signal },
+            undefined,
+            images,
+          )
+          commitGroupedPrint(signal)
+          ctx.setPreviewExportState?.('locked')
+          await images.finish()
+          return true
+        } finally {
+          signal.removeEventListener('abort', discard)
+        }
+      }
       if (groups.length > 1) {
-        return await printGroupsMerged(ctx, doc.fileName, pvPages, groups, scale, outPath, links)
+        return await printGroupsMerged(
+          ctx,
+          doc.fileName,
+          pvPages,
+          groups,
+          scale,
+          outPath,
+          links,
+          renderPages && groupJob ? { mount: renderPages, signal: groupJob.signal } : undefined,
+        )
       }
       // preview open but uniform paper: single export at the preview size
       const g = groups[0]
@@ -1949,7 +2214,7 @@ export async function exportPdf(ctx: FileActionContext, outPath?: string): Promi
             ctx,
             doc.fileName,
             pvPages,
-            chunkPrintGroups([g], PRINT_CHUNK / 2),
+            chunkPrintGroups([g], PDF_PRINT_GROUP_PAGES / 2),
             scale,
             retryPath,
             links,
@@ -1972,25 +2237,38 @@ export async function exportPdf(ctx: FileActionContext, outPath?: string): Promi
       ).map((st) => `${st.pageWidth}x${st.pageHeight}`),
     )
     if (sizes.size > 1) ctx.setStatus(t('appMixedExportOpening'))
-    return deferExportToPreview(ctx, outPath)
+    return deferExportToPreview(ctx, outPath, undefined, images)
+  } catch (error) {
+    ctx.setStatus(
+      groupJob?.signal.aborted
+        ? t('appExportPdfCanceled')
+        : t(images ? 'appExportImagesFailed' : 'appExportPdfFailed', { error: String(error) }),
+    )
+    return false
   } finally {
-    clearPrintZoom()
-    printJobActive = false
+    if (release) {
+      clearPrintZoom()
+      ctx.setPreviewExportState?.('idle')
+      release()
+    }
   }
 }
-
-/** PNG resolution of "Export as Images" (2x the 96 dpi screen page) */
-const IMAGE_EXPORT_DPI = 192
 
 /** Export as images: the PDF export (same pagination, mixed paper and chunking)
     runs against a temp file, which pdf.js then rasterizes one page per PNG into
     the picked folder. Resolves true only when every page was written. */
 export async function exportImages(ctx: FileActionContext): Promise<boolean> {
   const { doc } = ctx
-  if (!doc || !canOutputDocument(ctx, 'appExportImagesFailed')) return false
-  const target = await getDocsHost().pickExportImagesTarget()
+  if (!doc || !canOutputDocument(ctx)) return false
+  const generation = currentDocGeneration()
+  let state: EditorState | undefined
+  commitDocumentState(ctx, () => {
+    state = pagedOutputState(ctx)
+  })
+  const layoutVersion = state && ctx.getOutputLayoutVersion?.()
+  const host = getDocsHost()
+  const target = await host.pickExportImagesTarget()
   if (!target) return false
-  ctx.setStatus(t('appExportingImages'))
   const fail = (error: string) => {
     ctx.setStatus(t('appExportImagesFailed', { error }))
     return false
@@ -2011,52 +2289,74 @@ export async function exportImages(ctx: FileActionContext): Promise<boolean> {
       if (!pdfDone.some((re) => re.test(s))) ctx.setStatus(s)
     },
   }
-  if (!(await exportPdf(staged, target.pdfPath))) {
-    void getDocsHost().takeExportPdf(target.pdfPath)
-    return false
-  }
-  const pdf = await getDocsHost().takeExportPdf(target.pdfPath)
-  if (!pdf.ok || !pdf.base64) return fail(pdf.error ?? '')
   const baseName = doc.fileName.replace(/\.docx$/i, '')
+  const produce = async (images?: ImageOutput) => {
+    if (
+      generation !== currentDocGeneration() ||
+      (state && ctx.getOutputLayoutVersion?.() !== layoutVersion)
+    )
+      return false
+    ctx.setStatus(t('appExportingImages'))
+    return exportPdf(staged, target.pdfPath, state, images)
+  }
+  let count = 0
   try {
-    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
-    const { default: workerUrl } = await import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url')
-    pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
-    const bytes = Uint8Array.from(atob(pdf.base64), (c) => c.charCodeAt(0))
-    const task = pdfjs.getDocument({ data: bytes, useWasm: false })
-    const pdfDoc = await task.promise
-    try {
-      const count = pdfDoc.numPages
-      ctx.setStatus(t('appExportImagesProgress', { count }))
-      const pad = count >= 100 ? 3 : 2
-      const canvas = document.createElement('canvas')
-      for (let i = 1; i <= count; i++) {
-        const page = await pdfDoc.getPage(i)
-        const viewport = page.getViewport({ scale: IMAGE_EXPORT_DPI / 72 })
-        canvas.width = Math.round(viewport.width)
-        canvas.height = Math.round(viewport.height)
-        await page.render({ canvas, viewport }).promise
-        page.cleanup()
-        const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/png'))
-        if (!blob) return fail('PNG encoding failed')
-        const png = await blob.arrayBuffer()
-        let b64 = ''
-        const u8 = new Uint8Array(png)
-        for (let o = 0; o < u8.length; o += 0x8000) {
-          b64 += String.fromCharCode(...u8.subarray(o, o + 0x8000))
-        }
-        const r = await getDocsHost().writeExportImage(
-          target.dir,
-          `${baseName}-${String(i).padStart(pad, '0')}.png`,
-          btoa(b64),
-        )
-        if (!r.ok) return fail(r.error ?? '')
+    const writeBatch = target.rasterBatches && host.exportImageBatch
+    if (writeBatch) {
+      let released: Promise<void> | undefined
+      const discard = () => (released ??= releaseExportPdf(host, target))
+      try {
+        const ok = await produce({
+          capture: async ({ w, h, indices }, scale, total) => {
+            count = total
+            const result = await writeBatch.call(host, {
+              pdfPath: target.pdfPath,
+              baseName,
+              first: indices[0] + 1,
+              pages: indices.length,
+              total,
+              w,
+              h,
+              scale,
+            })
+            if (!result.ok && !result.retryCapture)
+              throw new Error(result.error ?? 'PNG encoding failed')
+            return result
+          },
+          finish: async () => {
+            const result = await writeBatch.call(host, { pdfPath: target.pdfPath, finish: true })
+            if (!result.ok) throw new Error(result.error ?? 'Image export failed')
+          },
+          discard,
+        })
+        if (!ok) return false
+      } finally {
+        await discard()
       }
-      ctx.setStatus(t('appExportImagesDone', { count, dir: target.dir }))
-      return true
-    } finally {
-      await task.destroy()
+    } else {
+      const bytes = await takeImageExportPdf(host, target, produce)
+      if (!bytes) return false
+      await rasterPdfPages(
+        bytes,
+        (pages) => {
+          count = pages
+          ctx.setStatus(t('appExportImagesProgress', { count }))
+        },
+        async (page, png) => {
+          let binary = ''
+          for (let offset = 0; offset < png.length; offset += 0x8000)
+            binary += String.fromCharCode(...png.subarray(offset, offset + 0x8000))
+          const result = await host.writeExportImage(
+            target.dir,
+            `${baseName}-${String(page).padStart(count >= 100 ? 3 : 2, '0')}.png`,
+            btoa(binary),
+          )
+          if (!result.ok) throw new Error(result.error ?? 'Image export failed')
+        },
+      )
     }
+    ctx.setStatus(t('appExportImagesDone', { count, dir: target.dir }))
+    return true
   } catch (err) {
     return fail(String(err))
   }
@@ -2065,19 +2365,65 @@ export async function exportImages(ctx: FileActionContext): Promise<boolean> {
 /** Resolves true only when an HTML file was written to disk. */
 export async function exportHtml(ctx: FileActionContext, outPath?: string): Promise<boolean> {
   const { doc, editor } = ctx
-  if (!doc || !editor || !canOutputDocument(ctx, 'appExportHtmlFailed')) return false
-  await waitForFullContent()
-  if (!canOutputDocument(ctx)) return false
+  if (!doc || !editor || !canOutputDocument(ctx)) return false
+  const generation = currentDocGeneration()
+  const state = authoredOutputState(ctx)
+  if (!state) {
+    await waitForFullContent()
+    if (generation !== currentDocGeneration() || !canOutputDocument(ctx)) return false
+  }
   ctx.setStatus(t('appExportingHtml'))
-  const root = editor.view.dom as HTMLElement
-  const textWidthPx = Number.parseFloat(
-    getComputedStyle(root).getPropertyValue('--section-content-w'),
-  )
-  const html = buildStandaloneHtml(root, {
-    title: doc.fileName.replace(/\.docx$/i, ''),
-    lang: getLang(),
-    textWidthPx: Number.isFinite(textWidthPx) ? textWidthPx : root.clientWidth,
-  })
+  let captured: CapturedOutputBody | undefined
+  const releaseBody = () => {
+    const body = captured
+    captured = undefined
+    body?.destroy()
+  }
+  let html: string
+  try {
+    const outputState = state ?? nativeTocOutputState(ctx)
+    const revision = outputState ?? editor.state
+    if (outputState) {
+      if (!ctx.captureOutputBody) throw new Error('Document layout is unavailable')
+      captured = await ctx.captureOutputBody(new AbortController().signal, revision)
+      if (
+        generation !== currentDocGeneration() ||
+        captured.view.isDestroyed ||
+        !canOutputDocument(ctx)
+      )
+        return false
+    }
+    const view = captured?.view ?? editor.view
+    const root = view.dom
+    const textWidthPx = Number.parseFloat(
+      getComputedStyle(root).getPropertyValue('--section-content-w'),
+    )
+    const options = {
+      title: doc.fileName.replace(/\.docx$/i, ''),
+      lang: getLang(),
+      textWidthPx: Number.isFinite(textWidthPx) ? textWidthPx : root.clientWidth,
+    }
+    const flow = ctx.getHtmlFlow?.()
+    const rules = editor.storage.cjkPunctShrink
+    html =
+      flow && (rules?.enabled || rules?.hangPunct)
+        ? await exportWithNaturalTypography(
+            view,
+            revision,
+            options,
+            flow,
+            outputResourcesSignal(),
+            editor.options.editable,
+            releaseBody,
+          )
+        : buildStandaloneHtml(root, options)
+    if (generation !== currentDocGeneration() || !canOutputDocument(ctx)) return false
+  } catch (error) {
+    ctx.setStatus(t('appExportHtmlFailed', { error: String(error) }))
+    return false
+  } finally {
+    releaseBody()
+  }
   const result = await getDocsHost().exportHtml(doc.fileName, html, outPath)
   ctx.setStatus(
     result.ok

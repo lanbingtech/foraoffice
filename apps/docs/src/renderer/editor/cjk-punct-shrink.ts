@@ -367,11 +367,15 @@ const charRange = rangeSlot()
 
 const candidateCache = new WeakMap<ProseMirrorNode, boolean>()
 /** CJK paragraph with something to compress, within the per-char measurement budget */
-function isCandidate(node: ProseMirrorNode): boolean {
+export function isCjkShrinkCandidate(node: ProseMirrorNode): boolean {
   let is = candidateCache.get(node)
   if (is === undefined) {
     const text = node.textContent
-    is = text.length <= PARA_CHAR_BUDGET && textHasCjkNoHangul(text)
+    // Inline atoms break the character model; hard breaks preserve its positions.
+    is =
+      text.length <= PARA_CHAR_BUDGET &&
+      textHasCjkNoHangul(text) &&
+      node.content.content.every((child) => child.isText || child.type.name === 'hardBreak')
     if (is) {
       is = false
       for (const ch of text) {
@@ -515,9 +519,9 @@ class CjkPunctShrinkView {
     const { view } = this
     // a streamed tail is still landing: measured once, when it has (settled event)
     if (isPhasedContentPending()) return
-    // PDF export parks the editor subtree (.app.pv-exporting); any layout
+    // PDF export parks the editor subtree (.app[data-pv-exporting]); any layout
     // read here would force the parked document to re-lay out per print chunk
-    if (view.dom.closest('.app.pv-exporting')) {
+    if (view.dom.closest('.app[data-pv-exporting]')) {
       this.retries = 0
       this.scheduleRetry()
       return
@@ -543,7 +547,7 @@ class CjkPunctShrinkView {
       if (!node.isTextblock) return true
       // justification usually comes from the paragraph style, not a direct
       // attr: filter on the rendered alignment in measureParagraph instead
-      if (isCandidate(node)) paras.push({ node, pos })
+      if (isCjkShrinkCandidate(node)) paras.push({ node, pos })
       return false
     }
     if (scope) addCandidate(scope.node, scope.from)

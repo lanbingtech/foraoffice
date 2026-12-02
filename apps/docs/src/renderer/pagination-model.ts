@@ -206,6 +206,42 @@ function finishSpacing(blocks: BlockBox[], firstIsTable: boolean) {
   for (const block of blocks) block.height += block.footnoteExtraPx ?? 0
 }
 
+/** A contiguous natural-flow range with complete float and joined-paragraph
+ * dependencies at its trailing boundary. Used by pagination and standalone HTML. */
+export async function readNaturalModelWindow(
+  source: ModelFlowSource,
+  first: number,
+  extendCoupledRange = false,
+) {
+  const size = source.doc.childCount
+  let capacity = MAX_WINDOW_BLOCKS - 2
+  while (true) {
+    let end = Math.min(size, first + capacity)
+    if (end + 1 === size) end = size
+    const window = await mount(source, first, end)
+    const mountedFirst = Math.max(0, first - 1)
+    const nodes = windowElements(window, mountedFirst)
+    const spans = measurementSpans(nodes, mountedFirst + window.view.state.doc.childCount)
+    const crossing = spans.find((span) => span.first < end && span.end > end)
+    if (crossing) {
+      if (first === 0 && crossing.first === first && capacity === MAX_WINDOW_BLOCKS - 2) {
+        capacity++
+        continue
+      }
+      if (extendCoupledRange && crossing.first <= first) {
+        capacity += MAX_WINDOW_BLOCKS - 2
+        continue
+      }
+      if (crossing.first <= first)
+        throw new Error(
+          `No independent boundary for the float or joined paragraph at source block ${crossing.first} within the ${MAX_WINDOW_BLOCKS}-block measurement window`,
+        )
+      end = crossing.first
+    }
+    return { window, end, mountedFirst, nodes, spans }
+  }
+}
+
 export async function measureModelFlow(
   source: ModelFlowSource,
   checkpoint?: (flow: MeasuredModelFlow, sourceTo: number) => Promise<void>,
@@ -217,35 +253,16 @@ export async function measureModelFlow(
   let previousEdge = new Map<number, number>()
   let totalHeight = 0
   let firstIsTable = false
-  let firstWindowCapacity = MAX_WINDOW_BLOCKS - 2
   // Two full windows after the quick prefix, then double the source range.
   // Thus all cumulative snapshots together copy fewer than twice the document.
   let nextCheckpoint = 2 * (MAX_WINDOW_BLOCKS - 2)
   try {
     for (let first = 0; first < size;) {
-      let end = Math.min(size, first + (first === 0 ? firstWindowCapacity : MAX_WINDOW_BLOCKS - 2))
-      if (end + 1 === size) end = size
-      const window = await mount(source, first, end)
+      const { window, end, mountedFirst, nodes, spans } = await readNaturalModelWindow(
+        source,
+        first,
+      )
       const pm = window.view.dom
-      const mountedFirst = Math.max(0, first - 1)
-      const nodes = windowElements(window, mountedFirst)
-      const spans = measurementSpans(nodes, mountedFirst + window.view.state.doc.childCount)
-      const crossing = spans.find((span) => span.first < end && span.end > end)
-      if (crossing) {
-        if (
-          first === 0 &&
-          crossing.first === first &&
-          firstWindowCapacity === MAX_WINDOW_BLOCKS - 2
-        ) {
-          firstWindowCapacity++
-          continue
-        }
-        if (crossing.first <= first)
-          throw new Error(
-            `No independent boundary for the float or joined paragraph at source block ${crossing.first} within the ${MAX_WINDOW_BLOCKS}-block measurement window`,
-          )
-        end = crossing.first
-      }
       const origin = pm.getBoundingClientRect().top + source.marginTopPx
       const measured = measureBlocks(
         pm,

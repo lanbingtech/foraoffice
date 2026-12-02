@@ -1,12 +1,19 @@
-import type { SectionSettings } from '@genoffice/docx-engine'
+import type { Block, SectionSettings } from '@genoffice/docx-engine'
+import type { Editor } from '@tiptap/core'
 import type { EditorState, Transaction } from '@tiptap/pm/state'
+import type { EditorView } from '@tiptap/pm/view'
 import { sectionPageCounts } from '../pagination-slices'
+import { alignJoinedParagraphs } from '../pagination-measure'
+import { paginationGapsKey, setPageGaps } from './pagination-gaps'
 import { connectModelLayout, layoutAppearance } from '../model-layout-client'
 import type { ModelLayoutEnvironment } from '../model-layout-environment'
 import type { ModelLayoutSeed } from '../pagination-model-edit'
 import type { ModelFlowSource } from '../pagination-model'
+import { mapPlanElements, type PlanOf } from '../pagination-plan'
+import type { ModelRowFills } from '../pagination-model-tables'
 import { paginateModelDocument, type ModelPageSettings } from '../pagination-model-layout'
 import type { AuthoredDocument } from './authored-document'
+import { refreshOutputToc, type TocGeometry } from './toc-refresh'
 import { locateModelViewportTarget } from './model-viewport-navigation'
 import {
   modelViewportPages,
@@ -28,6 +35,19 @@ type Publication = {
   readPage(index: number): ReturnType<typeof readModelViewportPage>
   locate(position: number, active?: number): ReturnType<typeof locateModelViewportTarget>
   sectionCounts: number[]
+}
+
+/** A paper-settings change invalidates a publication even when the model is identical. */
+export function completedOutputLayout<T extends { document: EditorState['doc'] }>(
+  publication: { layout: T; partial: boolean; signal: AbortSignal } | undefined,
+  doc: EditorState['doc'],
+): T | undefined {
+  return publication &&
+    !publication.signal.aborted &&
+    !publication.partial &&
+    publication.layout.document === doc
+    ? publication.layout
+    : undefined
 }
 type PageMount = {
   root: HTMLElement
@@ -54,7 +74,12 @@ export interface ModelViewportOptions {
   owner: AuthoredDocument
   host: HTMLElement
   scroller: HTMLElement
-  source(state: EditorState, host: HTMLElement, signal: AbortSignal): ModelFlowSource
+  source(
+    state: EditorState,
+    host: HTMLElement,
+    signal: AbortSignal,
+    purpose?: 'output',
+  ): ModelFlowSource
   isolated?: {
     environment: ModelLayoutEnvironment
     attributes: Record<string, string>
@@ -65,6 +90,8 @@ export interface ModelViewportOptions {
   settings(): ModelPageSettings
   fallback: SectionSettings
   mirrorMargins: boolean
+  tocSource?: readonly Pick<Block, 'docxIndex' | 'bookmarks' | 'hiddenBookmarks'>[]
+  firstPageFloats?(): HTMLElement[]
   paintPaper?(
     page: ModelViewportPage,
     cut: Layout['cuts'][number],
@@ -76,16 +103,23 @@ export interface ModelViewportOptions {
   onError(error: unknown): void
 }
 
+export interface CapturedOutputBody {
+  view: EditorView
+  blockPlans?(view: EditorView): PlanOf
+  refreshToc?: (geometry: TocGeometry, fills?: ModelRowFills) => boolean
+  destroy(): void
+}
+
 /** Reproduce the document CSS ancestry outside the scrollable flow. The visible
  * document keeps its zoom and scroll position while the reader measures at 100%. */
-function measurementHost(host: HTMLElement, scroller: HTMLElement) {
+export function measurementHost(host: HTMLElement, scroller: HTMLElement) {
   const chain: HTMLElement[] = []
   for (
     let el: HTMLElement | null = host.classList.contains('page-wrap') ? host : host.parentElement;
     el && el !== scroller;
     el = el.parentElement
   )
-    chain.push(el)
+    if (!el.hasAttribute('data-model-measure')) chain.push(el)
   if (!scroller.contains(host))
     throw new Error('Document viewport must be inside the Docs scroller')
   const root = host.ownerDocument.createElement('div')
@@ -110,8 +144,74 @@ function measurementHost(host: HTMLElement, scroller: HTMLElement) {
   return { root, host: parent }
 }
 
+/** Materialize this revision in document order, with the same node views,
+ * section widths and typography used to measure the editable document. */
+export async function captureModelOutputBody(
+  options: Pick<ModelViewportOptions, 'host' | 'scroller' | 'source' | 'firstPageFloats'> & {
+    editor: Editor
+  },
+  state: EditorState,
+  signal: AbortSignal,
+  fills?: ModelFlowSource['rowFills'],
+  toc?: {
+    dirty: boolean
+    source: NonNullable<ModelViewportOptions['tocSource']>
+  },
+): Promise<CapturedOutputBody> {
+  signal.throwIfAborted()
+  const paper = measurementHost(options.host, options.scroller)
+  // The serializer reads computed visibility. The paper is already offscreen.
+  paper.root.style.removeProperty('visibility')
+  // Chromium supplies inherited line breaking on editing hosts. Reproduce it
+  // on the inert parent so the projected ProseMirror view itself stays read-only.
+  paper.host.contentEditable = String(options.editor.options.editable)
+  let source: ModelFlowSource | undefined
+  const destroy = () => {
+    signal.removeEventListener('abort', destroy)
+    try {
+      source?.window.destroy()
+    } finally {
+      paper.root.remove()
+    }
+  }
+  try {
+    source = options.source(state, paper.host, signal, 'output')
+    const mounted = source.window.render(0, state.doc.childCount)
+    const floats = options.firstPageFloats?.()
+    const gaps = paginationGapsKey.get(state)
+    if (floats?.length && gaps) {
+      const view = mounted.view
+      view.updateState(view.state.reconfigure({ plugins: [...view.state.plugins, gaps] }))
+      setPageGaps(view, [], { els: floats, key: 'output' })
+    }
+    await source.prepare(mounted, fills)
+    signal.throwIfAborted()
+    mounted.view.dom.classList.remove('measuring-natural', 'measuring-columns')
+    alignJoinedParagraphs(mounted.view.dom, 1, mounted.view)
+    const styles = options.editor.storage.listNumbering?.styles
+    const refreshToc =
+      toc &&
+      ((geometry: TocGeometry) =>
+        refreshOutputToc(mounted.view, geometry, toc.source, styles, toc.dirty, true))
+    signal.addEventListener('abort', destroy, { once: true })
+    // Float placement belongs to the source revision. The projection carries
+    // its decorations but does not own the editable float-position plugin.
+    const plans = source.plans
+    return {
+      view: mounted.view,
+      blockPlans: plans && ((view) => mapPlanElements(plans, view)),
+      refreshToc,
+      destroy,
+    }
+  } catch (error) {
+    destroy()
+    throw error
+  }
+}
+
 export function startModelViewport(options: ModelViewportOptions) {
   const { host, scroller, owner } = options
+  const lifetime = new AbortController()
   const win = host.ownerDocument.defaultView!
   const connect = () =>
     options.isolated
@@ -139,6 +239,13 @@ export function startModelViewport(options: ModelViewportOptions) {
   let pending = false
   let scheduled = 0
   let result: Publication | undefined
+  let printedPaper:
+    | {
+        layout: { document: EditorState['doc']; geometry: TocGeometry; fills?: ModelRowFills }
+        signal: AbortSignal
+        partial: false
+      }
+    | undefined
   const mounts = new Map<number, PageMount>()
   let dispatching: number | undefined
   let active: number | undefined
@@ -410,7 +517,9 @@ export function startModelViewport(options: ModelViewportOptions) {
         canvas.style.width = `${Math.max(...pages.map((p) => p.left + p.width))}px`
         canvas.style.height = `${last.top + last.height}px`
         if (partial) options.onPrefix?.(pages)
-        else options.onLayout(layout, pages)
+        else {
+          options.onLayout(layout, pages)
+        }
         schedule()
       }
       if (remote && options.isolated) {
@@ -489,8 +598,79 @@ export function startModelViewport(options: ModelViewportOptions) {
   return {
     refresh,
     reconfigure,
+    async captureOutputBody(
+      caller: AbortSignal,
+      state = owner.read().state,
+      dirty = false,
+      purpose: 'html' | 'paged' = 'html',
+      settleHtml?: (
+        view: EditorView,
+        refresh: NonNullable<CapturedOutputBody['refreshToc']>,
+        blockPlans: CapturedOutputBody['blockPlans'],
+      ) => void,
+    ) {
+      const signal = AbortSignal.any([caller, lifetime.signal])
+      let needsToc = false
+      state.doc.forEach((node) => {
+        const field = node.attrs.fieldDisplay
+        if (field?.kind === 'tocLine' && (dirty || (field.anchor && !field.right?.trim())))
+          needsToc = true
+      })
+      const cached = purpose === 'html' ? completedOutputLayout(printedPaper, state.doc) : undefined
+      const toc = needsToc && options.tocSource ? { source: options.tocSource, dirty } : undefined
+      const generation = controller?.signal
+      const fills =
+        cached?.fills ??
+        (purpose === 'html' && !toc
+          ? completedOutputLayout(result, state.doc)?.rowFills
+          : new Map())
+      const body = await captureModelOutputBody(
+        { ...options, editor: owner.editor },
+        state,
+        signal,
+        fills,
+        toc,
+      )
+      const refresh = body.refreshToc
+      if (!refresh) return body
+      try {
+        if (cached && !refresh(cached.geometry)) return body
+        body.refreshToc = (geometry, rowFills) => {
+          if (refresh(geometry)) return true
+          if (generation && !generation.aborted && owner.read().state.doc === state.doc) {
+            // Keep only coordinates: a BlockBox retains the entire output DOM.
+            printedPaper = {
+              partial: false,
+              signal: generation,
+              layout: {
+                document: state.doc,
+                geometry: {
+                  blocks: geometry.blocks.map(({ top, docxIndex, sourcePos }) => ({
+                    top,
+                    docxIndex,
+                    sourcePos,
+                  })),
+                  cuts: geometry.cuts.map(({ start, display }) => ({ start, display })),
+                },
+                fills: rowFills,
+              },
+            }
+          }
+          return false
+        }
+        if (purpose === 'html') {
+          if (!settleHtml) throw new Error('Document paper geometry is unavailable')
+          settleHtml(body.view, body.refreshToc, body.blockPlans)
+        }
+        return body
+      } catch (error) {
+        body.destroy()
+        throw error
+      }
+    },
     destroy() {
       disposed = true
+      lifetime.abort()
       controller?.abort()
       resolution.removeEventListener('change', onScaleChanged)
       resize.disconnect()
