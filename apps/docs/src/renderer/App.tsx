@@ -2342,7 +2342,10 @@ export function App({
 
   // Split pane: keep the read-only bottom copy in sync with the editor (debounced)
   useEffect(() => {
-    if (!splitView || !editor || modelOwner) return
+    if (!splitView || !editor) {
+      setSplitHtml('')
+      return
+    }
     const sync = () => setSplitHtml(scriptFontHtml(editor.getHTML()))
     sync()
     let timer = 0
@@ -2355,7 +2358,7 @@ export function App({
       window.clearTimeout(timer)
       editor.off('update', onUpdate)
     }
-  }, [splitView, editor, modelOwner])
+  }, [splitView, editor])
 
   // Mixed-paper menu export: after the preview mounts and renders, the merge export resumes automatically
   const pendingMixedExportRef = useRef<PendingPdfExport | false>(false)
@@ -9692,7 +9695,7 @@ export function App({
                   <div className="start-screen start-booting">{t('appStartOpening')}</div>
                 )}
               </main>
-              {doc && !modelOwner && splitView && (
+              {doc && splitView && (
                 <div className="split-pane">
                   <div className="split-pane-bar">
                     <span>{t('appSplitPaneLabel')}</span>
