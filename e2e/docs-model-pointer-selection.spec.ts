@@ -84,9 +84,28 @@ test('mouse drags select, copy and delete across editable pages in both directio
         },
         { text, offset },
       )
-    const a = await point('First page anchor', 6),
-      b = await point('Second page head', 6)
-    const samePage = await point('First page anchor', 10)
+    const first = 'First page anchor'
+    const second = 'Second page head'
+    const dragAcross = async (from: string, to: string) => {
+      // A separate click outside the selected text starts a fresh gesture.
+      const clear = await point(first, 1)
+      await page.mouse.click(clear.x, clear.y)
+      await expect
+        .poll(async () => {
+          const { anchor, head } = await snapshot()
+          return [anchor, head]
+        })
+        .toEqual([clear.pos, clear.pos])
+      const start = await point(from, 6)
+      const end = await point(to, 6)
+      await page.mouse.move(start.x, start.y)
+      await page.mouse.down()
+      await page.mouse.move(end.x, end.y, { steps: 20 })
+      await page.mouse.up()
+      return [start.pos, end.pos]
+    }
+    const a = await point(first, 6)
+    const samePage = await point(first, 10)
     await page.mouse.move(a.x, a.y)
     await page.mouse.down()
     await page.mouse.move(samePage.x, samePage.y, { steps: 5 })
@@ -94,22 +113,17 @@ test('mouse drags select, copy and delete across editable pages in both directio
     await expect.poll(async () => (await snapshot()).selected).toBe('page')
     const expected = 'page anchor\n\nIntervening first\n\nSecond'
     const before = await snapshot()
-    for (const [start, end] of [
-      [a, b],
-      [b, a],
+    for (const [from, to] of [
+      [first, second],
+      [second, first],
     ]) {
-      // Collapse an existing selection first so the next drag starts a text selection.
-      await page.mouse.click(start.x, start.y)
-      await page.mouse.move(start.x, start.y)
-      await page.mouse.down()
-      await page.mouse.move(end.x, end.y, { steps: 20 })
-      await page.mouse.up()
+      const [anchor, head] = await dragAcross(from, to)
       await expect
         .poll(async () => {
           const s = await snapshot()
           return [s.anchor, s.head, s.selected]
         })
-        .toEqual([start.pos, end.pos, expected])
+        .toEqual([anchor, head, expected])
       await page.keyboard.press('ControlOrMeta+c')
       await expect
         .poll(() =>
@@ -125,11 +139,7 @@ test('mouse drags select, copy and delete across editable pages in both directio
     await expect.poll(async () => (await snapshot()).document).toEqual(before.document)
     await expect(surface.getByText('Second page head', { exact: true })).toHaveCount(1)
     await expect(surface.getByText('Second page head', { exact: true })).toBeInViewport()
-    await page.mouse.click(a.x, a.y)
-    await page.mouse.move(a.x, a.y)
-    await page.mouse.down()
-    await page.mouse.move(b.x, b.y, { steps: 20 })
-    await page.mouse.up()
+    await dragAcross(first, second)
     await expect.poll(async () => (await snapshot()).selected).toBe(expected)
     await page.keyboard.press('Delete')
     await expect
