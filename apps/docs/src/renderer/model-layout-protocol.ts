@@ -1,5 +1,6 @@
 import type { SectionSettings } from '@genoffice/docx-engine'
 import type { PmNode } from './editor/convert'
+import type { DocumentKeyboardBoundaries } from './editor/document-keyboard-boundary'
 import type { ModelViewportBody } from './editor/model-viewport-layout'
 import type { ModelLayoutEnvironment } from './model-layout-environment'
 import type { ModelPageSettings, paginateModelDocument } from './pagination-model-layout'
@@ -68,7 +69,9 @@ export type LayoutRequest =
       active?: number
     }
   | { type: 'close' }
-export type WireLayout = Omit<Awaited<ReturnType<typeof paginateModelDocument>>, 'document'>
+export type WireLayout = Omit<Awaited<ReturnType<typeof paginateModelDocument>>, 'document'> & {
+  keyboardBoundaries?: DocumentKeyboardBoundaries
+}
 export type LayoutResponse =
   | { type: 'ready' }
   | { type: 'layout'; revision: number; publication: number; partial: boolean; layout: WireLayout }
