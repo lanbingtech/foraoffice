@@ -1,6 +1,5 @@
 import { LAZY_MEDIA_SCHEME } from '@genoffice/docx-engine/lazy-media'
 import { atomicWriteVia } from '@genoffice/electron-utils/atomic-write'
-import { createReadStream } from 'node:fs'
 import { open } from 'node:fs/promises'
 
 type ReadMedia = (url: string) => Promise<{ body: Uint8Array; mime: string } | null>
@@ -33,7 +32,9 @@ export async function writeStandaloneHtml(
   read: ReadMedia,
 ): Promise<void> {
   await atomicWriteVia(path, async (temp) => {
-    const file = await open(temp, 'wx')
+    // Positional reads replay earlier ranges. Every write appends, including on Windows.
+    const file = await open(temp, 'ax+')
+    const replay = Buffer.allocUnsafe(128 * 1024)
     const ranges = new Map<string, { start: number; end: number }>()
     let position = 0
     let cursor = 0
@@ -47,7 +48,14 @@ export async function writeStandaloneHtml(
         await append(html.slice(cursor, match.index))
         const range = ranges.get(url)
         if (range) {
-          for await (const chunk of createReadStream(temp, range)) await append(chunk)
+          let offset = range.start
+          while (offset <= range.end) {
+            const count = Math.min(replay.length, range.end + 1 - offset)
+            const { bytesRead } = await file.read(replay, 0, count, offset)
+            if (!bytesRead) throw new Error('Unexpected end of staged HTML')
+            await append(replay.subarray(0, bytesRead))
+            offset += bytesRead
+          }
         } else {
           const start = position
           const media = await read(url)
