@@ -309,6 +309,7 @@ import {
   stampGapFlowTops,
   canvasZoomOf,
   rowFillsSig,
+  type RowFillTarget,
   setRowFills,
   syncAnchorBands,
   syncCutOverlays,
@@ -2548,7 +2549,7 @@ export function App({
     captureOutputBody,
     commitDocumentState: (operation) => flushSync(operation),
     canPrepareBody: (parsed, tier) =>
-      (!!modelViewportEnabled || (!embedded && tier === 'lite')) &&
+      (!!modelViewportEnabled || tier === 'lite') &&
       !parsed.footnotes.length &&
       !parsed.endnotes.length &&
       !parsed.inks.length &&
@@ -4512,7 +4513,7 @@ export function App({
       tocSource: doc.parsed.blocks,
       firstPageFloats,
       isolated:
-        modelViewportEnabled !== '1'
+        !embedded && modelViewportEnabled !== '1'
           ? { environment: modelLayoutEnvironment(doc.parsed), attributes, source: sourceData }
           : undefined,
       paintPaper: (page, cut, total, sectionPages) =>
@@ -4585,6 +4586,7 @@ export function App({
     modelOwner,
     editor,
     showNativeBody,
+    embedded,
     modelViewportEnabled,
     doc,
     section,
@@ -5949,17 +5951,12 @@ export function App({
         }
         const layoutBatch = new LayoutBatch(editor.view)
         // split declared-height rows: resolve the engine's target heights to tr elements
-        const rowFillEls: Array<{ el: Element; targetPx: number; extraPx?: number }> = []
+        const rowFillEls: RowFillTarget[] = []
         for (const f of rowFills) {
           const b = blocks[blockIndex.firstAtTop(f.blockTop, (bb) => !!bb.tableRows)]
           if (!b?.el) continue
           const tr = outerTableRows(b.el)[f.row]
-          if (tr)
-            rowFillEls.push({
-              el: tr,
-              targetPx: f.targetPx,
-              ...(f.extraPx ? { extraPx: f.extraPx } : {}),
-            })
+          if (tr) rowFillEls.push({ el: tr, ...f })
         }
         setRowFills(editor.view, rowFillEls, layoutBatch)
         stage('rowFills')

@@ -3118,9 +3118,39 @@ describe('fillLineBoxes — keepNext chain anchors', () => {
   it('samples table rows even when the table fits on one page', () => {
     const heading: BlockBox = { top: 0, height: 20, keepNext: true }
     const table: BlockBox = { top: 20, height: 60, el: tableEl() }
+    table.el!.querySelector('tr')!.getBoundingClientRect = () => new DOMRect(0, 0, 100, 60)
     expect(fillLineBoxes([heading, table], geoms, 1)).toBe(true)
-    expect(table.tableRows).toEqual([{ height: 60, contentBottom: 0 }])
+    expect(table.tableRows).toEqual([{ height: 60, outsideRowPx: 0, contentBottom: 0 }])
   })
+
+  it.each([
+    { tops: [0.4, 20.4], height: 40.8, outside: [0.4, 0.4] },
+    { tops: [0.4], height: 20.8, outside: [0.8] },
+    { tops: [4, 26, 48], height: 73, outside: [6, 2, 5] },
+  ])(
+    'measures row pitch outside scaled tr boxes with outer edges and spacing: $outside',
+    ({ tops, height, outside }) => {
+      const zoom = 1.25
+      const gap = 12
+      const rect = (top: number, h: number) => new DOMRect(0, 100 + top * zoom, 80, h * zoom)
+      const el = document.createElement('table')
+      el.getBoundingClientRect = () => rect(0, height + gap)
+      tops.forEach((top, i) => {
+        const tr = el.insertRow()
+        const td = tr.insertCell()
+        tr.getBoundingClientRect = () => rect(top + (i === 0 ? 0 : gap), 20 + (i === 0 ? gap : 0))
+        if (i === 0) {
+          const widget = td.appendChild(document.createElement('div'))
+          widget.className = 'page-gap-inline'
+          widget.getBoundingClientRect = () => rect(top + 3, gap)
+        }
+      })
+      const block: BlockBox = { top: 0, height, el }
+      fillLineBoxes([block], [{ contentHeight: 15, forceBreak: false }], zoom)
+      expect(block.tableRows).toHaveLength(outside.length)
+      outside.forEach((value, i) => expect(block.tableRows![i].outsideRowPx).toBeCloseTo(value, 9))
+    },
+  )
 
   it('a table whose every row keeps with the next keeps with the following block', () => {
     const twoRows = () => {
@@ -5609,33 +5639,39 @@ describe('computeSectionedSlicesF2 — multi-cell rows split per cell (Word row 
     expect(again.rowSplits).toEqual(out.rowSplits)
   })
 
-  it('a fractional row target round-trips through the rendered CSS height without drifting', () => {
-    // 4 x 75.1px lines: the continuation ends at 310.2 over a 300.4 natural row.
-    const cells = [
-      { ...linesOf(15, 20, 5), alignDy: 0, alignFrac: 0 },
-      { ...linesOf(4, 75.1, 4, 2), alignDy: 0, alignFrac: 0 },
-    ]
-    const plan = (row: TableRowBox) => {
-      const out: SliceOutputs = { rowFills: [], rowSplits: [] }
-      computeSectionedSlicesF2([makeTableBlock(0, [{ height: 40 }, row])], page, 360, out)
-      return out
-    }
-    const first = plan({ height: 300.4, contentBottom: 300.4, cells })
-    expect(first.rowFills![0].targetPx).toBeCloseTo(310.2)
-    expect(first.rowFills![0].extraPx).toBeCloseTo(9.8)
-    const attrs = rowFillAttrs(first.rowFills![0].targetPx, first.rowFills![0].extraPx)
-    const height = parseFloat(attrs.style.slice('height:'.length))
-    expect(height).toBe(310.203125)
-    const again = plan({
-      height,
-      contentBottom: 300.4,
-      cells,
-      splitExtra: Number(attrs['data-split-extra']),
-    })
-    expect(again.rowFills![0].targetPx).toBeCloseTo(310.2)
-    expect(again.rowFills![0].extraPx).toBeCloseTo(9.8)
-    expect(again.rowSplits).toEqual(first.rowSplits)
-  })
+  it.each([0, 0.4001007080078, 2])(
+    'a fractional row target round-trips with %s px outside the tr',
+    (outsideRowPx) => {
+      // 4 x 75.1px lines: the continuation ends at 310.2 over a 300.4 natural row.
+      const cells = [
+        { ...linesOf(15, 20, 5), alignDy: 0, alignFrac: 0 },
+        { ...linesOf(4, 75.1, 4, 2), alignDy: 0, alignFrac: 0 },
+      ]
+      const plan = (row: TableRowBox) => {
+        const out: SliceOutputs = { rowFills: [], rowSplits: [] }
+        computeSectionedSlicesF2([makeTableBlock(0, [{ height: 40 }, row])], page, 360, out)
+        return out
+      }
+      const first = plan({ height: 300.4, outsideRowPx, contentBottom: 300.4, cells })
+      expect(first.rowFills![0].targetPx).toBeCloseTo(310.2)
+      expect(first.rowFills![0].extraPx).toBeCloseTo(9.8)
+      const fill = first.rowFills![0]
+      expect(fill.outsideRowPx).toBe(outsideRowPx)
+      const attrs = rowFillAttrs(fill.targetPx, fill.extraPx, fill.outsideRowPx)
+      const height = parseFloat(attrs.style.slice('height:'.length))
+      expect(height).toBe(Math.round((310.2 - outsideRowPx) * 64) / 64)
+      const again = plan({
+        height: height + outsideRowPx,
+        outsideRowPx,
+        contentBottom: 300.4,
+        cells,
+        splitExtra: Number(attrs['data-split-extra']),
+      })
+      expect(again.rowFills![0].targetPx).toBeCloseTo(310.2)
+      expect(again.rowFills![0].extraPx).toBeCloseTo(9.8)
+      expect(again.rowSplits).toEqual(first.rowSplits)
+    },
+  )
 
   it('a forced cut below the page capacity never stretches the fragment past the page', () => {
     // 2 cells x 100 lines x 20px, page 800; the authored break sits at 1500px,

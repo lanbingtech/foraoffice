@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { dirname, extname, join, resolve, sep } from 'node:path'
 import JSZip from 'jszip'
 import { createRequire } from 'node:module'
+import { buildDocx } from '../packages/docx-engine/tests/helpers/build-docx'
 import type { PdfiumModule } from '../packages/pdf2docx/src'
 import type { DocsEditorHandle } from '../apps/docs/src/renderer/embedded'
 import type { DocsFileMenuAction } from '../apps/docs/src/renderer/sdk/file-menu'
@@ -120,8 +121,7 @@ test('the real Qt public SDK preserves DOCX resources and identical printed cont
   expect(decorated).toEqual(clean)
 })
 
-test('a browser host owns pathless storage while native inspection and advisory annotations keep their semantics', async () => {
-  test.setTimeout(120_000)
+async function startSdkFixture() {
   const root = resolve(__dirname, '../apps/docs/out/embedded')
   const server = createServer(async (request, response) => {
     const path = new URL(request.url ?? '/', 'http://localhost').pathname
@@ -201,6 +201,86 @@ test('a browser host owns pathless storage while native inspection and advisory 
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('No browser fixture port')
+  return { server, address }
+}
+
+test('a pathless SDK document paginates large content by default and preserves edits on reopen', async () => {
+  const pageCount = 12
+  // Hidden authored text crosses the lite threshold without adding visible pages.
+  const hidden = `<w:r><w:rPr><w:vanish/></w:rPr><w:t>${'x'.repeat(445_000)}</w:t></w:r>`
+  const bytes = await buildDocx({
+    bodyXml: Array.from(
+      { length: pageCount },
+      (_, i) =>
+        `<w:p>${i ? '<w:pPr><w:pageBreakBefore/></w:pPr>' : ''}<w:r><w:t>Sheet ${i + 1}</w:t></w:r>${i === 0 ? hidden : ''}</w:p>`,
+    ).join(''),
+  })
+  const { server, address } = await startSdkFixture()
+  let browser: SdkTestHost | undefined
+  try {
+    browser = await launchSdkTestHost()
+    const page = await browser.newPage({ viewport: { width: 1280, height: 720 } })
+    await page.goto(`http://127.0.0.1:${address.port}/?empty`)
+    await page.waitForFunction(() => (window as unknown as FixtureWindow).sdkReady)
+    expect(
+      await page.evaluate(async (bytes) => {
+        const { fixture, editor } = window as unknown as FixtureWindow
+        fixture.saved = bytes
+        return editor.documents.open()
+      }, Array.from(bytes)),
+    ).toBe(true)
+    const surface = page.locator('[data-model-viewport][aria-busy="false"]')
+    const bodies = surface.locator('.ProseMirror[contenteditable=true]')
+    await expect(page.locator('.status-page')).toHaveText(`Page 1 of ${pageCount}`)
+    await expect(bodies.first()).toContainText('Sheet 1')
+    expect(await bodies.count()).toBeLessThanOrEqual(3)
+
+    const scrollToEnd = () =>
+      page.locator('.editor-scroll').evaluate((el) => {
+        el.scrollTop = el.scrollHeight
+      })
+    const first = bodies.locator('p').filter({ hasText: /^Sheet 1(?:x|$)/ })
+    await first.click()
+    await page.keyboard.press('Control+End')
+    const last = bodies.getByText(`Sheet ${pageCount}`, { exact: true })
+    await expect(last).toBeInViewport()
+    await expect(
+      bodies.filter({ has: page.getByText(`Sheet ${pageCount}`, { exact: true }) }),
+    ).toBeFocused()
+    await page.keyboard.insertText(' edited')
+    const edited = `Sheet ${pageCount} edited`
+    await expect(bodies.getByText(edited, { exact: true })).toBeVisible()
+    await page.keyboard.press('Control+Home')
+    await expect(first).toBeInViewport()
+    await expect(bodies.filter({ hasText: 'Sheet 1' }).first()).toBeFocused()
+    await page.keyboard.insertText('start ')
+    await expect(bodies.locator('p').filter({ hasText: /^start Sheet 1(?:x|$)/ })).toBeVisible()
+    expect(
+      await page.evaluate(async () => {
+        const { editor, fixture } = window as unknown as FixtureWindow
+        await editor.documents.save()
+        return {
+          path: editor.documents.state()?.path,
+          saves: fixture.saveKinds,
+          opened: await editor.documents.open(),
+        }
+      }),
+    ).toEqual({ path: null, saves: [false], opened: true })
+    await expect(surface).toBeVisible()
+    await scrollToEnd()
+    await expect(bodies.getByText(edited, { exact: true })).toBeVisible()
+    expect(await bodies.count()).toBeLessThanOrEqual(3)
+  } finally {
+    await browser?.close()
+    await new Promise<void>((done, reject) =>
+      server.close((error) => (error ? reject(error) : done())),
+    )
+  }
+})
+
+test('a browser host owns pathless storage while native inspection and advisory annotations keep their semantics', async () => {
+  test.setTimeout(120_000)
+  const { server, address } = await startSdkFixture()
   let browser: SdkTestHost | undefined
   const errors: string[] = []
   try {

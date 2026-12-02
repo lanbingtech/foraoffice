@@ -1,5 +1,10 @@
 import type { MountedModelWindow } from './editor/model-measure-window'
-import { rowFillDecorations, rowFillKey, type RowFillTarget } from './editor/pagination-gaps'
+import {
+  rowFillDecorations,
+  rowFillKey,
+  rowFillSignature,
+  type RowFillTarget,
+} from './editor/pagination-gaps'
 import { BlockIndex } from './pagination-index'
 import { outerTableRows } from './pagination-lines'
 import { noteRefOffsets } from './pagination-measure'
@@ -15,12 +20,12 @@ export function modelRowFills(blocks: BlockBox[], patches: readonly RowFillPatch
   const tables = new Map<number, ModelRowFill[]>()
   if (!patches.length) return tables
   const index = new BlockIndex(blocks)
-  for (const { blockTop, row, targetPx, extraPx } of patches) {
+  for (const { blockTop, ...fill } of patches) {
     const block = blocks[index.firstAtTop(blockTop, (b) => !!b.tableRows)]
-    if (block?.sourcePos === undefined || !block.tableRows?.[row])
-      throw new Error(`Split-row patch has no source row at Y ${blockTop}, row ${row}`)
+    if (block?.sourcePos === undefined || !block.tableRows?.[fill.row])
+      throw new Error(`Split-row patch has no source row at Y ${blockTop}, row ${fill.row}`)
     const rows = tables.get(block.sourcePos) ?? []
-    rows.push({ row, targetPx, extraPx })
+    rows.push(fill)
     tables.set(block.sourcePos, rows)
   }
   for (const rows of tables.values()) rows.sort((a, b) => a.row - b.row)
@@ -37,9 +42,7 @@ export function changedRowFillTables(previous: ModelRowFills, next: ModelRowFill
       !a ||
       !b ||
       a.length !== b.length ||
-      a.some(
-        (f, i) => f.row !== b[i].row || f.targetPx !== b[i].targetPx || f.extraPx !== b[i].extraPx,
-      )
+      a.some((f, i) => rowFillSignature(f) !== rowFillSignature(b[i]))
     )
       changed.push(pos)
   }
@@ -59,7 +62,7 @@ function windowRowTargets(window: MountedModelWindow, tables: ModelRowFills): Ro
       const el = rows[fill.row]
       if (!el)
         throw new Error(`Missing row ${fill.row} of table at source position ${sourceFrom + pos}`)
-      targets.push({ el, targetPx: fill.targetPx, extraPx: fill.extraPx })
+      targets.push({ el, ...fill })
     }
   })
   return targets

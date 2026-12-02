@@ -1,9 +1,18 @@
 # Docs SDK versioning and delivery
 
-The Docs SDK is a private development package, currently version `0.1.0`, built
+The Docs SDK is a private development package, currently version `0.1.1`, built
 from the Docs workspace version. It can be copied, packed and installed locally;
 this project does not promise a published registry package or signed desktop
 installers merely because the corresponding build commands exist.
+
+## 0.1.1
+
+Large editable single-column DOCX files that qualify for lightweight editing
+open with a paged viewport in all SDK hosts. The editor publishes pages as
+layout advances and keeps the full document model available to MCP. Hosts
+upgrade the SDK package using the existing mount, document and MCP interfaces.
+Protected files and layouts requiring the native editing surface continue to
+use that surface.
 
 ## Compatibility policy
 

@@ -53,6 +53,97 @@ export function readDocumentKeyboardBoundary(view: EditorView, edge: Edge): numb
   }
 }
 
+/** An embedded host has no layout worker with its own Selection. For a plain
+ * terminal paragraph, verify its visible character in the real cascade and
+ * let Chromium resolve the caret in an inert frame on the user's keypress. */
+export function readHostedTextBoundary(source: ModelFlowSource, edge: Edge): number | null {
+  const end = edge === 'end'
+  const index = end ? source.doc.childCount - 1 : 0
+  const block = source.doc.maybeChild(index)
+  if (!block || !['docParagraph', 'docHeading'].includes(block.type.name) || !block.childCount)
+    return null
+  for (let i = 0; i < block.childCount; i++) if (!block.child(i).isText) return null
+  const text = block.textContent
+  if (!text || /\s/.test(end ? text.at(-1)! : text[0])) return null
+
+  const { view, sourceFrom } = source.window.render(index, index + 1)
+  const owner = view.dom.ownerDocument
+  let frame: HTMLIFrameElement | undefined
+  try {
+    const root = view.dom
+    root.style.visibility = 'visible'
+    const paragraph = view.nodeDOM(0)
+    if (!(paragraph instanceof HTMLElement)) return null
+    const position = end ? block.nodeSize - 1 : 1
+    const inside = view.domAtPos(position, end ? -1 : 1)
+    if (inside.node.nodeType !== Node.TEXT_NODE) return null
+    const range = root.ownerDocument.createRange()
+    range.setStart(inside.node, inside.offset - (end ? 1 : 0))
+    range.setEnd(inside.node, inside.offset + (end ? 0 : 1))
+    const character = range.toString()
+    if (
+      character !== (end ? paragraph.innerText.at(-1) : paragraph.innerText[0]) ||
+      !range.getBoundingClientRect().width
+    )
+      return null
+    // Only text and inline marks have an unambiguous native endpoint here.
+    // Widgets and in-flow generated content use the full native view.
+    const elements = [root, paragraph, ...paragraph.querySelectorAll<HTMLElement>('*')]
+    if (
+      root.childElementCount !== 1 ||
+      elements.some(
+        (el) =>
+          el !== root &&
+          (el.contentEditable === 'false' ||
+            (el !== paragraph && !['inline', 'none'].includes(getComputedStyle(el).display)) ||
+            ['::before', '::after'].some((pseudo) => {
+              const style = getComputedStyle(el, pseudo)
+              return (
+                style.display !== 'none' &&
+                style.position !== 'absolute' &&
+                !['none', 'normal', '""'].includes(style.content)
+              )
+            })),
+      )
+    )
+      return null
+    frame = owner.createElement('iframe')
+    frame.sandbox.add('allow-same-origin')
+    frame.inert = true
+    frame.tabIndex = -1
+    frame.setAttribute('aria-hidden', 'true')
+    frame.style.cssText = 'position:fixed;left:-100000px;top:0;pointer-events:none;border:0'
+    frame.style.width = root.offsetWidth + 'px'
+    owner.body.append(frame)
+    const target = frame.contentDocument
+    if (!target?.body) return null
+    for (const el of elements) {
+      const cs = getComputedStyle(el)
+      for (const prop of [
+        'display',
+        'visibility',
+        'white-space',
+        'direction',
+        'unicode-bidi',
+        'writing-mode',
+      ])
+        el.style.setProperty(prop, cs.getPropertyValue(prop))
+    }
+    view.setProps({ editable: () => true })
+    target.body.append(root)
+    root.inert = false
+    return readDocumentKeyboardBoundary(view, edge) === position ? sourceFrom + position : null
+  } finally {
+    try {
+      // ProseMirror registered its selectionchange observer against this document.
+      if (view.dom.ownerDocument !== owner) owner.adoptNode(view.dom)
+      source.window.destroy()
+    } finally {
+      frame?.remove()
+    }
+  }
+}
+
 /** Include the terminal textblock, the adjacent inward block and any immediately
  * following noneditable content. A long run of atoms needs the native editor. */
 export function documentKeyboardBoundaryWindow(doc: ModelNode, edge: Edge) {

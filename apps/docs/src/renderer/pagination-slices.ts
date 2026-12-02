@@ -1394,9 +1394,10 @@ export function computeSectionedSlicesF2(
 
     // ── Tables: row-level page breaking ────────────────────────────────────
     if (block.tableRows && block.tableRows.length > 0) {
+      const rows = block.tableRows
       const chargedNotes = _placeTable(
         block,
-        block.tableRows,
+        rows,
         freshColH(),
         fits,
         place,
@@ -1410,6 +1411,7 @@ export function computeSectionedSlicesF2(
                 blockTop: block.top,
                 row,
                 targetPx,
+                outsideRowPx: rows[row].outsideRowPx,
                 ...(extraPx ? { extraPx } : {}),
               })
           : undefined,

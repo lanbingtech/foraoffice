@@ -22,6 +22,15 @@ it('keeps row fill identity across table movement and detects removals', () => {
   expect(
     changedRowFillTables(original, modelRowFills([table], [{ ...fill, targetPx: 42 }])),
   ).toEqual([34])
+  const measured = (targetPx: number, extraPx: number, outsideRowPx: number) =>
+    modelRowFills([table], [{ ...fill, targetPx, extraPx, outsideRowPx }])
+  const edge = 0.4001007080078
+  const filled = measured(288.5040629069, 31.9291575114, edge)
+  expect(changedRowFillTables(filled, measured(288.5043070475, 31.929401652, edge))).toEqual([])
+  expect(changedRowFillTables(filled, measured(288.5040629069, 31.9291575114, 0))).toEqual([34])
+  expect(
+    changedRowFillTables(filled, measured(288.5040629069, 31.9291575114 + 1 / 64, edge)),
+  ).toEqual([34])
 })
 
 function tableDoc() {
@@ -66,6 +75,12 @@ it('replaces and clears inherited fills on local PM rows with separate border sp
     expect(rows[0].style.height).toBe('')
     expect(rows[1].style.height).toBe('29.40625px')
     expect(rows[1].dataset.splitExtra).toBe('6.40625')
+    const edgeFills = new Map([
+      [p.nodeSize, [{ row: 1, targetPx: 31.4, extraPx: 6.4, outsideRowPx: 2.4 }]],
+    ])
+    applyModelRowFills(window, edgeFills)
+    expect(rows[1].style.height).toBe('29px')
+    expect(Number(rows[1].dataset.splitExtra)).toBeCloseTo(6.4, 9)
     expect(ownerRow.style.height).toBe('20px')
     applyModelRowFills(window, new Map())
     expect(rows[1].style.height).toBe('')

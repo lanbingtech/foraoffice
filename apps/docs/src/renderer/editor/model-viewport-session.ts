@@ -1,7 +1,7 @@
 import type { Block, SectionSettings } from '@genoffice/docx-engine'
 import type { Editor } from '@tiptap/core'
 import { TextSelection, type EditorState, type Transaction } from '@tiptap/pm/state'
-import { readDocumentKeyboardBoundary } from './document-keyboard-boundary'
+import { readDocumentKeyboardBoundary, readHostedTextBoundary } from './document-keyboard-boundary'
 import type { WireLayout } from '../model-layout-protocol'
 import type { EditorView } from '@tiptap/pm/view'
 import { sectionPageCounts } from '../pagination-slices'
@@ -44,6 +44,7 @@ type Publication = {
   signal: AbortSignal
   readPage(index: number): ReturnType<typeof readModelViewportPage>
   locate(position: number, active?: number): ReturnType<typeof locateModelViewportTarget>
+  localBoundary?(edge: 'start' | 'end'): number | null
   sectionCounts: number[]
 }
 
@@ -316,7 +317,8 @@ export function startModelViewport(options: ModelViewportOptions) {
       requestRange: navigate,
       documentBoundary: (edge, extend) => {
         const layout = completedOutputLayout(result, owner.read().state.doc)
-        const position = layout?.keyboardBoundaries?.[edge]
+        const position =
+          layout && (layout.keyboardBoundaries?.[edge] ?? result?.localBoundary?.(edge))
         if (position != null) return position
         // A pending or unsupported layout has no reliable visual caret boundary.
         // Complete this command on the same document in its native presentation.
@@ -623,13 +625,24 @@ export function startModelViewport(options: ModelViewportOptions) {
           )
           publish({ ...initial, document: source.doc }, true)
         }
-        const complete = await paginateModelDocument(source, settings, {
-          previous: seed,
-          remember: (next) => {
-            if (!signal.aborted && run === generation) seed = next
+        const complete = await paginateModelDocument(
+          source,
+          settings,
+          {
+            previous: seed,
+            remember: (next) => {
+              if (!signal.aborted && run === generation) seed = next
+            },
           },
-        })
+          !result || result.partial ? (layout) => publish(layout, true) : undefined,
+        )
         publish(complete, false)
+        if (result && result.layout === complete)
+          result.localBoundary = (edge) =>
+            (edge === 'end' && complete.cuts.at(-1)?.lead.kind === 'tail') ||
+            (edge === 'start' && complete.cuts[0]?.blank)
+              ? null
+              : readHostedTextBoundary(source, edge)
       } finally {
         source.window.destroy()
       }

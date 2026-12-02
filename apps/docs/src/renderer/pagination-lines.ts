@@ -914,12 +914,15 @@ function domTableRows(el: HTMLElement, blockHeight: number, zoomFactor: number):
   const gapAbove = (top: number) => gaps.reduce((s, g) => (g.top <= top ? s + g.height : s), 0)
   const elTop = el.getBoundingClientRect().top
   const trs = outerTableRows(el)
-  const tops = trs.map((tr) => {
-    const trTop = tr.getBoundingClientRect().top
-    return (trTop - elTop - gapAbove(trTop)) / zoomFactor
-  })
+  const rects = trs.map((tr) => tr.getBoundingClientRect())
+  const tops = rects.map(({ top }) => (top - elTop - gapAbove(top)) / zoomFactor)
   return indexedRowBoxes(tops, blockHeight).map((b, i) => {
     if (!trs[i]) return { height: b.height }
+    const rect = rects[i]
+    const insideGaps = gaps.reduce(
+      (sum, g) => sum + Math.max(0, Math.min(rect.bottom, g.bottom) - Math.max(rect.top, g.top)),
+      0,
+    )
     const { cuts, contentBottom, cells, forcedCuts } = rowCutYs(
       trs[i],
       b.offsetInBlock,
@@ -931,6 +934,7 @@ function domTableRows(el: HTMLElement, blockHeight: number, zoomFactor: number):
     const splitExtra = parseFloat(trs[i].dataset.splitExtra ?? '')
     return {
       height: b.height,
+      outsideRowPx: b.height - (rect.height - insideGaps) / zoomFactor,
       contentBottom,
       ...(trs[i].hasAttribute('data-repeat-header')
         ? { isHeader: trs[i].getAttribute('data-repeat-header') === '1' }

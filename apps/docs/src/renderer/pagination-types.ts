@@ -270,6 +270,8 @@ export interface RowPlan {
 export interface TableRowBox {
   /** row height (px) */
   height: number
+  /** Portion of this row's pagination pitch outside its tr border box, in unscaled px. */
+  outsideRowPx?: number
   /** cantSplit: the row cannot be broken internally (whole row stays on one page) */
   cantSplit?: boolean
   /** tblHeader: the row is a header row, repeated at the top of the next page after a break */
@@ -448,8 +450,9 @@ export interface RowFillPatch {
   blockTop: number
   /** row index (same tr filtering/order as domTableRows) */
   row: number
-  /** row total target height (px); the DOM tr gets it as a minimum */
+  /** Target pagination pitch, including any table border or spacing outside the tr. */
   targetPx: number
+  outsideRowPx?: number
   /** part of targetPx added for per-cell continuation shifts (stamped as data-split-extra) */
   extraPx?: number
 }

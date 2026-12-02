@@ -196,17 +196,20 @@ export const RowFillsExtension = Extension.create({
 // in the style and the recovered natural height on each measurement pass.
 const rowLayoutPx = (px: number) => Math.round(px * 64) / 64
 
+function rowFillGeometry(targetPx: number, extraPx = 0, outsideRowPx = 0) {
+  const height = rowLayoutPx(targetPx - outsideRowPx)
+  const extra = extraPx > 0 ? Math.max(0, height + outsideRowPx - (targetPx - extraPx)) : 0
+  return { height, extra }
+}
+
 export function rowFillAttrs(
   targetPx: number,
   extraPx = 0,
-  gapPx = 0,
+  outsideRowPx = 0,
 ): { style: string; 'data-split-extra'?: string } {
-  // the target is a row pitch (tr top to tr top): a separate-borders row owns the
-  // border-spacing below it, which the tr height would otherwise add once per pass
-  const h = rowLayoutPx(targetPx - gapPx)
-  const extra = extraPx > 0 ? h + gapPx - (targetPx - extraPx) : 0
+  const { height, extra } = rowFillGeometry(targetPx, extraPx, outsideRowPx)
   return {
-    style: `height:${h}px`,
+    style: `height:${height}px`,
     ...(extra > 0 ? { 'data-split-extra': String(Number(extra.toFixed(9))) } : {}),
   }
 }
@@ -237,18 +240,16 @@ function rowGapPx(tr: Element): number {
  *  filled tr grows), so the slices computed from the pre-fill DOM are stale and
  *  the pass must run once more; equal signatures end the chain. */
 export function rowFillsSig(fills: readonly RowFillPatch[]): string {
-  return fills
-    .map(
-      (f) =>
-        `${Math.round(f.blockTop)}:${f.row}:${rowLayoutPx(f.targetPx)}:${rowLayoutPx(f.extraPx ?? 0)}`,
-    )
-    .join(',')
+  return fills.map((f) => `${Math.round(f.blockTop)}:${rowFillSignature(f)}`).join(',')
 }
 
-export interface RowFillTarget {
+export function rowFillSignature(fill: Omit<RowFillPatch, 'blockTop'>): string {
+  const { height, extra } = rowFillGeometry(fill.targetPx, fill.extraPx, fill.outsideRowPx)
+  return `${fill.row}:${height}:${rowLayoutPx(extra)}`
+}
+
+export interface RowFillTarget extends Omit<RowFillPatch, 'blockTop' | 'row'> {
   el: Element
-  targetPx: number
-  extraPx?: number
 }
 
 /** Resolve real PM rows; a read-only table NodeView can contain DOM rows with
@@ -259,7 +260,7 @@ export function rowFillDecorations(
 ): DecorationSet | undefined {
   const decos: Decoration[] = []
   for (const [i, fill] of fills.entries()) {
-    const attrs = rowFillAttrs(fill.targetPx, fill.extraPx, rowGapPx(fill.el))
+    const attrs = rowFillAttrs(fill.targetPx, fill.extraPx, fill.outsideRowPx ?? rowGapPx(fill.el))
     try {
       const $inside = view.state.doc.resolve(view.posAtDOM(fill.el, 0))
       for (let d = $inside.depth; d > 0; d--) {

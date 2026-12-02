@@ -1,3 +1,4 @@
+import { version } from '../../package.json'
 import { createInterface } from 'node:readline'
 import { Console } from 'node:console'
 import { mkdir } from 'node:fs/promises'
@@ -247,7 +248,7 @@ function startHttpMcp(): Promise<unknown> {
         ),
       )
     const service = await createDocsHttpMcpServer({
-      version: '0.1.0',
+      version,
       endpoint: documentEndpoint,
       ...binding,
       releaseScope: (bindingId) => notify('editor.releaseScope', { bindingId }),
@@ -259,7 +260,7 @@ function startHttpMcp(): Promise<unknown> {
     let readOnlyService: DocsHttpMcpServer
     try {
       readOnlyService = await createDocsHttpMcpServer({
-        version: '0.1.0',
+        version,
         endpoint: documentEndpoint,
         ...binding,
         readOnly: true,
