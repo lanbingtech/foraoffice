@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildDocx } from '../../../packages/docx-engine/tests/helpers/build-docx'
 import { blocksToPmDoc, pmTableToModel, type PmNode } from '../src/renderer/editor/convert'
 import { setColumnLayout } from '../src/renderer/editor/column-layout'
+import { alignTableGapFills, setPageGaps } from '../src/renderer/editor/pagination-gaps'
 import { editorExtensions } from '../src/renderer/editor/extensions'
+import { setTableGridAtCell } from '../src/renderer/editor/table-sizing'
 import { dragColumnBorder, tableColumnDragKey } from '../src/renderer/editor/table-column-drag'
 
 // three 4000-twip columns: 266.67px each, 800px in all
@@ -154,6 +156,55 @@ describe('Word-style column border drag in the editor', () => {
     expect(committed.style.getPropertyValue('--page-cx')).toBe('164.4px')
     const widths = gridOf(editor)
     expect(widths).toEqual([231, 183, 207])
+    editor.destroy()
+  })
+
+  it('remounts both kinds of table break with their measured paper box before a layout pass', async () => {
+    const { editor, table, cells } = await openTable()
+    const { view } = editor
+    const row = table.rows[0]
+    const metrics = {
+      marginTop: 96,
+      marginBottom: 96,
+      marginLeft: 80,
+      marginRight: 80,
+      pageLeft: 120,
+      pageWidth: 816,
+    }
+    const widgetPos = view.posAtDOM(row.cells[1], 0)
+    setPageGaps(view, [
+      {
+        pos: widgetPos,
+        kind: 'cell',
+        metrics,
+        splitBand: {
+          row,
+          top: 100,
+          height: 220,
+          rowOffset: 70,
+          rowHeight: 400,
+          naturalHeight: 400,
+          widgetPos,
+        },
+      },
+      { pos: view.posAtDOM(table.tBodies[0], 1), kind: 'table', cols: 3, metrics },
+    ])
+    vi.spyOn(HTMLTableRowElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      left: 210,
+    } as DOMRect)
+    alignTableGapFills(view.dom, 1)
+    const before = [...table.querySelectorAll<HTMLElement>('.page-gap-paper')]
+    expect(before).toHaveLength(2)
+    // A model edit (with no drag plugin to repair the geometry) replaces
+    // the NodeView and recreates both widgets from the decoration set.
+    expect(setTableGridAtCell(cells[0], [254, 279, 267])(view.state, view.dispatch)).toBe(true)
+    const papers = [...view.dom.querySelectorAll<HTMLElement>('.page-gap-paper')]
+    expect(papers).toHaveLength(2)
+    for (const [index, paper] of papers.entries()) {
+      expect(paper).not.toBe(before[index])
+      expect([paper.style.left, paper.style.width]).toEqual(['-90px', '816px'])
+    }
+    expect(papers[0].style.top).toBe('70px')
     editor.destroy()
   })
 

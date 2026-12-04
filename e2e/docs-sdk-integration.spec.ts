@@ -204,6 +204,72 @@ async function startSdkFixture() {
   return { server, address }
 }
 
+test('resizing a centered cell preserves the paper and both running margins', async () => {
+  const paragraph = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`
+  const bytes = await buildDocx({
+    headerXml: paragraph('Running header'),
+    footerXml: paragraph('Running footer'),
+    sectPrXml:
+      '<w:sectPr><w:pgSz w:w="11520" w:h="8640"/><w:pgMar w:top="1008" w:bottom="1008" w:left="1008" w:right="1008" w:header="480" w:footer="480"/></w:sectPr>',
+    bodyXml: `<w:tbl><w:tblPr><w:tblW w:type="dxa" w:w="4896"/><w:jc w:val="center"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="4896"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:type="dxa" w:w="4896"/></w:tcPr>${Array.from({ length: 38 }, (_, i) => paragraph('Measured line ' + i)).join('')}</w:tc></w:tr></w:tbl>`,
+  })
+  const { server, address } = await startSdkFixture()
+  let host: SdkTestHost | undefined
+  try {
+    host = await launchSdkTestHost()
+    const page = await host.newPage({ viewport: { width: 1280, height: 900 } })
+    await page.goto(`http://127.0.0.1:${address.port}/?empty`)
+    await page.waitForFunction(() => (window as unknown as FixtureWindow).sdkReady)
+    expect(
+      await page.evaluate((data) => {
+        const { editor, fixture } = window as unknown as FixtureWindow
+        fixture.saved = data
+        return editor.documents.open()
+      }, Array.from(bytes)),
+    ).toBe(true)
+    const cell = page.locator('.ProseMirror[contenteditable=true] table.doc-table td').first()
+    const band = cell.locator('.page-gap-paper').first()
+    await expect(band.locator('.page-gap-hf')).toHaveCount(2)
+    await page.evaluate(() => document.fonts.ready)
+    await cell.locator('p').first().scrollIntoViewIfNeeded()
+    const rect = await cell.boundingBox()
+    if (!rect) throw new Error('No cell border')
+    const geometry = () =>
+      band.evaluate((el) => {
+        const paper = el.closest('.doc-page')!.getBoundingClientRect()
+        const r = el.getBoundingClientRect()
+        return [
+          r.left - paper.left,
+          r.right - paper.right,
+          ...Array.from(
+            el.querySelectorAll('.page-gap-hf'),
+            (strip) => strip.getBoundingClientRect().left - paper.left,
+          ),
+        ]
+      })
+    const before = await geometry()
+    const assertAligned = async () => {
+      const now = await geometry()
+      for (const [i, x] of now.entries()) expect(Math.abs(x - before[i])).toBeLessThan(1)
+    }
+    const x = rect.x + rect.width - 1
+    const y = rect.y + 8
+    await page.mouse.move(x, y)
+    await assertAligned()
+    await page.mouse.down()
+    await page.mouse.move(x - 48, y, { steps: 4 })
+    await assertAligned()
+    await page.mouse.up()
+    await assertAligned()
+    expect((await cell.boundingBox())!.width).toBeLessThan(rect.width - 32)
+  } finally {
+    await host?.close()
+    await new Promise<void>((done, reject) =>
+      server.close((error) => (error ? reject(error) : done())),
+    )
+  }
+})
+
 test('a pathless SDK document paginates large content by default and preserves edits on reopen', async () => {
   const pageCount = 12
   // Hidden authored text crosses the lite threshold without adding visible pages.

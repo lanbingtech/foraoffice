@@ -5524,7 +5524,8 @@ th[data-rev-fmt] {
   user-select: none;
 }
 
-.page-gap::before {
+.page-gap::before,
+.page-gap-cell-fill::before {
   content: '';
   position: absolute;
   top: var(--gap-mb, 96px);
@@ -5570,9 +5571,35 @@ th[data-rev-fmt] {
   position: relative;
   top: var(--page-split-run);
 }
+/* A fixed-position child ignores cells positioned by a column resize handle.
+   Its own row establishes its containing block in the canvas and page clones. */
+.page-split-row,
+.page-gap-table,
+tr:has(> :is(td, th) .page-gap-cell-spacer) {
+  transform: translate(0);
+}
+.page-gap.page-gap-split-row,
+.page-gap-cell-fill,
+.page-gap-table-fill {
+  translate: var(--table-gap-dx, 0px) 0;
+}
 .page-gap.page-gap-split-row {
-  position: absolute;
+  position: fixed;
   margin: 0 !important;
+}
+
+.page-gap-cell-spacer {
+  width: 100%;
+  background: transparent;
+}
+.page-gap-cell-spacer::before {
+  display: none;
+}
+.page-gap-cell-fill {
+  position: fixed;
+  /* The inline spacer provides the static vertical position. */
+  top: auto;
+  z-index: 1;
 }
 
 /* In-table gap at a row boundary. A real spanning cell isolates collapsed
@@ -5596,12 +5623,12 @@ th[data-rev-fmt] {
   display: none;
 }
 
-/* absolute: height 100% of an auto-height td resolves to 0, hiding the bands.
+/* Block-axis insets span the real gap row even when its cell height is auto.
    left/width are re-anchored to the paper box by alignTableGapFills (inline
    styles): the cell's own box follows the table, not the paper */
 .page-gap-table-fill {
-  position: absolute;
-  inset: 0;
+  position: fixed;
+  inset: 0 auto 0 0;
   background: linear-gradient(
     to bottom,
     var(--page-bg, var(--docs-paper)) 0 var(--gap-mb, 96px),
@@ -5622,7 +5649,8 @@ th[data-rev-fmt] {
   box-shadow: none;
 }
 
-.page-wrap.paper-mixed .page-gap::before {
+.page-wrap.paper-mixed .page-gap::before,
+.page-wrap.paper-mixed .page-gap-cell-fill::before {
   box-shadow: none;
 }
 
@@ -5642,7 +5670,6 @@ th[data-rev-fmt] {
   inset: 0;
   z-index: -1;
   background: var(--page-bg, var(--docs-paper));
-  box-shadow: var(--docs-page-shadow);
 }
 
 /* In a mixed-width document the gap can span the widest canvas. Place the
@@ -5657,6 +5684,9 @@ th[data-rev-fmt] {
     position: absolute;
     inset: 0;
     z-index: 1;
+    /* Gap widgets mask document content across the gutter. Paint the sheet's
+       outer shadow above those masks, along with its crop marks. */
+    box-shadow: var(--docs-page-shadow);
     --arm: 16px;
     --ink: linear-gradient(var(--docs-paper-crop-mark), var(--docs-paper-crop-mark));
     background:

@@ -148,7 +148,7 @@ describe('in-row table cut decorations', () => {
     expect(el.classList.contains('page-gap-cut')).toBe(false)
     expect(el.style.height).toBe(`${96 + GAP_BAND + 96}px`)
     expect(el.style.getPropertyValue('--gap-mb')).toBe('96px')
-    expect(el.style.width).toBe('calc(100% + 180px)')
+    expect(el.querySelector<HTMLElement>('.page-gap-cell-fill')?.style.height).toBe(el.style.height)
   })
 
   it('keeps a continuation in its vertical merge across a phantom gap row', () => {
@@ -520,7 +520,7 @@ describe('alignTableGapFills', () => {
     pm.getBoundingClientRect = () => ({ left: 0, width: 816 }) as DOMRect
     const gap = makeGapEl(m, 'table', 2)
     const cell = gap.firstElementChild as HTMLElement
-    cell.getBoundingClientRect = () => ({ left: cellLeft, width: cellWidth }) as DOMRect
+    gap.getBoundingClientRect = () => ({ left: cellLeft, width: cellWidth }) as DOMRect
     const fill = cell.firstElementChild as HTMLElement
     pm.appendChild(gap)
     return { pm, fill }
@@ -532,7 +532,6 @@ describe('alignTableGapFills', () => {
     alignTableGapFills(pm, 1)
     expect(fill.style.left).toBe('-32px')
     expect(fill.style.width).toBe('816px')
-    expect(fill.style.right).toBe('auto')
   })
 
   it('widens a narrower-than-paper table band to the full paper width', () => {
@@ -564,7 +563,7 @@ describe('alignTableGapFills', () => {
     pm.getBoundingClientRect = () => ({ left: 0, width: 1056 }) as DOMRect
     const gap = makeGapEl({ ...m, pageLeft: 120, pageWidth: 816 }, 'table', 2)
     const cell = gap.firstElementChild as HTMLElement
-    cell.getBoundingClientRect = () => ({ left: 120 + 96, width: 624 }) as DOMRect
+    gap.getBoundingClientRect = () => ({ left: 120 + 96, width: 624 }) as DOMRect
     pm.appendChild(gap)
     const fill = cell.firstElementChild as HTMLElement
     alignTableGapFills(pm, 1)

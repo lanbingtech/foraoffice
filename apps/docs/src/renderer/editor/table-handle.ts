@@ -368,6 +368,7 @@ function tableHandlePlugin(): Plugin {
           if (widthChanged) setTableGridAtCell(cellPos, widths)(view.state, (next) => (tr = next))
           tr ??= view.state.tr
           commitRowHeights(tr, rows, heightChanged ? heights : null)
+          preview.commitPaper(view.nodeDOM(tableStart - 1))
         }
         const onKey = (e: KeyboardEvent) => {
           if (e.key !== 'Escape') return

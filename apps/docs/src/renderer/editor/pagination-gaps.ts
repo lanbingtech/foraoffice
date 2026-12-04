@@ -643,7 +643,12 @@ export function gapLedgerOf(
   return out
 }
 
-export function makeGapEl(m: GapMetrics, kind: GapKind, cols?: number): HTMLElement {
+export function makeGapEl(
+  m: GapMetrics,
+  kind: GapKind,
+  cols?: number,
+  rowOffset?: number,
+): HTMLElement {
   const gap = document.createElement(kind === 'table' ? 'tr' : 'div')
   gap.contentEditable = 'false'
   if (m.pageLeft !== undefined && m.pageWidth !== undefined) {
@@ -692,13 +697,23 @@ export function makeGapEl(m: GapMetrics, kind: GapKind, cols?: number): HTMLElem
     gap.appendChild(cell)
     return gap
   }
+  if (kind === 'cell' && rowOffset === undefined) {
+    // Keep the break's height and line box in the cell. The visible paper
+    // uses the row as its containing block, independent of the column grid.
+    gap.className = 'page-gap page-gap-inline page-gap-cell-spacer'
+    const fill = document.createElement('div')
+    fill.className = 'page-gap-paper page-gap-cell page-gap-cell-fill'
+    fill.style.height = gap.style.height
+    gap.appendChild(fill)
+    return gap
+  }
+  if (rowOffset !== undefined) {
+    gap.className = 'page-gap page-gap-paper page-gap-inline page-gap-cell page-gap-split-row'
+    gap.style.top = rowOffset + 'px'
+    return gap
+  }
   gap.className =
-    kind === 'cell'
-      ? // in-cell gap (single-column in-row table cut): inline gap + opaque bands covering the cell's fill/borders
-        'page-gap page-gap-paper page-gap-inline page-gap-cell'
-      : kind === 'inline'
-        ? 'page-gap page-gap-paper page-gap-inline'
-        : 'page-gap page-gap-paper'
+    kind === 'inline' ? 'page-gap page-gap-paper page-gap-inline' : 'page-gap page-gap-paper'
   gap.style.marginLeft = `-${m.marginLeft}px`
   gap.style.marginRight = `-${m.marginRight}px`
   // inline-block (not block-level): avoids block-in-inline anonymous-box splitting,
@@ -846,22 +861,24 @@ export function setPageGaps(
     if (gap.page !== undefined) pageStarts.set(gap.page, pos)
     // boundaryY in the key: a reused widget must not keep a stale boundary
     // (cols too: a table-structure edit must rebuild the spanning cell)
-    const mKey = `${gap.splitBand?.rowOffset ?? ''},${metrics.marginTop},${metrics.marginBottom},${metrics.bodyMarginBottom ?? -1},${metrics.marginLeft},${metrics.marginRight},${Math.round(gap.pullUp ?? 0)},${Math.round(gap.boundaryY ?? -1)},${gap.cols ?? 0},${Math.round(metrics.pageLeft ?? -1)},${metrics.sectionMarginLeft},${metrics.sectionMarginRight},${metrics.cropSides ? Object.values(metrics.cropSides).join(',') : ''}`
+    const mKey = `${gap.splitBand?.rowOffset ?? ''},${metrics.marginTop},${metrics.marginBottom},${metrics.bodyMarginBottom ?? -1},${metrics.marginLeft},${metrics.marginRight},${Math.round(gap.pullUp ?? 0)},${Math.round(gap.boundaryY ?? -1)},${gap.cols ?? 0},${metrics.pageLeft ?? ''},${metrics.pageWidth ?? ''},${metrics.sectionMarginLeft},${metrics.sectionMarginRight},${metrics.cropSides ? Object.values(metrics.cropSides).join(',') : ''}`
+    const slot = ordinal
     const build = (as: GapKind) => {
-      const el = makeGapEl(metrics, as, gap.cols)
+      const el = makeGapEl(metrics, as, gap.cols, gap.splitBand?.rowOffset)
       // margins don't apply to table-rows and cuts are zero-height markers;
       // tables inside mixed-column regions are out of scope anyway (v1)
       if (gap.pullUp && as !== 'cut' && as !== 'table') el.style.marginTop = `-${gap.pullUp}px`
       // notes and header/footer strips live on the gap's paper box; a zero-height
       // cut marker has none and carries neither
-      if (gap.splitBand) {
-        el.classList.add('page-gap-split-row')
-        el.dataset.rowOffset = String(gap.splitBand.rowOffset)
-      }
       const paper = el.classList.contains('page-gap-paper')
         ? el
-        : el.querySelector('.page-gap-paper')
+        : el.querySelector<HTMLElement>('.page-gap-paper')
       if (paper) {
+        if (as === 'cell' || as === 'table') {
+          paper.dataset.tableGap = String(slot)
+          const cached = tablePaperBoxes.get(view.dom)?.[slot]
+          if (cached) Object.assign(paper.style, cached)
+        }
         if (notes) paper.appendChild(notes)
         for (const hf of hfEls ?? []) paper.appendChild(hf)
       }
@@ -2191,54 +2208,40 @@ export function clampCellImageTops(pm: HTMLElement, factor: number): void {
   })
 }
 
-/**
- * In-table page gaps paint their bands inside the spanning cell's
- * .page-gap-table-fill, whose containing block is the cell — origin at the
- * table's left edge, width the table's. An indented, margin-spilling, or
- * narrower-than-paper table therefore shifted the whole footer + gray band +
- * header strip off the paper (public issue #174: a full-width w:tblInd table
- * pushed the band 32px right of the page). Re-anchor each fill to the paper
- * box by measurement (idempotent — the absolute fill has no layout feedback;
- * runs after setPageGaps/setColumnLayout while the widgets' rects are final).
- * Strips and floating images inside the fill then live in paper coordinates,
- * same as block/inline gap boxes.
- */
-export function alignTableGapFills(pm: HTMLElement, factor: number): void {
-  for (const gap of pm.querySelectorAll<HTMLElement>('.page-gap-split-row')) {
-    const row = gap.closest('tr')
-    const parent = gap.offsetParent as HTMLElement | null
-    if (!parent || !row) continue
-    const parentBox = parent.getBoundingClientRect()
-    const paper = pm.getBoundingClientRect()
-    const pageX = parseFloat(gap.style.getPropertyValue('--gap-page-x')) || 0
-    const pageWidth = parseFloat(gap.style.getPropertyValue('--gap-page-w')) || paper.width / factor
-    gap.style.top = `${(row.getBoundingClientRect().top - parentBox.top) / factor + Number(gap.dataset.rowOffset) - parent.clientTop}px`
-    gap.style.left = `${(paper.left - parentBox.left) / factor + pageX - parent.clientLeft}px`
-    gap.style.width = `${pageWidth}px`
-  }
-  const fills = pm.querySelectorAll<HTMLElement>('.page-gap-table-fill')
-  if (fills.length === 0) return
-  // 0.1px-rounded without forced decimals: serialized style values round-trip
-  // ('-32.0px' would read back as '-32px' and defeat the dirty checks)
-  const px = (v: number) => `${Math.round(v * 10) / 10}px`
-  const pmRect = pm.getBoundingClientRect()
-  // measure every cell before the first style write (one layout, not one per fill)
-  const cellLefts = Array.from(fills, (fill) => fill.parentElement?.getBoundingClientRect().left)
-  Array.from(fills).forEach((fill, i) => {
-    const cellLeft = cellLefts[i]
-    if (cellLeft === undefined) return
-    // differing-width documents: the fill covers the table's own page, not the paper
+// PM may rebuild a table between layout passes, including when equal widget
+// keys reuse the preceding pass's DOM. Seed each replacement with the last
+// measured paper box for that turn, independent of its widget factory.
+const tablePaperBoxes = new WeakMap<HTMLElement, { left: string; width: string }[]>()
+const tablePaperSelector = '.page-gap-split-row, .page-gap-table-fill, .page-gap-cell-fill'
+
+export function alignTableGapFills(pm: HTMLElement, factor: number, scope = pm): void {
+  const fills = scope.querySelectorAll<HTMLElement>(tablePaperSelector)
+  if (!fills.length) return
+  const paper = pm.getBoundingClientRect()
+  const boxes = tablePaperBoxes.get(pm) ?? []
+  tablePaperBoxes.set(pm, boxes)
+  // Every paper is positioned by its row. Read the row origins together
+  // before writing to keep one layout even for a table spanning many pages.
+  const positions = Array.from(fills, (fill) => {
+    const row = fill.closest('tr')
     const gap = fill.closest<HTMLElement>('.page-gap')
-    const pageX = parseFloat(gap?.style.getPropertyValue('--gap-page-x') ?? '')
-    const pageW = parseFloat(gap?.style.getPropertyValue('--gap-page-w') ?? '')
-    const onPage = Number.isFinite(pageX) && Number.isFinite(pageW)
-    const left = px((pmRect.left - cellLeft) / factor + (onPage ? pageX : 0))
-    const width = px(onPage ? pageW : pmRect.width / factor)
+    if (!row || !gap) return
+    const pageX = parseFloat(gap.style.getPropertyValue('--gap-page-x')) || 0
+    const pageW = parseFloat(gap.style.getPropertyValue('--gap-page-w')) || paper.width / factor
+    const left = (paper.left - row.getBoundingClientRect().left) / factor + pageX - row.clientLeft
+    return {
+      fill,
+      left: Math.round(left * 100) / 100 + 'px',
+      width: Math.round(pageW * 100) / 100 + 'px',
+    }
+  })
+  for (const position of positions) {
+    if (!position) continue
+    const { fill, left, width } = position
+    if (fill.dataset.tableGap !== undefined) boxes[Number(fill.dataset.tableGap)] = { left, width }
     if (fill.style.left !== left) fill.style.left = left
     if (fill.style.width !== width) fill.style.width = width
-    // inset:0 from the stylesheet would over-constrain against the explicit width
-    if (fill.style.right !== 'auto') fill.style.right = 'auto'
-  })
+  }
 }
 
 /**

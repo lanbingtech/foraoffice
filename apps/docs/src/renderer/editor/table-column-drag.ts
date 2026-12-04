@@ -2,6 +2,8 @@ import type { Node as PmNode } from '@tiptap/pm/model'
 import type { EditorView } from '@tiptap/pm/view'
 import { Plugin, PluginKey } from '@tiptap/pm/state'
 import { columnResizingPluginKey } from '@tiptap/pm/tables'
+import { displayedCanvasScale } from '../canvas-scale'
+import { alignTableGapFills } from './pagination-gaps'
 import { MIN_TABLE_COLUMN_PX, setTableGridAtCell, tableGridAtCell } from './table-sizing'
 
 export const tableColumnDragKey = new PluginKey('docTableColumnDrag')
@@ -68,6 +70,8 @@ export interface Preview {
   tableStyle: string | null
   colStyles: (string | null)[]
   createdCols: HTMLElement[]
+  alignPaper: (width: number) => void
+  commitPaper: (table: Node | null | undefined) => void
 }
 
 export function startPreview(table: HTMLTableElement, columns: number): Preview | null {
@@ -80,12 +84,31 @@ export function startPreview(table: HTMLTableElement, columns: number): Preview 
     createdCols.push(col)
   }
   const cols = Array.from(colgroup.children) as HTMLElement[]
+  const hasPaper = !!table.querySelector('.page-gap')
+  const pm = table.closest<HTMLElement>('.ProseMirror')
+  const scale = hasPaper ? displayedCanvasScale(table.closest('.doc-zoom')) : 1
+  const startLeft = hasPaper ? table.getBoundingClientRect().left : 0
+  let lastWidth: number | undefined
   return {
     table,
     colgroup,
     tableStyle: table.getAttribute('style'),
     colStyles: cols.map((col) => col.getAttribute('style')),
     createdCols,
+    // Inner borders keep the table span fixed. Only a changing outer edge
+    // can move the origin of all its rows, by the same amount.
+    alignPaper: (width) => {
+      if (!hasPaper || (lastWidth !== undefined && Math.abs(width - lastWidth) < 0.01)) return
+      lastWidth = width
+      const dx = (startLeft - table.getBoundingClientRect().left) / scale
+      table.style.setProperty('--table-gap-dx', dx + 'px')
+    },
+    commitPaper: (committed) => {
+      if (hasPaper && pm && committed instanceof HTMLTableElement) {
+        committed.style.removeProperty('--table-gap-dx')
+        alignTableGapFills(pm, scale, committed)
+      }
+    },
   }
 }
 
@@ -103,6 +126,7 @@ export function paintPreview(preview: Preview, widths: number[], tableCssWidth: 
   widths.forEach((width, index) => {
     if (cols[index]) cols[index].style.width = `${((width / total) * 100).toFixed(4)}%`
   })
+  preview.alignPaper(tableCssWidth)
 }
 
 export function restorePreview(preview: Preview): void {
@@ -210,6 +234,8 @@ function startDrag(
     // the commit re-renders the table from the model (same grid as the preview)
     if (!changed || !setTableGridAtCell(cellPos, current)(view.state, view.dispatch)) {
       restorePreview(preview)
+    } else {
+      preview.commitPaper(view.nodeDOM(tableStart - 1))
     }
   }
   function cancel(keyEvent: KeyboardEvent) {
