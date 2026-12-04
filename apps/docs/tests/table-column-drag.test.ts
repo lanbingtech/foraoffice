@@ -1,6 +1,6 @@
 import { Editor } from '@tiptap/core'
 import { columnResizingPluginKey } from '@tiptap/pm/tables'
-import { parseDocx } from '@genoffice/docx-engine'
+import { parseDocx, generateTableModelXml } from '@genoffice/docx-engine'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildDocx } from '../../../packages/docx-engine/tests/helpers/build-docx'
 import { blocksToPmDoc, pmTableToModel, type PmNode } from '../src/renderer/editor/convert'
@@ -59,8 +59,10 @@ describe('dragColumnBorder (Word border drag)', () => {
   })
 })
 
-async function openTable(): Promise<{ editor: Editor; cells: number[]; table: HTMLTableElement }> {
-  const parsed = await parseDocx(await buildDocx({ bodyXml: TABLE }))
+async function openTable(
+  xml = TABLE,
+): Promise<{ editor: Editor; cells: number[]; table: HTMLTableElement }> {
+  const parsed = await parseDocx(await buildDocx({ bodyXml: xml }))
   const element = document.createElement('div')
   document.body.appendChild(element)
   const editor = new Editor({
@@ -101,6 +103,126 @@ describe('Word-style column border drag in the editor', () => {
   afterEach(() => {
     vi.restoreAllMocks()
     document.body.innerHTML = ''
+  })
+
+  it.each(['left', 'center', 'right'])(
+    'moves only the leading edge of a %s-aligned table',
+    async (align) => {
+      const { editor, table } = await openTable(
+        TABLE.replace('<w:tblPr>', `<w:tblPr><w:jc w:val="${align}"/>`),
+      )
+      table.style.width = '800px'
+      table.style.marginLeft = '50px'
+      const cell = table.rows[0].cells[0]
+      vi.spyOn(cell, 'getBoundingClientRect').mockReturnValue({
+        left: 50,
+        right: 317,
+        width: 267,
+        top: 0,
+        bottom: 40,
+      } as DOMRect)
+      vi.spyOn(table, 'getBoundingClientRect').mockReturnValue({
+        left: 50,
+        right: 850,
+        width: 800,
+      } as DOMRect)
+      const event = (type: string, x: number, buttons = 0) =>
+        new MouseEvent(type, { clientX: x, clientY: 15, buttons, bubbles: true, cancelable: true })
+      cell.dispatchEvent(event('mousemove', 51))
+      expect(table.classList.contains('table-border-start')).toBe(true)
+      cell.dispatchEvent(event('mousedown', 51, 1))
+      window.dispatchEvent(event('mousemove', 69, 1))
+      expect(table.style.marginLeft).toBe('68px')
+      expect(parseFloat(table.style.width)).toBeCloseTo(782)
+      window.dispatchEvent(event('mouseup', 69))
+      const node = editor.getJSON().content![0] as unknown as PmNode
+      const model = pmTableToModel(node)
+      expect(gridOf(editor)).toEqual([249, 267, 267])
+      expect(node.attrs!.tblAlign ?? 'left').toBe(align === 'right' ? 'right' : 'left')
+      expect(model.indentTwips).toBe(align === 'right' ? undefined : 1020)
+      expect(editor.view.dom.className).not.toContain('resize-cursor')
+      editor.destroy()
+    },
+  )
+
+  it('saves a floating table leading-edge drag without changing its vertical anchor or wrap distances', async () => {
+    const anchor =
+      '<w:tblpPr w:horzAnchor="margin" w:vertAnchor="page" w:tblpX="300" w:tblpYSpec="center" w:leftFromText="80"/>'
+    const xml = TABLE.replace('<w:tblPr>', '<w:tblPr>' + anchor)
+    const { editor, table } = await openTable(xml)
+    table.style.width = '800px'
+    table.style.marginLeft = '20px'
+    const cell = table.rows[0].cells[0]
+    vi.spyOn(cell, 'getBoundingClientRect').mockReturnValue({
+      left: 20,
+      right: 287,
+      width: 267,
+      top: 0,
+      bottom: 40,
+    } as DOMRect)
+    vi.spyOn(table, 'getBoundingClientRect').mockReturnValue({
+      left: 20,
+      right: 820,
+      width: 800,
+    } as DOMRect)
+    cell.dispatchEvent(mouse('mousemove', 21, 0))
+    cell.dispatchEvent(mouse('mousedown', 21))
+    window.dispatchEvent(mouse('mousemove', 36))
+    window.dispatchEvent(mouse('mouseup', 36, 0))
+    const model = pmTableToModel(editor.getJSON().content![0] as unknown as PmNode)
+    expect(model.floatXTwips).toBe(525)
+    const saved = generateTableModelXml(model, xml)
+    const savedAnchor = /<w:tblpPr[^>]*>/.exec(saved)?.[0]
+    expect(savedAnchor).toContain('w:tblpX="525"')
+    expect(savedAnchor).toContain('w:tblpYSpec="center"')
+    expect(savedAnchor).toContain('w:leftFromText="80"')
+    expect(savedAnchor).toContain('w:vertAnchor="page"')
+    editor.destroy()
+  })
+
+  it('saves the absolute width and indent on an imported fixed grid', async () => {
+    const xml = TABLE.replace(
+      '<w:tblPr>',
+      '<w:tblPr><w:tblW w:w="12000" w:type="dxa"/><w:tblLayout w:type="fixed"/>',
+    )
+    const { editor, cells } = await openTable(xml)
+    setTableGridAtCell(cells[0], [240, 267, 267])(editor.state, editor.view.dispatch)
+    const model = pmTableToModel(editor.getJSON().content![0] as unknown as PmNode)
+    const saved = generateTableModelXml({ ...model, indentTwips: 410 }, xml)
+    expect(saved).toContain('<w:tblW w:w="11610" w:type="dxa"/>')
+    expect(saved).toContain('<w:tblInd w:w="410" w:type="dxa"/>')
+    editor.destroy()
+  })
+
+  it('clears an unpressed column handle on scrolling, window blur and movement onto chrome', async () => {
+    const { editor, table } = await openTable()
+    const cell = table.rows[0].cells[0]
+    vi.spyOn(cell, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      right: 200,
+      width: 200,
+      top: 0,
+      bottom: 20,
+    } as DOMRect)
+    const arm = () => {
+      cell.dispatchEvent(mouse('mousemove', 199, 0))
+      expect(columnResizingPluginKey.getState(editor.state)?.activeHandle).toBeGreaterThanOrEqual(0)
+    }
+    const cleared = () =>
+      expect(columnResizingPluginKey.getState(editor.state)?.activeHandle).toBe(-1)
+    arm()
+    document.dispatchEvent(new Event('scroll'))
+    cleared()
+    arm()
+    window.dispatchEvent(new Event('blur'))
+    cleared()
+    arm()
+    document.body.dispatchEvent(mouse('mousemove', 250, 0))
+    cleared()
+    editor.setEditable(false)
+    cell.dispatchEvent(mouse('mousemove', 199, 0))
+    cleared()
+    editor.destroy()
   })
 
   it('previews and commits the same grid, following the pointer at 150% zoom', async () => {
@@ -303,6 +425,31 @@ describe('Word-style column border drag in the editor', () => {
     expect(cols.children).toHaveLength(0)
     editor.destroy()
   })
+
+  it.each(['insert', 'resize'])(
+    'cancels a live drag when another edit performs %s',
+    async (edit) => {
+      const { editor, cells } = await openTable()
+      expect(pressHandle(editor, cells[0], 200)).toBe(true)
+      window.dispatchEvent(mouse('mousemove', 230))
+      if (edit === 'insert') {
+        editor.view.dispatch(editor.state.tr.insert(0, editor.state.doc.firstChild!))
+      } else {
+        setTableGridAtCell(cells[0], [300, 200, 200])(editor.state, editor.view.dispatch)
+      }
+      const external = editor.state.doc
+      expect(columnResizingPluginKey.getState(editor.state)?.dragging).toBeFalsy()
+      window.dispatchEvent(mouse('mousemove', 245))
+      window.dispatchEvent(mouse('mouseup', 245, 0))
+      expect(editor.state.doc).toBe(external)
+      if (edit === 'resize') {
+        expect(gridOf(editor)).toEqual([300, 200, 200])
+        const col = editor.view.dom.querySelector('col')!
+        expect(parseFloat(col.style.width)).toBeCloseTo(300 / 7, 2)
+      }
+      editor.destroy()
+    },
+  )
 
   it('leaves the table alone when no resize handle is live', async () => {
     const { editor } = await openTable()

@@ -1618,6 +1618,8 @@ export interface TableModel {
   borders?: TableBorders
   /** table horizontal alignment (tblPr w:jc); default left */
   align?: 'left' | 'center' | 'right'
+  /** Horizontal position edited independently of the other floating-table properties. */
+  floatXTwips?: number
   /** table left indent (w:tblInd, twips; effective only with left alignment) */
   indentTwips?: number
   /**

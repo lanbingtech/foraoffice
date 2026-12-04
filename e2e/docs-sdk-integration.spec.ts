@@ -309,6 +309,147 @@ test('resizing a centered cell preserves the paper and both running margins', as
   }
 })
 
+test('a small drag on a continued row changes its document height by the mouse delta', async () => {
+  const paragraph = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`
+  const cell = (text: string) =>
+    `<w:tc><w:tcPr><w:tcW w:type="dxa" w:w="3200"/></w:tcPr>${text}</w:tc>`
+  const lines = Array.from({ length: 26 }, (_, i) => paragraph('Line ' + i)).join('')
+  const bytes = await buildDocx({
+    headerXml: paragraph('Header'),
+    footerXml: paragraph('Footer'),
+    sectPrXml:
+      '<w:sectPr><w:pgSz w:w="9000" w:h="7200"/><w:pgMar w:top="900" w:bottom="900" w:left="900" w:right="900" w:header="400" w:footer="400"/></w:sectPr>',
+    bodyXml: `<w:tbl><w:tblPr><w:tblW w:type="dxa" w:w="6400"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="3200"/><w:gridCol w:w="3200"/></w:tblGrid><w:tr>${cell(lines)}${cell(lines)}</w:tr><w:tr>${cell(paragraph('After'))}${cell(paragraph('End'))}</w:tr></w:tbl>`,
+  })
+  const { server, address } = await startSdkFixture()
+  let host: SdkTestHost | undefined
+  try {
+    host = await launchSdkTestHost()
+    const page = await host.newPage({ viewport: { width: 1280, height: 900 } })
+    await page.goto(`http://127.0.0.1:${address.port}/?empty`)
+    await page.waitForFunction(() => (window as unknown as FixtureWindow).sdkReady)
+    expect(
+      await page.evaluate((data) => {
+        const { editor, fixture } = window as unknown as FixtureWindow
+        fixture.saved = data
+        return editor.documents.open()
+      }, Array.from(bytes)),
+    ).toBe(true)
+    const table = page.locator('.ProseMirror[contenteditable=true] table.doc-table').first()
+    const row = table.locator('tr:not(.page-gap,.page-repeat-header)').first()
+    const pm = table.locator('xpath=ancestor::*[contains(@class,"ProseMirror")][1]')
+    const band = row.locator('.page-gap-split-row').first()
+    await band.scrollIntoViewIfNeeded()
+    const paper = await band.evaluate((el) => {
+      const rect = el.getBoundingClientRect()
+      const cell = el.closest('tr')!.cells[0].getBoundingClientRect()
+      return { x: cell.right - 1, above: rect.top - 6, middle: rect.top + rect.height / 2 }
+    })
+    await page.mouse.move(paper.x, paper.above)
+    await expect(pm).toHaveClass(/\bresize-cursor\b/)
+    await page.mouse.move(paper.x, paper.middle)
+    await expect(pm).not.toHaveClass(/\bresize-cursor\b/)
+    await table.getByText('After', { exact: true }).scrollIntoViewIfNeeded()
+    const before = await row.evaluate((el) => {
+      const tr = el as HTMLTableRowElement
+      const box = tr.getBoundingClientRect()
+      const first = tr.cells[0].getBoundingClientRect()
+      const bands = Array.from(
+        tr.querySelectorAll('.page-gap-split-row'),
+        (band) => band.getBoundingClientRect().height,
+      )
+      const scale = first.width / tr.cells[0].offsetWidth
+      return {
+        x: first.left + first.width / 2,
+        y: box.bottom - 1,
+        bottom: box.bottom,
+        scale,
+        body:
+          (box.height - bands.reduce((a, b) => a + b, 0)) / scale -
+          Number(tr.dataset.splitExtra || 0),
+      }
+    })
+    await page.mouse.move(before.x, before.y)
+    await expect(row).toHaveClass(/table-border-row/)
+    await page.mouse.down()
+    await page.mouse.move(before.x, before.y + 8, { steps: 4 })
+    const moved = () => row.evaluate((tr) => tr.getBoundingClientRect().bottom)
+    expect(Math.abs((await moved()) - before.bottom - 8)).toBeLessThan(1.5)
+    await page.mouse.up()
+    await expect(page.locator('.ProseMirror .doc-row-resizing')).toHaveCount(0)
+    // A new minimum can move a fragment to the next page. Compare its settled
+    // layout with a fresh import instead of requiring the old screen position.
+    const heightOnPage = () => row.evaluate((el) => el.getBoundingClientRect().height)
+    const settled = await heightOnPage()
+    const saved = await page.evaluate(async () => {
+      const { editor, fixture } = window as unknown as FixtureWindow
+      if (!(await editor.documents.save())) throw new Error('Save failed')
+      return fixture.saved
+    })
+    const archive = await JSZip.loadAsync(Uint8Array.from(saved))
+    const xml = await archive.file('word/document.xml')!.async('string')
+    const height = await page.evaluate((doc) => {
+      const attrs = new DOMParser()
+        .parseFromString(doc, 'application/xml')
+        .getElementsByTagNameNS('*', 'trHeight')[0]
+      return Number(attrs?.getAttributeNS(attrs.namespaceURI, 'val'))
+    }, xml)
+    // w:trHeight uses twentieths of a point and must exclude physical page margins.
+    expect(height).toBeGreaterThan(0)
+    expect(Math.abs(height / 15 - before.body - 8 / before.scale)).toBeLessThan(5)
+    expect(
+      await page.evaluate(() => (window as unknown as FixtureWindow).editor.documents.open()),
+    ).toBe(true)
+    await expect.poll(async () => Math.abs((await heightOnPage()) - settled)).toBeLessThan(1.5)
+
+    const first = table.getByText('After', { exact: true }).locator('xpath=ancestor::td[1]')
+    await first.scrollIntoViewIfNeeded()
+    const edges = () =>
+      first.evaluate((cell) => {
+        const rect = cell.getBoundingClientRect()
+        return {
+          left: rect.left,
+          right: rect.right,
+          y: rect.top + rect.height / 2,
+          tableRight: cell.closest('table')!.getBoundingClientRect().right,
+        }
+      })
+    const hoverColumn = async () => {
+      const e = await edges()
+      await page.mouse.move(e.right - 12, e.y)
+      await page.mouse.move(e.right - 1, e.y)
+      await expect(pm).toHaveClass(/\bresize-cursor\b/)
+    }
+    await hoverColumn()
+    await page.mouse.wheel(0, -110)
+    await expect(pm).not.toHaveClass(/\bresize-cursor\b/)
+    await first.scrollIntoViewIfNeeded()
+    await hoverColumn()
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+    await expect(pm).not.toHaveClass(/\bresize-cursor\b/)
+    await expect(pm.locator('.column-resize-handle')).toHaveCount(0)
+
+    const edge = await edges()
+    await page.mouse.move(edge.left + 1, edge.y)
+    await expect(table).toHaveClass(/table-border-start/)
+    await page.mouse.down()
+    await page.mouse.move(edge.left + 7, edge.y, { steps: 3 })
+    const assertLeftResize = async () => {
+      const now = await edges()
+      expect(Math.abs(now.left - edge.left - 6)).toBeLessThan(1.5)
+      expect(Math.abs(now.tableRight - edge.tableRight)).toBeLessThan(1.5)
+    }
+    await assertLeftResize()
+    await page.mouse.up()
+    await assertLeftResize()
+  } finally {
+    await host?.close()
+    await new Promise<void>((done, reject) =>
+      server.close((error) => (error ? reject(error) : done())),
+    )
+  }
+})
+
 test('a pathless SDK document paginates large content by default and preserves edits on reopen', async () => {
   const pageCount = 12
   // Hidden authored text crosses the lite threshold without adding visible pages.

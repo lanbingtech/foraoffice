@@ -1,9 +1,15 @@
 # Docs SDK versioning and delivery
 
-The Docs SDK is a private development package, currently version `0.1.4`, built
+The Docs SDK is a private development package, currently version `0.1.5`, built
 from the Docs workspace version. It can be copied, packed and installed locally;
 this project does not promise a published registry package or signed desktop
 installers merely because the corresponding build commands exist.
+
+## 0.1.5
+
+Resizing a row that continues on the next page excludes the paper margins
+from the saved row height. Editable row and column borders, including the
+left edge of a table, show where the next drag will apply.
 
 ## 0.1.4
 

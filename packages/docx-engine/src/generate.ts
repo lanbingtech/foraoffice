@@ -2955,6 +2955,21 @@ export function generateTableModelXml(
       tblPr = setTblPrChild(tblPr, 'w:tblOverlap', '<w:tblOverlap w:val="overlap"/>')
     }
   }
+  if (model.indentTwips !== undefined) {
+    tblPr = setTblPrChild(tblPr, 'w:tblInd', tblInd || null)
+  }
+  if (model.floatXTwips !== undefined) {
+    const children = splitXmlChildren(
+      tblPr.slice(tblPr.indexOf('>') + 1, tblPr.lastIndexOf('</w:tblPr>')),
+    )
+    const anchor = children.find((child) => child.name === 'w:tblpPr')
+    if (anchor) {
+      const position = anchor.xml
+        .replace(/\s+w:tblpX(?:Spec)?\s*=\s*(?:"[^"]*"|'[^']*')/g, '')
+        .replace(/^<w:tblpPr\b/, `<w:tblpPr w:tblpX="${Math.round(model.floatXTwips)}"`)
+      tblPr = setTblPrChild(tblPr, 'w:tblpPr', position)
+    }
+  }
   const effectiveAutoFit =
     model.autoFit ?? (!originalTblPr ? (model.autoLayout ? 'contents' : 'fixed') : null)
   if (effectiveAutoFit) {

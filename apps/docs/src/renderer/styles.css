@@ -5558,6 +5558,9 @@ th[data-rev-fmt] {
 .editor-scroll .ProseMirror:not(.measuring-natural, .exporting-html) .page-split-row {
   height: var(--page-split-row) !important;
 }
+.editor-scroll .ProseMirror:not(.measuring-natural, .exporting-html) .doc-row-resizing {
+  height: var(--doc-row-preview) !important;
+}
 .editor-scroll .ProseMirror:not(.measuring-natural, .exporting-html) .page-split-cell {
   padding-bottom: var(--page-split-cell) !important;
 }
@@ -6907,7 +6910,8 @@ body.docs-crop-active .doc-protected[data-doc-protected='image'] .doc-img-wrap {
   background: color-mix(in srgb, var(--word-blue) 18%, transparent);
 }
 
-.doc-page.resize-cursor {
+.doc-page.resize-cursor,
+.doc-page.table-start-resize-cursor {
   cursor: col-resize;
 }
 
@@ -6915,6 +6919,20 @@ body.docs-crop-active .doc-protected[data-doc-protected='image'] .doc-img-wrap {
 .row-resize-cursor .doc-table td,
 .row-resize-cursor .doc-table th {
   cursor: row-resize;
+}
+
+@media screen {
+  .ProseMirror .table-border-row > :is(td, th) {
+    box-shadow: inset 0 -3px var(--word-blue);
+  }
+
+  .ProseMirror .table-border-start-cell {
+    box-shadow: inset 3px 0 var(--word-blue);
+  }
+
+  .ProseMirror .table-border-start[dir='rtl'] .table-border-start-cell {
+    box-shadow: inset -3px 0 var(--word-blue);
+  }
 }
 
 /* the handle is an absolute child of its cell; cells are positioned only while a
@@ -6932,6 +6950,11 @@ body.docs-crop-active .doc-protected[data-doc-protected='image'] .doc-img-wrap {
   width: 4px;
   pointer-events: none;
   background: var(--word-blue);
+}
+
+.doc-table[dir='rtl'] .column-resize-handle {
+  right: auto;
+  left: -2px;
 }
 
 .table-ribbon-body {

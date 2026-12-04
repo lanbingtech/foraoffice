@@ -1373,6 +1373,16 @@ export function tableModelToPmNode(
       // w:tblpPr supersedes w:tblInd: a float keeps only the legacy cell-margin hang
       indentTwips:
         tblFloat && !(legacyIndent && marginHungFloat(model)) ? null : (model.indentTwips ?? null),
+      legacyIndentOffset: legacyIndent
+        ? -(
+            legacyIndentTable({
+              ...sourceModel,
+              align: 'left',
+              floatSide: undefined,
+              indentTwips: 0,
+            }).indentTwips ?? 0
+          )
+        : 0,
       tblStyleId: model.tblStyleId ?? null,
       tblLook: model.tableLook ?? null,
       tblLookEdited: false,
@@ -1582,6 +1592,10 @@ export function tableStructureSignature(table: PmNode): string {
     tblFloatVertAnchor: table.attrs?.tblFloatVertAnchor ?? null,
     tblFloatDistance: table.attrs?.tblFloatDistance ?? null,
     tblFloatEdited: table.attrs?.tblFloatEdited ?? false,
+    ...(table.attrs?.authoredIndentTwips != null
+      ? { indentTwips: table.attrs.authoredIndentTwips }
+      : {}),
+    ...(table.attrs?.tblFloatXEdited ? { tblFloatXEdited: true } : {}),
     tblLook: table.attrs?.tblLook ?? null,
     tblLookEdited: table.attrs?.tblLookEdited ?? false,
     tblCaption: table.attrs?.tblCaption ?? null,
@@ -2195,6 +2209,10 @@ export function pmTableToModel(table: PmNode): TableModel {
     // explicit only when set ('left' = remove w:jc); null leaves the original
     // tblPr untouched so unmapped w:jc values (e.g. 'start') survive rebuilds
     ...(table.attrs?.tblAlign ? { align: table.attrs.tblAlign as TableModel['align'] } : {}),
+    ...(table.attrs?.authoredIndentTwips != null
+      ? { indentTwips: Number(table.attrs.authoredIndentTwips) }
+      : {}),
+    ...(table.attrs?.tblFloatXEdited ? { floatXTwips: Number(table.attrs.tblFloatXTwips) } : {}),
     ...(tablePropsEdited('tblAutoFitEdited')
       ? { autoFit: table.attrs?.tblAutoFit as NonNullable<TableModel['autoFit']> }
       : {}),

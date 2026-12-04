@@ -1,11 +1,15 @@
 import { Plugin, PluginKey } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
+import { rowBorderAt } from './table-border-hover'
 import { columnResizingPluginKey } from '@tiptap/pm/tables'
 import type { EditorView } from '@tiptap/pm/view'
+import { displayedCanvasScale } from '../canvas-scale'
 
 export interface RowHeightPreview {
   pos: number
   heightPx: number
+  /** Keep the border on the pointer until pagination installs the new fragments. */
+  untilLayout?: boolean
 }
 
 export const tableRowDragKey = new PluginKey<RowHeightPreview[] | null>('docTableRowDrag')
@@ -19,10 +23,7 @@ export function previewRowHeights(view: EditorView, rows: RowHeightPreview[] | n
   view.dispatch(view.state.tr.setMeta(tableRowDragKey, rows))
 }
 
-/** pointer distance from a row's bottom border that arms the drag (screen px) */
-const EDGE_PX = 4
 const MIN_ROW_PX = 4
-const CURSOR_CLASS = 'row-resize-cursor'
 
 interface RowTarget {
   tr: HTMLTableRowElement
@@ -36,41 +37,25 @@ function columnHandleLive(view: EditorView): boolean {
   return !!state && (state.activeHandle >= 0 || !!state.dragging)
 }
 
-/** the row whose bottom border lies under the pointer (page-gap rows are not rows) */
-export function rowBorderAt(view: EditorView, event: MouseEvent): RowTarget | null {
-  const el = event.target instanceof Element ? event.target : null
-  const cell = el?.closest('td,th')
-  const table = cell?.closest('table.doc-table')
-  if (!cell || !(table instanceof HTMLTableElement) || !view.dom.contains(table)) return null
-  let hit: HTMLTableRowElement | null = null
-  for (const tr of Array.from(table.rows)) {
-    if (tr.closest('table') !== table || tr.classList.contains('page-gap-table')) continue
-    if (Math.abs(tr.getBoundingClientRect().bottom - event.clientY) <= EDGE_PX) {
-      hit = tr
-      break
-    }
-  }
-  if (!hit) return null
-  let pos: number
-  try {
-    pos = view.posAtDOM(hit, 0)
-  } catch {
-    return null
-  }
-  const $pos = view.state.doc.resolve(pos)
-  for (let depth = $pos.depth; depth > 0; depth--) {
-    if ($pos.node(depth).type.name !== 'docTableRow') continue
-    const rowPos = $pos.before(depth)
-    // a nested-table row or a paginated repeat-header clone resolves to the
-    // enclosing model row, whose DOM is a different element
-    return view.nodeDOM(rowPos) === hit ? { tr: hit, pos: rowPos } : null
-  }
-  return null
-}
-
 /** the new w:trHeight for a row drawn `startPx` tall after a pointer delta of `deltaPx` */
 export function draggedRowHeightTwips(startPx: number, deltaPx: number): number {
   return Math.round(Math.max(MIN_ROW_PX, startPx + deltaPx) * 15)
+}
+
+/** Page bands and the extra space used to align fragments are canvas layout,
+ * not part of the authored row. Read these once, at pointer down. */
+export function rowDragGeometry(tr: HTMLTableRowElement) {
+  const drawn = tr.getBoundingClientRect().height
+  const canvas = tr.closest<HTMLElement>('.doc-zoom')
+  const scale = canvas
+    ? displayedCanvasScale(canvas)
+    : (tr.offsetHeight && drawn / tr.offsetHeight) || 1
+  const painted = canvas ? drawn / scale : tr.offsetHeight
+  let extra = Number(tr.dataset.splitExtra) || 0
+  for (const gap of tr.querySelectorAll('.page-gap-split-row, .page-gap-cell-spacer')) {
+    if (gap.closest('tr') === tr) extra += gap.getBoundingClientRect().height / scale
+  }
+  return { height: painted - extra, extra, scale }
 }
 
 /**
@@ -80,12 +65,9 @@ export function draggedRowHeightTwips(startPx: number, deltaPx: number): number 
  */
 export function rowChromePx(tr: HTMLElement, heightTwips: number): number {
   const cell = tr.querySelector('td,th')
-  const own = `${((heightTwips / 1440) * 96).toFixed(1)}px`
-  // the authored attribute, not CSSOM: that reserializes 40.0px as 40px and folds calc()
-  const expr = /(?:^|;)\s*height:([^;]+)/.exec(tr.getAttribute('style') ?? '')?.[1]?.trim()
-  if (!(cell instanceof HTMLElement) || !expr?.includes(own)) return 0
+  if (!(cell instanceof HTMLElement) || !tr.style.getPropertyValue('--doc-row-height')) return 0
   const probe = tr.ownerDocument.createElement('div')
-  probe.style.cssText = `position:absolute;visibility:hidden;height:${expr.replace(own, '0px')}`
+  probe.style.cssText = `position:absolute;visibility:hidden;height:calc(var(--doc-row-height) - ${heightTwips / 15}px)`
   cell.appendChild(probe)
   const scale = tr.offsetHeight > 0 ? tr.getBoundingClientRect().height / tr.offsetHeight : 1
   const chrome = probe.getBoundingClientRect().height / scale
@@ -93,38 +75,57 @@ export function rowChromePx(tr: HTMLElement, heightTwips: number): number {
   return Number.isFinite(chrome) ? chrome : 0
 }
 
-function startDrag(view: EditorView, event: MouseEvent, target: RowTarget): boolean {
+function startDrag(
+  view: EditorView,
+  event: MouseEvent,
+  target: RowTarget,
+  onEnd: () => void,
+): () => void {
   const { tr, pos } = target
   const win = view.dom.ownerDocument.defaultView ?? window
-  const startCss = tr.offsetHeight
-  const screenPerCss = startCss > 0 ? tr.getBoundingClientRect().height / startCss : 1
+  const initialDoc = view.state.doc
+  const { height: startCss, extra, scale: screenPerCss } = rowDragGeometry(tr)
   const startY = event.clientY
+  let previousY = startY
   const cssAt = (clientY: number) =>
     Math.max(MIN_ROW_PX, startCss + (clientY - startY) / screenPerCss)
   const preview = (heightPx: number | null) =>
-    previewRowHeights(view, heightPx === null ? null : [{ pos, heightPx }])
+    previewRowHeights(view, heightPx === null ? null : [{ pos, heightPx: heightPx + extra }])
 
   const cleanup = () => {
+    onEnd()
     win.removeEventListener('mousemove', move)
     win.removeEventListener('mouseup', finish)
     win.removeEventListener('keydown', cancel, true)
+    win.removeEventListener('blur', abort)
   }
-  function move(moveEvent: MouseEvent) {
-    if (moveEvent.buttons === 0) return finish(moveEvent)
-    preview(cssAt(moveEvent.clientY))
-  }
-  function finish(upEvent: MouseEvent) {
+  function abort() {
     cleanup()
     preview(null)
+  }
+  function move(moveEvent: MouseEvent) {
+    if (!view.editable || view.state.doc !== initialDoc) return abort()
+    if (moveEvent.buttons === 0) return finish(moveEvent)
+    if (moveEvent.clientY === previousY) return
+    previousY = moveEvent.clientY
+    preview(previousY === startY ? null : cssAt(previousY))
+  }
+  function finish(upEvent: MouseEvent) {
+    if (!view.editable || view.state.doc !== initialDoc) return abort()
+    cleanup()
     const deltaPx = (upEvent.clientY - startY) / screenPerCss
-    if (Math.abs(deltaPx) < 0.5) return
+    if (Math.abs(deltaPx) < 0.5) return preview(null)
     const row = view.state.doc.nodeAt(pos)
-    if (!row || row.type.name !== 'docTableRow') return
+    if (!row || row.type.name !== 'docTableRow') return preview(null)
     const heightRule = row.attrs.heightRule === 'exact' ? 'exact' : 'atLeast'
+    const held =
+      extra > 0 ? [{ pos, heightPx: cssAt(upEvent.clientY) + extra, untilLayout: true }] : null
     const commit = (heightTwips: number, correction: boolean) =>
       view.dispatch(
         view.state.tr
-          .setNodeMarkup(pos, undefined, { ...row.attrs, heightTwips, heightRule })
+          .setNodeAttribute(pos, 'heightTwips', heightTwips)
+          .setNodeAttribute(pos, 'heightRule', heightRule)
+          .setMeta(tableRowDragKey, held)
           .setMeta('addToHistory', !correction),
       )
     const twips = draggedRowHeightTwips(startCss, deltaPx)
@@ -141,18 +142,19 @@ function startDrag(view: EditorView, event: MouseEvent, target: RowTarget): bool
     if (keyEvent.key !== 'Escape') return
     keyEvent.preventDefault()
     keyEvent.stopPropagation()
-    cleanup()
-    preview(null)
+    abort()
   }
   win.addEventListener('mousemove', move)
   win.addEventListener('mouseup', finish)
   win.addEventListener('keydown', cancel, true)
+  win.addEventListener('blur', abort)
   event.preventDefault()
-  return true
+  return cleanup
 }
 
 /** Word's horizontal border drag: pulling a row's bottom border sets that row's height */
 export function tableRowDrag(): Plugin {
+  let stop: (() => void) | undefined
   return new Plugin<RowHeightPreview[] | null>({
     key: tableRowDragKey,
     state: {
@@ -163,28 +165,14 @@ export function tableRowDrag(): Plugin {
         if (!prev || !tr.docChanged) return prev
         const kept: RowHeightPreview[] = []
         for (const row of prev) {
+          if (row.untilLayout) continue
           const pos = tr.mapping.mapResult(row.pos)
           if (!pos.deleted) kept.push({ ...row, pos: pos.pos })
         }
         return kept.length ? kept : null
       },
     },
-    view(view) {
-      const onMouseMove = (event: MouseEvent) => {
-        const armed = view.editable && !columnHandleLive(view) && rowBorderAt(view, event) !== null
-        view.dom.classList.toggle(CURSOR_CLASS, armed)
-      }
-      const disarm = () => view.dom.classList.remove(CURSOR_CLASS)
-      view.dom.addEventListener('mousemove', onMouseMove)
-      view.dom.addEventListener('mouseleave', disarm)
-      return {
-        destroy() {
-          view.dom.removeEventListener('mousemove', onMouseMove)
-          view.dom.removeEventListener('mouseleave', disarm)
-          disarm()
-        },
-      }
-    },
+    view: () => ({ destroy: () => stop?.() }),
     props: {
       decorations(state) {
         const drag = tableRowDragKey.getState(state)
@@ -194,7 +182,10 @@ export function tableRowDrag(): Plugin {
           const row = state.doc.nodeAt(pos)
           if (!row || row.type.name !== 'docTableRow') continue
           decorations.push(
-            Decoration.node(pos, pos + row.nodeSize, { style: `height:${heightPx.toFixed(1)}px` }),
+            Decoration.node(pos, pos + row.nodeSize, {
+              class: 'doc-row-resizing',
+              style: `--doc-row-preview:${heightPx.toFixed(1)}px`,
+            }),
           )
         }
         return DecorationSet.create(state.doc, decorations)
@@ -203,7 +194,12 @@ export function tableRowDrag(): Plugin {
         mousedown: (view, event) => {
           if (!view.editable || event.button !== 0 || columnHandleLive(view)) return false
           const target = rowBorderAt(view, event)
-          return target ? startDrag(view, event, target) : false
+          if (!target) return false
+          stop?.()
+          stop = startDrag(view, event, target, () => {
+            stop = undefined
+          })
+          return true
         },
       },
     },

@@ -1,4 +1,6 @@
 import type { SplitRowBand } from './split-row-bands'
+import { tableRowDragKey } from './table-row-drag'
+import { AttrStep } from '@tiptap/pm/transform'
 import { Extension } from '@tiptap/core'
 import { Plugin, PluginKey, type EditorState, type Transaction } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
@@ -173,7 +175,19 @@ export function rowFillPlugin(initial = DecorationSet.empty): Plugin<DecorationS
       init: () => initial,
       apply(tr, set) {
         const next = tr.getMeta(rowFillKey) as DecorationSet | undefined
-        return next ?? set.map(tr.mapping, tr.doc)
+        if (next) return next
+        let mapped = set.map(tr.mapping, tr.doc)
+        // An old row fill would mask the new authored minimum even while
+        // measuring natural layout. Keep the paper bands until the next pass.
+        if (mapped !== DecorationSet.empty) {
+          tr.steps.forEach((step, index) => {
+            if (!(step instanceof AttrStep) || !['heightTwips', 'heightRule'].includes(step.attr))
+              return
+            const pos = tr.mapping.slice(index + 1).map(step.pos)
+            mapped = mapped.remove(mapped.find(pos, pos + 1).filter((deco) => deco.from === pos))
+          })
+        }
+        return mapped
       },
     },
     props: { decorations: (state) => rowFillKey.getState(state) },
@@ -779,6 +793,10 @@ export function setPageGaps(
   batch?: LayoutBatch,
   splitDecorations: Decoration[] = [],
 ): Map<number, number> {
+  if (tableRowDragKey.getState(view.state)?.some((row) => row.untilLayout)) {
+    if (batch) batch.set(tableRowDragKey, null)
+    else view.dispatch(view.state.tr.setMeta(tableRowDragKey, null).setMeta('addToHistory', false))
+  }
   const positions = new TopLevelPositions(view)
   const pageStarts = new Map<number, number>()
   const decos: Decoration[] = [...splitDecorations]

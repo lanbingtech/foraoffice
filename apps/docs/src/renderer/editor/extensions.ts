@@ -182,6 +182,7 @@ import {
 import { inlineMathML } from './equation'
 import { constrainTableWidthAtCell } from './table-sizing'
 import { tableColumnDrag } from './table-column-drag'
+import { tableBorderHover } from './table-border-hover'
 import { tableRowDrag } from './table-row-drag'
 import { PERSISTABLE_IMAGE_URL } from './persistable-image'
 
@@ -3073,6 +3074,9 @@ export const DocTable = Node.create({
       /** grid wider than the text column (display-only): w:noWrap cells wrap like Word's */
       tblOverWide: { default: false },
       indentTwips: { default: null as number | null },
+      authoredIndentTwips: { default: null as number | null, rendered: false },
+      legacyIndentOffset: { default: 0, rendered: false },
+      tblFloatXEdited: { default: false, rendered: false },
       tblStyleId: { default: null as string | null },
       tblLook: { default: null as Record<string, boolean> | null },
       tblLookEdited: { default: false },
@@ -3346,8 +3350,11 @@ export const DocTableRow = Node.create({
     })
     const styles = rowPadVarsCss(cellMars)
     if (h) {
+      const rule = node.attrs.heightRule as 'atLeast' | 'exact' | null
+      const height = rowHeightCss(h, cellBorders, cellMars, rule)
       styles.push(
-        rowHeightCss(h, cellBorders, cellMars, node.attrs.heightRule as 'atLeast' | 'exact' | null),
+        '--doc-row-height:' + height.slice('height:'.length),
+        'height:var(--doc-row-height)',
       )
       if (node.attrs.heightRule === 'exact') classes.push('row-h-exact')
     }
@@ -3628,6 +3635,7 @@ export const NativeTableSupport = Extension.create({
           },
         },
       }),
+      tableBorderHover(),
       tableColumnDrag(tableGridBorderPx),
       tableRowDrag(),
       columnResizing({ View: null, cellMinWidth: 40, lastColumnResizable: true }),

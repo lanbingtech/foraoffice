@@ -2,6 +2,7 @@ import type { Node as PmNode } from '@tiptap/pm/model'
 import type { EditorView } from '@tiptap/pm/view'
 import { Plugin, PluginKey } from '@tiptap/pm/state'
 import { columnResizingPluginKey } from '@tiptap/pm/tables'
+import { clearBorderHover, leadingCellAt } from './table-border-hover'
 import { displayedCanvasScale } from '../canvas-scale'
 import { alignTableGapFills } from './pagination-gaps'
 import { MIN_TABLE_COLUMN_PX, setTableGridAtCell, tableGridAtCell } from './table-sizing'
@@ -21,8 +22,8 @@ export function dragColumnBorder(
   minimum = MIN_TABLE_COLUMN_PX,
 ): number[] {
   const widths = start.slice()
-  if (col < 0 || col >= widths.length || !Number.isFinite(delta)) return widths
-  if (col < widths.length - 1) {
+  if (!widths.length || col < -1 || col >= widths.length || !Number.isFinite(delta)) return widths
+  if (col >= 0 && col < widths.length - 1) {
     const pair = widths[col] + widths[col + 1]
     const minLeft = Math.min(minimum, widths[col])
     const minRight = Math.min(minimum, widths[col + 1])
@@ -34,8 +35,10 @@ export function dragColumnBorder(
   const total = widths.reduce((sum, width) => sum + width, 0)
   // a grid already wider than the page may shrink but never grow further
   const room = Math.max(0, maxTotal - total)
-  const floor = Math.min(minimum, widths[col])
-  widths[col] = Math.min(widths[col] + room, Math.max(floor, widths[col] + delta))
+  const edge = Math.max(0, col)
+  const floor = Math.min(minimum, widths[edge])
+  const requested = widths[edge] + (col < 0 ? -delta : delta)
+  widths[edge] = Math.min(widths[edge] + room, Math.max(floor, requested))
   return widths
 }
 
@@ -156,8 +159,11 @@ function startDrag(
   if (!view.editable || event.button !== 0) return false
   const resize = columnResizingPluginKey.getState(view.state) as
     { activeHandle: number; dragging: unknown } | undefined
-  if (!resize || resize.activeHandle < 0 || resize.dragging) return false
-  const cellPos = resize.activeHandle
+  if (!resize || resize.dragging) return false
+  const leading = leadingCellAt(view, event)
+  const cellPos = leading ?? resize.activeHandle
+  if (cellPos < 0) return false
+  const initialDoc = view.state.doc
   const $cell = view.state.doc.resolve(cellPos)
   const tableStart = $cell.start(-1)
   const table = tableDomAt(view, tableStart)
@@ -202,37 +208,97 @@ function startDrag(
   // CSS px per model px (CSS zoom leaves offsetWidth unscaled)
   const startCssWidth = cssWidth || table.offsetWidth || startTotal
   const rtl = style.direction === 'rtl'
+  const col = leading !== undefined ? -1 : grid.col
+  const leadingDrag = col === -1
+  const attrs = $cell.node(-1).attrs
+  const startLeft = Number.parseFloat(style.marginLeft) || 0
+  const startRight =
+    attrs.tblFloat === 'right'
+      ? Number.parseFloat(style.marginRight) || 0
+      : maxWidth - startLeft - startCssWidth
+  const startIndent = rtl ? startRight : startLeft
+  const alignedOpposite = attrs.tblFloatSource
+    ? rtl
+      ? attrs.tblFloatXSpec === 'left'
+      : attrs.tblFloatXSpec === 'right'
+    : !rtl && attrs.tblAlign === 'right'
   const startX = event.clientX
   const win = view.dom.ownerDocument.defaultView ?? window
   let current = start
 
   const widthsAt = (clientX: number): number[] => {
     const delta = ((clientX - startX) / screenPerModel) * (rtl ? -1 : 1)
-    return dragColumnBorder(start, grid.col, delta, Math.max(maxWidth, startTotal))
+    const limit = leadingDrag
+      ? startTotal + Math.max(0, startIndent)
+      : Math.max(maxWidth, startTotal)
+    return dragColumnBorder(start, col, delta, limit)
   }
   const paint = (widths: number[]) => {
     const total = widths.reduce((sum, width) => sum + width, 0)
+    if (leadingDrag) {
+      // Used margins include the original center/right placement in this section.
+      if (attrs.tblFloat === 'right')
+        preview.table.style.marginRight =
+          (rtl ? startRight + startTotal - total : startRight) + 'px'
+      else
+        preview.table.style.marginLeft = (rtl ? startLeft : startLeft + startTotal - total) + 'px'
+    }
     paintPreview(preview, widths, startCssWidth + total - startTotal)
   }
 
-  const cleanup = () => {
+  const cleanup = (disarm = true) => {
     win.removeEventListener('mousemove', move)
     win.removeEventListener('mouseup', finish, true)
     win.removeEventListener('keydown', cancel, true)
-    view.dispatch(view.state.tr.setMeta(columnResizingPluginKey, { setDragging: null }))
+    win.removeEventListener('blur', abort)
+    win.removeEventListener('pointercancel', abort)
+    endDrags.delete(view)
+    if (disarm) clearBorderHover(view)
   }
   function move(moveEvent: MouseEvent) {
+    if (!view.editable || view.state.doc !== initialDoc) return abort()
     // the button came up outside the window
     if (moveEvent.buttons === 0) return finish(moveEvent)
     current = widthsAt(moveEvent.clientX)
     paint(current)
   }
   function finish(upEvent: MouseEvent) {
+    if (!view.editable || view.state.doc !== initialDoc) return abort()
     current = widthsAt(upEvent.clientX)
     cleanup()
     const changed = current.some((width, index) => Math.abs(width - start[index]) > 0.01)
     // the commit re-renders the table from the model (same grid as the preview)
-    if (!changed || !setTableGridAtCell(cellPos, current)(view.state, view.dispatch)) {
+    const dispatch = (tr: typeof view.state.tr) => {
+      if (leadingDrag && !alignedOpposite) {
+        const shift = start[0] - current[0]
+        if (attrs.tblFloatSource) {
+          const pageMargin =
+            attrs.tblFloatHorzAnchor === 'page'
+              ? Number.parseFloat(style.getPropertyValue('--doc-margin-left')) || 0
+              : 0
+          const left =
+            attrs.tblFloat === 'right' ? maxWidth - startRight - startCssWidth : startLeft
+          tr.setNodeAttribute(
+            tableStart - 1,
+            'tblFloatXTwips',
+            Math.round((left + pageMargin + (rtl ? 0 : shift)) * 15),
+          )
+            .setNodeAttribute(tableStart - 1, 'tblFloatXSpec', null)
+            .setNodeAttribute(tableStart - 1, 'tblFloatXEdited', true)
+        } else {
+          const indent = Math.round((startIndent + shift) * 15)
+          tr.setNodeAttribute(tableStart - 1, 'indentTwips', indent).setNodeAttribute(
+            tableStart - 1,
+            'authoredIndentTwips',
+            indent + (attrs.legacyIndentOffset ?? 0),
+          )
+          if (attrs.tblAlign === 'center' || attrs.tblAlign === 'right')
+            tr.setNodeAttribute(tableStart - 1, 'tblAlign', 'left')
+        }
+      }
+      view.dispatch(tr)
+    }
+    if (!changed || !setTableGridAtCell(cellPos, current)(view.state, dispatch)) {
       restorePreview(preview)
     } else {
       preview.commitPaper(view.nodeDOM(tableStart - 1))
@@ -242,6 +308,9 @@ function startDrag(
     if (keyEvent.key !== 'Escape') return
     keyEvent.preventDefault()
     keyEvent.stopPropagation()
+    abort()
+  }
+  function abort() {
     cleanup()
     restorePreview(preview)
   }
@@ -250,10 +319,16 @@ function startDrag(
   // re-targeting hover and keeps the handle widget) — and the table in place
   view.dispatch(
     view.state.tr.setMeta(columnResizingPluginKey, {
-      setDragging: { startX, startWidth: start[grid.col] },
+      setDragging: { startX, startWidth: start[Math.max(0, col)] },
     }),
   )
   paint(start)
+  endDrags.set(view, (destroying = false) => {
+    cleanup(!destroying)
+    restorePreview(preview)
+  })
+  win.addEventListener('blur', abort)
+  win.addEventListener('pointercancel', abort)
   win.addEventListener('mousemove', move)
   // Finish this already-constrained drag before the editor's fallback mouseup
   // can queue another resize for prosemirror-tables' native handler.
@@ -263,9 +338,23 @@ function startDrag(
   return true
 }
 
+const endDrags = new WeakMap<EditorView, (destroying?: boolean) => void>()
+
 export function tableColumnDrag(gridBorderPx: (table: PmNode) => number): Plugin {
   return new Plugin({
     key: tableColumnDragKey,
+    view(view) {
+      return {
+        update(_, prev) {
+          // A changed table markup remounts its NodeView. Restore only the original
+          // preview element, and cancel before an old cell position can be reused.
+          if (!view.editable || prev.doc !== view.state.doc) endDrags.get(view)?.()
+        },
+        destroy() {
+          endDrags.get(view)?.(true)
+        },
+      }
+    },
     props: {
       handleDOMEvents: {
         mousedown: (view, event) => startDrag(view, event, gridBorderPx),

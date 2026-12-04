@@ -131,9 +131,9 @@ function writeGridWidths(tr: Transaction, target: GridTarget, widths: number[]):
   // Attribute steps keep the table's range and its mixed-section placement
   // decoration intact until the next pagination pass.
   const pos = tableStart - 1
-  if (table.attrs.tblAutoFit !== 'fixed') {
-    tr.setNodeAttribute(pos, 'tblAutoFit', 'fixed').setNodeAttribute(pos, 'tblAutoFitEdited', true)
-  }
+  if (table.attrs.tblAutoFit !== 'fixed') tr.setNodeAttribute(pos, 'tblAutoFit', 'fixed')
+  // Even an already-fixed table needs its absolute w:tblW updated with its grid.
+  if (!table.attrs.tblAutoFitEdited) tr.setNodeAttribute(pos, 'tblAutoFitEdited', true)
   return tr
     .setNodeAttribute(pos, 'widthPx', total)
     .setNodeAttribute(pos, 'widthPct', null)

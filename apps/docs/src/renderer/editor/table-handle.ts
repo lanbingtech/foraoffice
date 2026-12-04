@@ -2,11 +2,12 @@ import { displayedCanvasScale } from '../canvas-scale'
 import { Extension } from '@tiptap/core'
 import { NodeSelection, Plugin, PluginKey, type Transaction } from '@tiptap/pm/state'
 import type { EditorView } from '@tiptap/pm/view'
+import { tableNodePos } from './table-border-hover'
 import { TableMap } from '@tiptap/pm/tables'
 import { t } from '../i18n/locale'
 import { paintPreview, restorePreview, scaleTableGrid, startPreview } from './table-column-drag'
 import { setTableGridAtCell, tableGridAtCell } from './table-sizing'
-import { previewRowHeights, rowChromePx } from './table-row-drag'
+import { previewRowHeights, rowChromePx, rowDragGeometry } from './table-row-drag'
 
 /**
  * Word-style table move handle: a small ⣿-cross button floating at the top-left
@@ -42,16 +43,7 @@ function tablePosFromTarget(view: EditorView, target: EventTarget | null): numbe
   const element = target instanceof Element ? target : null
   const table = element?.closest('table.doc-table')
   if (!(table instanceof HTMLElement) || !view.dom.contains(table)) return null
-  let found: number | null = null
-  view.state.doc.descendants((node, pos) => {
-    if (found !== null) return false
-    if (node.type.name === 'docTable' && view.nodeDOM(pos) === table) {
-      found = pos
-      return false
-    }
-    return true
-  })
-  return found
+  return tableNodePos(view, table, 'table')
 }
 
 const MOVE_SVG =
@@ -77,6 +69,7 @@ const MIN_ROW_PX = 4
 interface RowStart {
   pos: number
   cssHeight: number
+  extra: number
 }
 
 /** the table's model rows with their painted <tr> (paginated clones are not rows) */
@@ -89,8 +82,8 @@ function rowStarts(view: EditorView, tablePos: number): RowStart[] {
     const pos = tablePos + 1 + offset
     const tr = view.nodeDOM(pos)
     if (!(tr instanceof HTMLTableRowElement)) return
-    const cssHeight = tr.offsetHeight
-    if (cssHeight > 0) rows.push({ pos, cssHeight })
+    const { height, extra } = rowDragGeometry(tr)
+    if (height > 0) rows.push({ pos, cssHeight: height, extra })
   })
   return rows
 }
@@ -333,7 +326,7 @@ function tableHandlePlugin(): Plugin {
           if (rows.length) {
             previewRowHeights(
               view,
-              rows.map((row, index) => ({ pos: row.pos, heightPx: heights[index] })),
+              rows.map((row, index) => ({ pos: row.pos, heightPx: heights[index] + row.extra })),
             )
           }
           paintPreview(preview, widths, total * cssPerModel)
@@ -381,16 +374,13 @@ function tableHandlePlugin(): Plugin {
         // w:trHeight is a content floor under the cell margins and gridlines, so
         // the painted row is measured and the chrome taken back out (same undo step)
         const commitRowHeights = (tr: Transaction, rows: RowStart[], heights: number[] | null) => {
-          const twipsOf = (row: RowStart, cssHeight: number) => ({
-            ...view.state.doc.nodeAt(row.pos)!.attrs,
-            heightTwips: Math.round(Math.max(MIN_ROW_PX, cssHeight) * 15),
-            heightRule:
-              view.state.doc.nodeAt(row.pos)!.attrs.heightRule === 'exact' ? 'exact' : 'atLeast',
-          })
           if (heights) {
-            rows.forEach((row, index) =>
-              tr.setNodeMarkup(row.pos, undefined, twipsOf(row, heights[index])),
-            )
+            rows.forEach((row, index) => {
+              const rule = view.state.doc.nodeAt(row.pos)!.attrs.heightRule
+              const twips = Math.round(Math.max(MIN_ROW_PX, heights[index]) * 15)
+              tr.setNodeAttribute(row.pos, 'heightTwips', twips)
+              tr.setNodeAttribute(row.pos, 'heightRule', rule === 'exact' ? 'exact' : 'atLeast')
+            })
           }
           view.dispatch(tr)
           if (!heights) return
@@ -402,10 +392,8 @@ function tableHandlePlugin(): Plugin {
             const chrome = rowChromePx(painted, attrs.heightTwips)
             if (chrome <= 0.5) return
             fix ??= view.state.tr.setMeta('addToHistory', false)
-            fix.setNodeMarkup(row.pos, undefined, {
-              ...attrs,
-              heightTwips: Math.max(15, Math.round((heights[index] - chrome) * 15)),
-            })
+            const twips = Math.max(15, Math.round((heights[index] - chrome) * 15))
+            fix.setNodeAttribute(row.pos, 'heightTwips', twips)
           })
           if (fix) view.dispatch(fix)
         }
