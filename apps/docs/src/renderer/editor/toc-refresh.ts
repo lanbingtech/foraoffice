@@ -35,7 +35,7 @@ export function applyTocPageDisplays(
     (pos, right) => {
       const attrs = doc.nodeAt(pos)!.attrs
       if (attrs.fieldDisplay.right === right) return false
-      tr.setNodeMarkup(pos, undefined, { ...attrs, fieldDisplay: { ...attrs.fieldDisplay, right } })
+      tr.setNodeAttribute(pos, 'fieldDisplay', { ...attrs.fieldDisplay, right })
       return true
     },
     pageOfBookmark,

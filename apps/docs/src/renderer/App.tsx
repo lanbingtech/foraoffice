@@ -5278,6 +5278,7 @@ export function App({
       // update. Gated on dirtyRef — our pagination approximates Word's, so a
       // pristine open keeps the file's numbers. History-exempt: a field result
       // change is not an edit to undo.
+      let tocUpdate: Transaction | undefined
       if (editor && dirtyRef.current && slices.length > 0) {
         const nums = secList ? pageNumbers(slices, secList) : slices.map((_, n) => n + 1)
         const byEl = new Map(blocks.filter((b) => b.el).map((b) => [b.el as HTMLElement, b.top]))
@@ -5294,13 +5295,8 @@ export function App({
         })
         const tr = editor.state.tr
         const pageOfBookmark = tocBookmarkPages(doc?.parsed.blocks ?? [], { blocks, cuts })
-        if (applyTocPageDisplays(editor.state.doc, tr, headings, displays, pageOfBookmark)) {
-          tr.setMeta('addToHistory', false)
-          const before = editor.state.doc
-          editor.view.dispatch(tr)
-          // a field refresh is not a user edit: keep the AI freshness baseline
-          carryDocSeen(editor, before)
-        }
+        if (applyTocPageDisplays(editor.state.doc, tr, headings, displays, pageOfBookmark))
+          tocUpdate = tr
       }
       // M4 always-on pagination in the canvas: render page gaps before page-leading blocks
       // (print view only; gaps don't count as content — measureBlocks subtracts them, so
@@ -5969,12 +5965,6 @@ export function App({
               `[pagination] ${gaps.length + overlayCutAnchors.length} page gaps built for ${boundaries} boundaries`,
             )
           }
-          // DOM-only (contenteditable=false subtrees the save path never reads);
-          // a pristine open keeps the file's cached results like the refresh above
-          const tocLines = pm.querySelectorAll<HTMLElement>('.doc-toc-line[data-toc-anchor]')
-          if (tocLines.length > 0 && slices.length > 0) {
-            backfillTocAnchors(tocLines, parsed.blocks, { blocks, cuts }, dirtyRef.current)
-          }
         }
         tGapsBuild = performance.now() - tGaps0
         const tSet0 = performance.now()
@@ -6171,15 +6161,23 @@ export function App({
         setColumnLayout(editor.view, layoutSpecs, layoutBatch)
         stage('columnLayout')
         const tCommit0 = performance.now()
-        layoutBatch.commit()
+        layoutBatch.commit(tocUpdate)
+        if (tocUpdate) carryDocSeen(editor, tocUpdate.before)
+        // The commit may replace a TOC NodeView. Apply bookmark displays to
+        // the mounted field, keeping the file's cached result on pristine open.
+        if (viewMode === 'print' && !readMode && slices.length > 0) {
+          const lines = pm.querySelectorAll<HTMLElement>('.doc-toc-line[data-toc-anchor]')
+          if (lines.length)
+            backfillTocAnchors(lines, doc.parsed.blocks, { blocks, cuts }, dirtyRef.current)
+        }
         if (
           viewMode === 'print' &&
           !readMode &&
-          measuredDocument === editor.state.doc &&
+          (tocUpdate?.doc ?? measuredDocument) === editor.state.doc &&
           pageLayoutRef.current?.cuts === cuts
         ) {
           pageLayoutRef.current.pageStarts = {
-            document: measuredDocument,
+            document: editor.state.doc,
             positions: physicalPagePositions(slices, positionsByCut),
           }
         }

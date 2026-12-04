@@ -9,7 +9,8 @@ installers merely because the corresponding build commands exist.
 
 Resizing a row that continues on the next page excludes the paper margins
 from the saved row height. Editable row and column borders, including the
-left edge of a table, show where the next drag will apply.
+left edge of a table, show where the next drag will apply. Updating a table of
+contents keeps page breaks in place while its page numbers refresh.
 
 ## 0.1.4
 

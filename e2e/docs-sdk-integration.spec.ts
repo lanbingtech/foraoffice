@@ -10,6 +10,8 @@ import { dirname, extname, join, resolve, sep } from 'node:path'
 import JSZip from 'jszip'
 import { createRequire } from 'node:module'
 import { buildDocx } from '../packages/docx-engine/tests/helpers/build-docx'
+import { generateTocFieldXml } from '../packages/docx-engine/src/generate'
+import type { PageCut } from '../apps/docs/src/renderer/pagination-cuts'
 import type { PdfiumModule } from '../packages/pdf2docx/src'
 import type { DocsEditorHandle } from '../apps/docs/src/renderer/embedded'
 import type { DocsFileMenuAction } from '../apps/docs/src/renderer/sdk/file-menu'
@@ -301,6 +303,100 @@ test('resizing a centered cell preserves the paper and both running margins', as
     await release.dispose()
     await assertAligned()
     expect((await cell.boundingBox())!.width).toBeLessThan(rect.width - 32)
+  } finally {
+    await host?.close()
+    await new Promise<void>((done, reject) =>
+      server.close((error) => (error ? reject(error) : done())),
+    )
+  }
+})
+
+test('refreshing a page-leading TOC field keeps every paper band in the same layout pass', async () => {
+  const title = 'Chapter'
+  const entries = Array.from({ length: 30 }, () => ({ level: 1, text: title, pageNo: 99 }))
+  const bytes = await buildDocx({
+    sectPrXml:
+      '<w:sectPr><w:pgSz w:w="10800" w:h="6000"/><w:pgMar w:top="720" w:bottom="720" w:left="720" w:right="720"/></w:sectPr>',
+    bodyXml:
+      '<w:p><w:r><w:t>Edit here</w:t></w:r></w:p>' +
+      generateTocFieldXml(entries).join('') +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:pageBreakBefore/></w:pPr><w:r><w:t>${title}</w:t></w:r></w:p>`,
+  })
+  const { server, address } = await startSdkFixture()
+  let host: SdkTestHost | undefined
+  try {
+    host = await launchSdkTestHost()
+    const page = await host.newPage()
+    await page.goto(`http://127.0.0.1:${address.port}/?empty`)
+    await page.waitForFunction(() => (window as unknown as FixtureWindow).sdkReady)
+    expect(
+      await page.evaluate((data) => {
+        const w = window as unknown as FixtureWindow
+        w.fixture.saved = data
+        return w.editor.documents.open()
+      }, Array.from(bytes)),
+    ).toBe(true)
+    const pm = page.locator('.editor-scroll .ProseMirror[contenteditable=true]')
+    await expect(
+      pm.locator('.page-gap + .doc-toc-line, .page-gap + * .doc-toc-line').first(),
+    ).toBeAttached()
+    await pm.getByText('Edit here', { exact: true }).click()
+    await page.keyboard.press(process.platform === 'darwin' ? 'Alt+Meta+g' : 'Control+g')
+    const goTo = page.locator('.find-panel')
+    await goTo.locator('.find-goto-input').fill('2')
+    const monitor = await pm.evaluateHandle((root) => {
+      const w = window as Window & { __pageDebug: { pageCuts: PageCut[] } }
+      const samples: { planned: number; mounted: number; endsOnPaper: boolean }[] = []
+      let previous = w.__pageDebug
+      const observer = new MutationObserver(() => {
+        if (previous === w.__pageDebug || root.querySelector('.doc-toc-page')?.textContent === '99')
+          return
+        previous = w.__pageDebug
+        const cuts = previous.pageCuts
+        const gaps = Array.from(root.querySelectorAll('.page-gap:not(.page-gap-carry)'))
+        const last = gaps.at(-1)
+        const heading = root.lastElementChild
+        samples.push({
+          planned: cuts.length - 1,
+          mounted: gaps.length,
+          endsOnPaper:
+            cuts.slice(1).every((c) => c.gap?.flowTopPx !== undefined) &&
+            !!last &&
+            !!heading &&
+            heading.getBoundingClientRect().top >= last.getBoundingClientRect().bottom - 1,
+        })
+      })
+      observer.observe(root, { subtree: true, attributes: true, childList: true })
+      return {
+        finish: () => {
+          observer.disconnect()
+          return samples
+        },
+      }
+    })
+    await pm.getByText('Edit here', { exact: true }).click()
+    await page.keyboard.press('End')
+    await page.keyboard.press('Enter')
+    const firstPage = pm.locator('.doc-toc-page').first()
+    await expect(firstPage).not.toHaveText('99')
+    const samples = await monitor.evaluate((m) => m.finish())
+    expect(samples.length).toBeGreaterThan(0)
+    for (const pass of samples) {
+      expect(pass.mounted).toBe(pass.planned)
+      expect(pass.endsOnPaper).toBe(true)
+    }
+    await goTo.locator('.find-action-primary').click()
+    await expect(goTo.locator('.find-hint-miss')).toHaveCount(0)
+    await expect(pm.locator('.page-gap + .ProseMirror-selectednode')).toHaveCount(1)
+    const saved = await page.evaluate(async () => {
+      const w = window as unknown as FixtureWindow
+      if (!(await w.editor.documents.save())) throw Error('Save failed')
+      return w.fixture.saved
+    })
+    const archive = await JSZip.loadAsync(Uint8Array.from(saved))
+    const xml = await archive.file('word/document.xml')!.async('string')
+    expect(xml).not.toMatch(/<w:t[^>]*>99<\/w:t>/)
+    expect(xml).toContain(`>${await firstPage.textContent()}</w:t>`)
   } finally {
     await host?.close()
     await new Promise<void>((done, reject) =>

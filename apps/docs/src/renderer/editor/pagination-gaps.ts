@@ -49,9 +49,11 @@ export class LayoutBatch {
     this.after.push(fn)
   }
 
-  commit(): void {
-    if (this.metas.length > 0) {
-      let tr = this.view.state.tr.setMeta('addToHistory', false)
+  /** Cached field attributes can change the DOM nodes used to place gaps.
+   * Install those position-preserving updates together with the decorations. */
+  commit(fieldUpdate?: Transaction): void {
+    if (this.metas.length > 0 || fieldUpdate) {
+      let tr = (fieldUpdate ?? this.view.state.tr).setMeta('addToHistory', false)
       for (const [k, v] of this.metas) tr = tr.setMeta(k, v)
       this.view.dispatch(tr)
     }
