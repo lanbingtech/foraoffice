@@ -5431,25 +5431,22 @@ export function App({
             ? twipsToPx(canvasSet.pageWidth - canvasSet.marginLeft - canvasSet.marginRight)
             : 0
           // mirrored documents pin the strips too: even pages read the swapped margins
-          const mixedWidths =
+          const alignHfToBody =
             mixedPaper ||
             mirrorMargins ||
             (canvasSet != null &&
               (secList ?? []).some(
-                (s) =>
+                ({ settings: s }) =>
                   Math.abs(
-                    twipsToPx(
-                      s.settings.pageWidth - s.settings.marginLeft - s.settings.marginRight,
-                    ) - canvasContentWPx,
-                  ) > 0.5,
+                    twipsToPx(s.pageWidth - s.marginLeft - s.marginRight) - canvasContentWPx,
+                  ) > 0.5 || Math.abs(twipsToPx(s.marginLeft - canvasSet.marginLeft)) > 0.5,
               ))
-          // equal-width docs: strip centered, clamped to the canvas paper. Differing-width
-          // docs: strip gets its section's width and is aligned to the body blocks' left
-          // edge afterwards by measurement (alignGapHfStrips) — gap-box origins vary per
-          // gap kind, so no static left works here
-          const sizeGapHf = (el: HTMLElement, box: { contentWidth: number }) => {
-            if (mixedWidths) {
+          // Uniform sections keep the stylesheet's centered strip. Otherwise
+          // each strip carries its own page's body inset on the shared canvas.
+          const sizeGapHf = (el: HTMLElement, box: { contentWidth: number }, bodyLeft: number) => {
+            if (alignHfToBody) {
               el.style.width = `${box.contentWidth}px`
+              el.style.setProperty('--hf-ml', `${bodyLeft}px`)
               el.style.left = '0px'
               el.style.transform = 'none'
             } else {
@@ -5462,7 +5459,7 @@ export function App({
             box: { contentWidth: number },
             pageIdx: number,
           ) =>
-            mixedWidths
+            alignHfToBody
               ? twipsToPx(pageMargins(set, cuts[pageIdx].pageNo, mirrorMargins).left)
               : (canvasPaperW - Math.min(box.contentWidth, canvasPaperW)) / 2
           // paper x of a page's body left edge: its section's page offset plus the
@@ -5574,10 +5571,7 @@ export function App({
               })
               el.style.top = 'auto'
               el.style.bottom = `${GAP_BAND + metrics.marginTop + box.footerDist}px`
-              sizeGapHf(el, box)
-              // the footer belongs to the page ABOVE the gap: its own section's
-              // left margin, not the next section's (alignGapHfStrips)
-              el.style.setProperty('--hf-ml', `${bodyLeftOf(prevSec, k)}px`)
+              sizeGapHf(el, box, bodyLeftOf(prevSec, k))
               hfEls.push(el)
             }
             if (gapStripNeeded(gapHeader, edgeHeaderHf)) {
@@ -5608,8 +5602,7 @@ export function App({
               // the strip sits at w:headerDist even under a fixed top margin above it: Word lets
               // the body overprint the header there (probe 2026-10-30), as the first page draws it
               el.style.top = `calc(100% + ${box.headerDist - metrics.marginTop}px)`
-              sizeGapHf(el, box)
-              el.style.setProperty('--hf-ml', `${bodyLeftOf(nextSec, k + 1)}px`)
+              sizeGapHf(el, box, bodyLeftOf(nextSec, k + 1))
               hfEls.push(el)
             }
             // next page's floating header images (picture watermarks): behind-text,
@@ -5630,7 +5623,7 @@ export function App({
                     // Page / Odd & Even toggle can swap the variant behind identical
                     // text), or stale PAGE/NUMPAGES / strip insets / edit targets
                     // survive reuse
-                    hfKey: `${pageNoTextOf(k)}·${pageNoTextOf(k + 1)}·${visiblePages}·${sectionPages[k]}/${sectionPages[k + 1]}·${gapFooter.section}${gapFooter.variant[0]}·${gapHeader.section}${gapHeader.variant[0]}·${hfSig(gapFooter.value)}·${hfSig(gapHeader.value)}·f${floatSig(gapHeader.floats)}·g${mixedWidths ? 1 : 0}:${stripGeomSig(prevSec, k)}:${stripGeomSig(nextSec, k + 1)}`,
+                    hfKey: `${pageNoTextOf(k)}·${pageNoTextOf(k + 1)}·${visiblePages}·${sectionPages[k]}/${sectionPages[k + 1]}·${gapFooter.section}${gapFooter.variant[0]}·${gapHeader.section}${gapHeader.variant[0]}·${hfSig(gapFooter.value)}·${hfSig(gapHeader.value)}·f${floatSig(gapHeader.floats)}·g${alignHfToBody ? 1 : 0}:${stripGeomSig(prevSec, k)}:${stripGeomSig(nextSec, k + 1)}`,
                   }
                 : {}
             // previous page's footnotes: rendered into the top of the gap (page-bottom area), with the gap enlarged by the reserved height.

@@ -5,7 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildDocx } from '../../../packages/docx-engine/tests/helpers/build-docx'
 import { blocksToPmDoc, pmTableToModel, type PmNode } from '../src/renderer/editor/convert'
 import { setColumnLayout } from '../src/renderer/editor/column-layout'
-import { alignTableGapFills, setPageGaps } from '../src/renderer/editor/pagination-gaps'
+import {
+  alignGapHfStrips,
+  alignTableGapFills,
+  setPageGaps,
+} from '../src/renderer/editor/pagination-gaps'
 import { editorExtensions } from '../src/renderer/editor/extensions'
 import { setTableGridAtCell } from '../src/renderer/editor/table-sizing'
 import { dragColumnBorder, tableColumnDragKey } from '../src/renderer/editor/table-column-drag'
@@ -205,6 +209,62 @@ describe('Word-style column border drag in the editor', () => {
       expect([paper.style.left, paper.style.width]).toEqual(['-90px', '816px'])
     }
     expect(papers[0].style.top).toBe('70px')
+    editor.destroy()
+  })
+
+  it('positions fresh running headers, footnotes and watermarks as a table paper remounts', async () => {
+    const { editor, table } = await openTable()
+    const { view } = editor
+    const pos = view.posAtDOM(table.tBodies[0], 1)
+    const margins = { marginTop: 96, marginBottom: 96, marginLeft: 120, marginRight: 120 }
+    const strip = (bodyLeft?: number) => {
+      const el = document.createElement('div')
+      el.className = 'page-gap-hf'
+      if (bodyLeft !== undefined) {
+        el.style.left = '0px'
+        el.style.transform = 'none'
+        el.style.setProperty('--hf-ml', bodyLeft + 'px')
+      }
+      return el
+    }
+    let previous: HTMLElement | undefined
+    // Equal page widths use CSS centering, mirrored pages supply independent
+    // insets, and a portrait sheet within a wider canvas has its own origin.
+    for (const [mode, pageLeft] of [undefined, 0, 164].entries()) {
+      const footer = strip(mode ? 210 : undefined)
+      const header = strip(mode ? 284 : undefined)
+      const watermark = document.createElement('img')
+      watermark.dataset.paperX = '232'
+      watermark.style.transform = 'translateX(-50%)'
+      const notes = document.createElement('div')
+      notes.dataset.paperX = '190'
+      setPageGaps(view, [
+        {
+          pos,
+          kind: 'table',
+          cols: 3,
+          metrics: { ...margins, pageLeft, pageWidth: pageLeft === undefined ? undefined : 794 },
+          notes,
+          hfEls: [footer, header, watermark],
+          hfKey: String(mode),
+        },
+      ])
+      expect(footer.isConnected).toBe(true)
+      if (previous) expect(previous.isConnected).toBe(false)
+      previous = footer
+      const x = pageLeft ?? 0
+      const expected = [
+        mode ? 210 - x + 'px' : '',
+        mode ? 284 - x + 'px' : '',
+        232 - x + 'px',
+        190 - x + 'px',
+      ]
+      const positions = () => [footer, header, watermark, notes].map((el) => el.style.left)
+      expect(positions()).toEqual(expected)
+      alignGapHfStrips(view.dom, 96, 1)
+      expect(positions()).toEqual(expected)
+      expect(watermark.style.transform).toBe('translateX(-50%)')
+    }
     editor.destroy()
   })
 

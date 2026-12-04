@@ -874,13 +874,19 @@ export function setPageGaps(
         ? el
         : el.querySelector<HTMLElement>('.page-gap-paper')
       if (paper) {
+        if (notes) paper.appendChild(notes)
+        for (const hf of hfEls ?? []) paper.appendChild(hf)
         if (as === 'cell' || as === 'table') {
           paper.dataset.tableGap = String(slot)
           const cached = tablePaperBoxes.get(view.dom)?.[slot]
           if (cached) Object.assign(paper.style, cached)
+          // All direct children share this page's origin. Place even fresh
+          // strips, watermarks and notes before PM mounts a replacement widget.
+          for (const child of Array.from(paper.children) as HTMLElement[]) {
+            const x = child.dataset.paperX ?? child.style.getPropertyValue('--hf-ml')
+            if (x) child.style.left = parseFloat(x) - (metrics.pageLeft ?? 0) + 'px'
+          }
         }
-        if (notes) paper.appendChild(notes)
-        for (const hf of hfEls ?? []) paper.appendChild(hf)
       }
       return el
     }
@@ -2246,15 +2252,17 @@ export function alignTableGapFills(pm: HTMLElement, factor: number, scope = pm):
 
 /**
  * Differing-width documents: gap header/footer strips live inside gap boxes whose
- * origin shifts with the next section's margins (and, for in-table gaps, with the
- * spanning cell's grid position), so no static left fits every gap kind. Align
- * each strip to the body blocks' left edge by measurement (idempotent; runs after
+ * origin shifts with the next section's margins. Table gaps position their
+ * direct children on their own paper as they mount. Align the remaining
+ * strips to the body blocks' left edge by measurement (idempotent; runs after
  * setPageGaps while the widgets' rects are final).
  */
 export function alignGapHfStrips(pm: HTMLElement, bodyLeftPx: number, factor: number): void {
   const pmLeft = pm.getBoundingClientRect().left
   const canvasTarget = pmLeft + bodyLeftPx * factor
-  const strips = Array.from(pm.querySelectorAll<HTMLElement>('.page-gap-hf'))
+  const strips = Array.from(
+    pm.querySelectorAll<HTMLElement>('.page-gap-hf:not([data-table-gap] > *)'),
+  )
   // widget DOM reused from an equal-width era still carries the stylesheet
   // centering (left:50% + translateX(-50%)): pin every strip before measuring,
   // or the increment is applied against the wrong base. Pins, then one round
@@ -2282,7 +2290,9 @@ export function alignGapHfStrips(pm: HTMLElement, bodyLeftPx: number, factor: nu
   })
   // floating header images and footnote areas carry their paper x; an image's own
   // rect includes the anchor translate, so re-anchor from the positioned host's origin
-  const anchored = Array.from(pm.querySelectorAll<HTMLElement>('.page-gap [data-paper-x]'))
+  const anchored = Array.from(
+    pm.querySelectorAll<HTMLElement>('.page-gap [data-paper-x]:not([data-table-gap] > *)'),
+  )
   const hostLefts = anchored.map((el) => el.offsetParent?.getBoundingClientRect().left)
   anchored.forEach((el, i) => {
     const hostLeft = hostLefts[i]

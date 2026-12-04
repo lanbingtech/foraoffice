@@ -206,12 +206,15 @@ async function startSdkFixture() {
 
 test('resizing a centered cell preserves the paper and both running margins', async () => {
   const paragraph = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`
+  // The narrower section has its own paper origin and running margins.
+  const cover =
+    '<w:p><w:pPr><w:sectPr><w:pgSz w:w="15840" w:h="8640"/><w:pgMar w:top="1008" w:bottom="1008" w:left="1008" w:right="1008"/></w:sectPr></w:pPr><w:r><w:t>Cover</w:t></w:r></w:p>'
   const bytes = await buildDocx({
     headerXml: paragraph('Running header'),
     footerXml: paragraph('Running footer'),
     sectPrXml:
       '<w:sectPr><w:pgSz w:w="11520" w:h="8640"/><w:pgMar w:top="1008" w:bottom="1008" w:left="1008" w:right="1008" w:header="480" w:footer="480"/></w:sectPr>',
-    bodyXml: `<w:tbl><w:tblPr><w:tblW w:type="dxa" w:w="4896"/><w:jc w:val="center"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="4896"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:type="dxa" w:w="4896"/></w:tcPr>${Array.from({ length: 38 }, (_, i) => paragraph('Measured line ' + i)).join('')}</w:tc></w:tr></w:tbl>`,
+    bodyXml: `${cover}<w:tbl><w:tblPr><w:tblW w:type="dxa" w:w="4896"/><w:jc w:val="center"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="4896"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:type="dxa" w:w="4896"/></w:tcPr>${Array.from({ length: 38 }, (_, i) => paragraph('Measured line ' + i)).join('')}</w:tc></w:tr></w:tbl>`,
   })
   const { server, address } = await startSdkFixture()
   let host: SdkTestHost | undefined
@@ -247,7 +250,9 @@ test('resizing a centered cell preserves the paper and both running margins', as
           ),
         ]
       })
+    await expect(page.locator('.page-wrap.paper-mixed')).toBeVisible()
     const before = await geometry()
+    expect(before[2] - before[0]).toBeGreaterThan(30)
     const assertAligned = async () => {
       const now = await geometry()
       for (const [i, x] of now.entries()) expect(Math.abs(x - before[i])).toBeLessThan(1)
@@ -259,7 +264,41 @@ test('resizing a centered cell preserves the paper and both running margins', as
     await page.mouse.down()
     await page.mouse.move(x - 48, y, { steps: 4 })
     await assertAligned()
+    // Also check frames after the table node is recreated on mouseup. A
+    // later pagination pass can otherwise hide an initially misplaced strip.
+    const release = await cell.evaluateHandle((td, expected) => {
+      const pm = td.closest('.ProseMirror')!
+      const error = new Promise<number>((done) => {
+        window.addEventListener(
+          'mouseup',
+          () => {
+            let worst = 0
+            let frames = 0
+            const sample = () => {
+              const strips = pm
+                .querySelector('table.doc-table .page-gap-paper')
+                ?.querySelectorAll('.page-gap-hf')
+              if (strips?.length !== expected.length) return done(Infinity)
+              const pageLeft = pm.getBoundingClientRect().left
+              for (const [i, strip] of Array.from(strips).entries()) {
+                worst = Math.max(
+                  worst,
+                  Math.abs(strip.getBoundingClientRect().left - pageLeft - expected[i]),
+                )
+              }
+              if (++frames === 12) done(worst)
+              else requestAnimationFrame(sample)
+            }
+            requestAnimationFrame(sample)
+          },
+          { once: true, capture: true },
+        )
+      })
+      return { error }
+    }, before.slice(2))
     await page.mouse.up()
+    expect(await release.evaluate((result) => result.error)).toBeLessThan(1)
+    await release.dispose()
     await assertAligned()
     expect((await cell.boundingBox())!.width).toBeLessThan(rect.width - 32)
   } finally {
