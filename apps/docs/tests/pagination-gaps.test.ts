@@ -1118,7 +1118,7 @@ describe('page-break-lead margin drop', () => {
   )
   it('preserves declared space-before in natural measurement and HTML export', () => {
     expect(css).toMatch(
-      /\.page-break-lead:not\(\.measuring-natural \*, \.exporting-html \*\)\s*\{\s*margin-top: 0 !important;/,
+      /\.page-break-lead:not\(\.measuring-natural, \.measuring-natural \*, \.exporting-html \*\)\s*\{\s*margin-top: 0 !important;/,
     )
     expect(css).not.toMatch(/\n\.page-break-lead\s*\{/)
   })

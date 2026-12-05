@@ -1,4 +1,4 @@
-import type { SplitRowBand } from './split-row-bands'
+import { clearSplitRowAlignment, type SplitRowBand } from './split-row-bands'
 import { tableRowDragKey } from './table-row-drag'
 import { AttrStep } from '@tiptap/pm/transform'
 import { Extension } from '@tiptap/core'
@@ -6,7 +6,7 @@ import { Plugin, PluginKey, type EditorState, type Transaction } from '@tiptap/p
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import type { EditorView } from '@tiptap/pm/view'
 import type { LineAnchor } from '../pagination'
-import type { RowFillPatch } from '../pagination-types'
+import type { BlockBox, RowFillPatch } from '../pagination-types'
 import { rangeSlot } from '../dom-range'
 import { additiveParagraphSpacing, autoLineMultOf } from '../line-metrics'
 import type { PlanOf } from '../pagination-plan'
@@ -75,6 +75,7 @@ export const PaginationGapsExtension = Extension.create({
     return [
       new Plugin<DecorationSet>({
         key,
+        view: (view) => ({ destroy: () => clearSplitRowAlignment(view) }),
         state: {
           init: () => DecorationSet.empty,
           apply(tr, set) {
@@ -263,6 +264,28 @@ export function rowFillsSig(fills: readonly RowFillPatch[]): string {
 export function rowFillSignature(fill: Omit<RowFillPatch, 'blockTop'>): string {
   const { height, extra } = rowFillGeometry(fill.targetPx, fill.extraPx, fill.outsideRowPx)
   return `${fill.row}:${height}:${rowLayoutPx(extra)}`
+}
+
+/** A height decoration outside the edited table invalidates its cached
+ * downstream geometry. Compare owning elements, since their Y positions
+ * normally move when a preceding table grows or shrinks. */
+export function sameOtherTableFills(
+  table: HTMLTableElement,
+  before: { blocks: BlockBox[]; fills: RowFillPatch[] },
+  after: { blocks: BlockBox[]; fills: RowFillPatch[] },
+): boolean {
+  const other = ({ blocks, fills }: typeof before) => {
+    const byTop = new Map(blocks.filter((b) => b.tableRows && b.el).map((b) => [b.top, b.el]))
+    return fills.flatMap((f) => {
+      const el = byTop.get(f.blockTop)
+      return el === table ? [] : [{ el, key: rowFillSignature(f) }]
+    })
+  }
+  const a = other(before)
+  const b = other(after)
+  return (
+    a.length === b.length && a.every((f, i) => !!f.el && f.el === b[i].el && f.key === b[i].key)
+  )
 }
 
 export interface RowFillTarget extends Omit<RowFillPatch, 'blockTop' | 'row'> {
@@ -762,9 +785,6 @@ export type PageGapSpec = {
   /** mixed-column page above: pull the gap (and everything below) up over the
    *  vacated stacked-column space (negative margin-top, neutralized while measuring) */
   pullUp?: number
-  /** slice boundary (gapless flow px) this gap opens: part of the widget key,
-   *  so a reused widget never keeps a stale boundary */
-  boundaryY?: number
   /** index of the page this gap opens (gap ledger, applyGapLedger) */
   page?: number
   /** rendered height of the repeated header clones below a table gap */
@@ -879,9 +899,27 @@ export function setPageGaps(
       kind = gap.kind ?? 'inline'
     }
     if (gap.page !== undefined) pageStarts.set(gap.page, pos)
-    // boundaryY in the key: a reused widget must not keep a stale boundary
-    // (cols too: a table-structure edit must rebuild the spanning cell)
-    const mKey = `${gap.splitBand?.rowOffset ?? ''},${metrics.marginTop},${metrics.marginBottom},${metrics.bodyMarginBottom ?? -1},${metrics.marginLeft},${metrics.marginRight},${Math.round(gap.pullUp ?? 0)},${Math.round(gap.boundaryY ?? -1)},${gap.cols ?? 0},${metrics.pageLeft ?? ''},${metrics.pageWidth ?? ''},${metrics.sectionMarginLeft},${metrics.sectionMarginRight},${metrics.cropSides ? Object.values(metrics.cropSides).join(',') : ''}`
+    // Only geometry painted by the widget belongs in its key. Moving a table
+    // above this page changes its flow coordinate without changing its paper.
+    const mKey = [
+      gap.splitBand?.rowOffset,
+      metrics.marginTop,
+      metrics.marginBottom,
+      metrics.bodyMarginBottom,
+      metrics.bodyPad?.toFixed(1),
+      metrics.bodyHeight?.toFixed(1),
+      metrics.marginLeft,
+      metrics.marginRight,
+      gap.pullUp,
+      gap.cols,
+      metrics.pageLeft,
+      metrics.pageWidth,
+      metrics.sectionMarginLeft,
+      metrics.sectionMarginRight,
+      metrics.cropSides?.previousLeft,
+      metrics.cropSides?.previousRight,
+      metrics.cropSides?.nextRight,
+    ].join(',')
     const slot = ordinal
     const build = (as: GapKind) => {
       const el = makeGapEl(metrics, as, gap.cols, gap.splitBand?.rowOffset)
@@ -2278,8 +2316,6 @@ export function alignTableGapFills(pm: HTMLElement, factor: number, scope = pm):
  * setPageGaps while the widgets' rects are final).
  */
 export function alignGapHfStrips(pm: HTMLElement, bodyLeftPx: number, factor: number): void {
-  const pmLeft = pm.getBoundingClientRect().left
-  const canvasTarget = pmLeft + bodyLeftPx * factor
   const strips = Array.from(
     pm.querySelectorAll<HTMLElement>('.page-gap-hf:not([data-table-gap] > *)'),
   )
@@ -2292,7 +2328,15 @@ export function alignGapHfStrips(pm: HTMLElement, bodyLeftPx: number, factor: nu
     if (el.style.transform !== 'none') el.style.transform = 'none'
     if (!el.style.left) el.style.left = '0px'
   }
+  const pmLeft = pm.getBoundingClientRect().left
+  const canvasTarget = pmLeft + bodyLeftPx * factor
   const stripLefts = strips.map((el) => el.getBoundingClientRect().left)
+  // Floating images and footnotes are positioned from their host, independently
+  // of the strips' left offsets. Read both sets before updating either one.
+  const anchored = Array.from(
+    pm.querySelectorAll<HTMLElement>('.page-gap [data-paper-x]:not([data-table-gap] > *)'),
+  )
+  const hostLefts = anchored.map((el) => el.offsetParent?.getBoundingClientRect().left)
   strips.forEach((el, i) => {
     // prefer the strip's own section inset (--hf-ml: the footer above a section
     // break belongs to the PREVIOUS section, the header below it to the next one),
@@ -2310,10 +2354,6 @@ export function alignGapHfStrips(pm: HTMLElement, bodyLeftPx: number, factor: nu
   })
   // floating header images and footnote areas carry their paper x; an image's own
   // rect includes the anchor translate, so re-anchor from the positioned host's origin
-  const anchored = Array.from(
-    pm.querySelectorAll<HTMLElement>('.page-gap [data-paper-x]:not([data-table-gap] > *)'),
-  )
-  const hostLefts = anchored.map((el) => el.offsetParent?.getBoundingClientRect().left)
   anchored.forEach((el, i) => {
     const hostLeft = hostLefts[i]
     if (hostLeft === undefined) return

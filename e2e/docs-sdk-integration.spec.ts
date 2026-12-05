@@ -311,6 +311,147 @@ test('resizing a centered cell preserves the paper and both running margins', as
   }
 })
 
+test('column resizing reflows merged text while the cross-page gutter and running margins stay on paper', async () => {
+  const p = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`
+  const cell = (body: string, merge = '') =>
+    `<w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/>${merge}</w:tcPr>${body}</w:tc>`
+  const lines = Array.from({ length: 20 }, (_, i) => p('Continued line ' + i)).join('')
+  // The wide cover gives the narrower table section an independent physical sheet per page.
+  const cover =
+    '<w:p><w:pPr><w:sectPr><w:pgSz w:w="14400" w:h="7200"/></w:sectPr></w:pPr><w:r><w:t>Cover</w:t></w:r></w:p>'
+  const bytes = await buildDocx({
+    headerXml: p('Running header'),
+    footerXml: p('Running footer'),
+    sectPrXml:
+      '<w:sectPr><w:pgSz w:w="9000" w:h="7200"/><w:pgMar w:top="900" w:bottom="900" w:left="900" w:right="900" w:header="400" w:footer="400"/></w:sectPr>',
+    bodyXml:
+      cover +
+      '<w:tbl><w:tblPr><w:tblW w:w="6400" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="3200"/><w:gridCol w:w="3200"/></w:tblGrid>' +
+      `<w:tr>${cell(p('Wrapped words '.repeat(12)), '<w:vMerge w:val="restart"/>')}${cell(p('First'))}</w:tr>` +
+      `<w:tr>${cell('<w:p/>', '<w:vMerge/>')}${cell(p('Second'))}</w:tr>` +
+      `<w:tr>${cell(lines)}${cell(lines)}</w:tr></w:tbl>`,
+  })
+  const { server, address } = await startSdkFixture()
+  let host: SdkTestHost | undefined
+  try {
+    host = await launchSdkTestHost()
+    const page = await host.newPage({ viewport: { width: 1280, height: 900 } })
+    await page.goto(`http://127.0.0.1:${address.port}/?empty`)
+    await page.waitForFunction(() => (window as unknown as FixtureWindow).sdkReady)
+    expect(
+      await page.evaluate((data) => {
+        const { editor, fixture } = window as unknown as FixtureWindow
+        fixture.saved = data
+        return editor.documents.open()
+      }, Array.from(bytes)),
+    ).toBe(true)
+    const table = page.locator('.ProseMirror[contenteditable=true] table.doc-table')
+    const merged = table.locator('td[rowspan="2"]')
+    const header = table.locator('.page-gap-split-row [data-hf-kind="header"]').first()
+    await header.waitFor()
+    const sheetIndex = Number(await header.getAttribute('data-hf-page-idx'))
+    const runningHeader = page.locator(
+      `.ProseMirror .page-gap-hf[data-hf-kind="header"][data-hf-page-idx="${sheetIndex}"]`,
+    )
+    await page.evaluate(() => document.fonts.ready)
+    await merged.evaluate((cell) => cell.scrollIntoView({ block: 'center' }))
+    const geometry = () =>
+      runningHeader.evaluate((h, index) => {
+        const sheets = h.closest('.page-wrap')!.querySelectorAll('.page-sheet')
+        const next = sheets[index].getBoundingClientRect()
+        const prev = sheets[index - 1].getBoundingClientRect()
+        const band = h.closest('.page-gap-paper')!
+        const footer = band.querySelector('[data-hf-kind="footer"]')!
+        const scroll = h.closest('.editor-scroll')!.scrollTop
+        const paper = band.getBoundingClientRect()
+        // A stationary painted band can still cover the old line break. Read
+        // actual text ranges in both cells of the row that spans the seam.
+        const fragments = Array.from(band.closest('tr')!.cells, (td) => {
+          const lines = Array.from(td.querySelectorAll(':scope > p'), (p) => {
+            const range = document.createRange()
+            range.selectNodeContents(p)
+            return range.getBoundingClientRect()
+          })
+          return {
+            above: lines.filter((line) => line.bottom <= paper.top + 1).length,
+            below: lines.filter((line) => line.top >= paper.bottom - 1).length,
+          }
+        })
+        return {
+          fragments,
+          sheet: next.top + scroll,
+          gap: paper.top - prev.bottom,
+          footer: footer.getBoundingClientRect().bottom - prev.bottom,
+          header: h.getBoundingClientRect().top - next.top,
+        }
+      }, sheetIndex)
+    const measureCell = () =>
+      merged.evaluate((td) => {
+        const rect = td.getBoundingClientRect()
+        return {
+          x: rect.right - 1,
+          y: rect.top + 9,
+          width: rect.width,
+          textHeight: td.querySelector('p')!.getBoundingClientRect().height,
+        }
+      })
+    const cell = await measureCell()
+    // The fixture specifies a 900-twip body margin and 400-twip running
+    // margins at 100% zoom. Check the physical placement before pinning it.
+    await expect.poll(geometry).toMatchObject({
+      gap: expect.closeTo(-900 / 15, 0),
+      header: expect.closeTo(400 / 15, 0),
+      footer: expect.closeTo(-400 / 15, 0),
+    })
+    const before = await geometry()
+    const aligned = async () => {
+      const now = await geometry()
+      for (const key of ['sheet', 'gap', 'footer', 'header'] as const)
+        expect(Math.abs(now[key] - before[key]), key).toBeLessThan(2)
+      expect(now.fragments).toHaveLength(2)
+      for (const { above, below } of now.fragments) {
+        expect(above).toBeGreaterThan(0)
+        expect(below).toBeGreaterThan(0)
+        expect(above + below, 'all lines clear the paper band').toBe(20)
+      }
+      return now.fragments[0].above
+    }
+    for (const cancel of [true, false]) {
+      const { x, y } = await measureCell()
+      await page.mouse.move(x - 9, y)
+      await page.mouse.move(x, y)
+      await page.mouse.down()
+      await page.mouse.move(x - 60, y, { steps: 4 })
+      const resized = await measureCell()
+      expect(resized.width).toBeLessThan(cell.width - 50)
+      expect(resized.textHeight).toBeGreaterThan(cell.textHeight + 10)
+      expect(await aligned()).toBeLessThan(before.fragments[0].above)
+      if (cancel) await page.keyboard.press('Escape')
+      await page.mouse.up()
+      await aligned()
+      if (!cancel) {
+        expect((await measureCell()).width).toBeCloseTo(resized.width, 0)
+        await merged.locator('p').click()
+        await page.keyboard.press('ControlOrMeta+z')
+      }
+      await expect
+        .poll(async () => Math.abs((await measureCell()).width - cell.width))
+        .toBeLessThan(1)
+      await expect(aligned).toPass({ timeout: 5_000 })
+      if (!cancel) {
+        await page.keyboard.press('ControlOrMeta+Shift+z')
+        await expect.poll(async () => (await measureCell()).width).toBeCloseTo(resized.width, 0)
+        await expect(aligned).toPass({ timeout: 5_000 })
+      }
+    }
+  } finally {
+    await host?.close()
+    await new Promise<void>((done, reject) =>
+      server.close((error) => (error ? reject(error) : done())),
+    )
+  }
+})
+
 test('refreshing a page-leading TOC field keeps every paper band in the same layout pass', async () => {
   const title = 'Chapter'
   const entries = Array.from({ length: 30 }, () => ({ level: 1, text: title, pageNo: 99 }))

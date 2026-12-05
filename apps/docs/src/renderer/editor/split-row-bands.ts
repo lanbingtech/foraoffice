@@ -1,4 +1,4 @@
-﻿import { Decoration, type EditorView } from '@tiptap/pm/view'
+import { Decoration, type EditorView } from '@tiptap/pm/view'
 import {
   fragmentTargetOffset,
   lineRectAnchor,
@@ -18,7 +18,7 @@ export interface SplitRowBand {
   rowOffset: number
   rowHeight: number
   naturalHeight: number
-  anchors?: { pos: number; slot: number; top: number }[]
+  anchors?: { pos: number; top: number }[]
   fragments?: readonly [RowSplitRule[], RowSplitRule[]]
 }
 
@@ -153,7 +153,6 @@ export function splitRowDecorations(
       bands.find((band) => band.row === row)!.rowHeight + extra,
     )
   }
-  let slot = 0
   for (const [cell, cuts] of cells) {
     const start = before(view, cell)
     const model = view.state.doc.nodeAt(start)!
@@ -163,7 +162,6 @@ export function splitRowDecorations(
       first instanceof HTMLElement
         ? {
             pos: start + 1,
-            slot: slot++,
             top: (first.getBoundingClientRect().top - band.top) / zoom,
           }
         : undefined
@@ -183,7 +181,7 @@ export function splitRowDecorations(
           0,
         ),
       false,
-      ref ? `--page-split-align:var(--page-split-anchor-${ref.slot},0px)` : '',
+      ref ? `--page-split-align:var(--page-split-anchor-${ref.pos},0px)` : '',
     )
     const locate = splitCellLineShift(
       cuts.map((cut) =>
@@ -224,18 +222,50 @@ export function splitRowDecorations(
   return out
 }
 
+const alignmentSheets = new WeakMap<EditorView, HTMLStyleElement>()
+let nextAlignmentScope = 0
+
+// PM can replace the real cells on any update. Keep their offsets in a rule
+// that matches the replacements, without making the document inherit them.
+function cellAlignmentStyle(view: EditorView): CSSStyleDeclaration {
+  let sheet = alignmentSheets.get(view)
+  if (!sheet) {
+    const scope = String(++nextAlignmentScope)
+    view.dom.dataset.splitAlignment = scope
+    sheet = view.dom.ownerDocument.createElement('style')
+    sheet.textContent = `[data-split-alignment="${scope}"] .page-split-cell {}`
+    const root = view.root
+    const host = 'head' in root ? root.head : root
+    host.appendChild(sheet)
+    alignmentSheets.set(view, sheet)
+  }
+  return (sheet.sheet!.cssRules[0] as CSSStyleRule).style
+}
+
+export function clearSplitRowAlignment(view: EditorView): void {
+  const sheet = alignmentSheets.get(view)
+  if (!sheet) return
+  sheet.remove()
+  alignmentSheets.delete(view)
+  delete view.dom.dataset.splitAlignment
+}
+
 /** Row fills and column widths are committed together. A centered spanning
  * cell can settle at a different offset after that commit. Pin its source
  * content to the measured line coordinates of the finished page boundary. */
 export function alignSplitRowContent(view: EditorView, bands: SplitRowBand[], zoom: number) {
-  const root = view.dom
+  if (!bands.some((band) => band.anchors?.length)) {
+    clearSplitRowAlignment(view)
+    return
+  }
+  const style = cellAlignmentStyle(view)
   const offsets = bands.flatMap((band) => {
     const rowTop = band.row.getBoundingClientRect().top
-    return (band.anchors ?? []).flatMap(({ pos, slot, top }) => {
+    return (band.anchors ?? []).flatMap(({ pos, top }) => {
       const el = view.nodeDOM(pos)
       if (!(el instanceof HTMLElement)) return []
-      const name = '--page-split-anchor-' + slot
-      const previous = parseFloat(root.style.getPropertyValue(name)) || 0
+      const name = '--page-split-anchor-' + pos
+      const previous = parseFloat(style.getPropertyValue(name)) || 0
       const move = parseFloat(el.style.getPropertyValue('--page-split-move')) || 0
       const actual = (el.getBoundingClientRect().top - rowTop) / zoom
       return [{ name, px: Math.round((band.rowOffset + top - actual + previous + move) * 64) / 64 }]
@@ -243,6 +273,10 @@ export function alignSplitRowContent(view: EditorView, bands: SplitRowBand[], zo
   })
   for (const { name, px } of offsets) {
     const value = px + 'px'
-    if (root.style.getPropertyValue(name) !== value) root.style.setProperty(name, value)
+    if (style.getPropertyValue(name) !== value) style.setProperty(name, value)
   }
+  // A document edit can move every cell position below it. Once a full pass
+  // has rebuilt the decorations, those old positions no longer have readers.
+  const current = new Set(offsets.map(({ name }) => name))
+  for (const name of Array.from(style)) if (!current.has(name)) style.removeProperty(name)
 }

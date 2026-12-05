@@ -5,6 +5,7 @@ import { columnResizingPluginKey } from '@tiptap/pm/tables'
 import { clearBorderHover, leadingCellAt } from './table-border-hover'
 import { displayedCanvasScale } from '../canvas-scale'
 import { alignTableGapFills } from './pagination-gaps'
+import { watchTableGrid } from './table-grid-pagination'
 import { MIN_TABLE_COLUMN_PX, setTableGridAtCell, tableGridAtCell } from './table-sizing'
 
 export const tableColumnDragKey = new PluginKey('docTableColumnDrag')
@@ -66,83 +67,117 @@ function tableDomAt(view: EditorView, tableStart: number): HTMLTableElement | nu
   return dom as HTMLTableElement | null
 }
 
-export interface Preview {
-  table: HTMLTableElement
-  colgroup: HTMLElement
-  /** inline styles to put back when the drag ends without a commit */
-  tableStyle: string | null
-  colStyles: (string | null)[]
-  createdCols: HTMLElement[]
-  alignPaper: (width: number) => void
-  commitPaper: (table: Node | null | undefined) => void
+/** Layout can replace a table NodeView without changing the document. The
+ * gesture owns the preview grid and reapplies it to the current NodeView. */
+const mountedPreviews = new WeakMap<EditorView, () => void>()
+
+function bindGrid(table: HTMLTableElement, count: number) {
+  const colgroup = table.firstElementChild
+  if (!(colgroup instanceof HTMLTableColElement) || colgroup.tagName !== 'COLGROUP') return
+  const originalColumns = Array.from(colgroup.children, (col) => col.getAttribute('style'))
+  const originalStyle = table.getAttribute('style')
+  for (let i = originalColumns.length; i < count; i++) {
+    colgroup.appendChild(table.ownerDocument.createElement('col'))
+  }
+  return { table, colgroup, originalColumns, originalStyle }
 }
 
-export function startPreview(table: HTMLTableElement, columns: number): Preview | null {
-  const colgroup = table.firstElementChild as HTMLElement | null
-  if (!colgroup || colgroup.tagName !== 'COLGROUP') return null
-  const createdCols: HTMLElement[] = []
-  while (colgroup.children.length < columns) {
-    const col = document.createElement('col')
-    colgroup.appendChild(col)
-    createdCols.push(col)
-  }
-  const cols = Array.from(colgroup.children) as HTMLElement[]
-  const hasPaper = !!table.querySelector('.page-gap')
-  const pm = table.closest<HTMLElement>('.ProseMirror')
-  const scale = hasPaper ? displayedCanvasScale(table.closest('.doc-zoom')) : 1
-  const startLeft = hasPaper ? table.getBoundingClientRect().left : 0
-  let lastWidth: number | undefined
-  return {
-    table,
-    colgroup,
-    tableStyle: table.getAttribute('style'),
-    colStyles: cols.map((col) => col.getAttribute('style')),
-    createdCols,
-    // Inner borders keep the table span fixed. Only a changing outer edge
-    // can move the origin of all its rows, by the same amount.
-    alignPaper: (width) => {
-      if (!hasPaper || (lastWidth !== undefined && Math.abs(width - lastWidth) < 0.01)) return
-      lastWidth = width
-      const dx = (startLeft - table.getBoundingClientRect().left) / scale
-      table.style.setProperty('--table-gap-dx', dx + 'px')
-    },
-    commitPaper: (committed) => {
-      if (hasPaper && pm && committed instanceof HTMLTableElement) {
-        committed.style.removeProperty('--table-gap-dx')
-        alignTableGapFills(pm, scale, committed)
+export function startPreview(
+  view: EditorView,
+  pos: number,
+  table: HTMLTableElement,
+  count: number,
+) {
+  const initial = bindGrid(table, count)
+  if (!initial) return
+  let binding = initial
+  const document = view.state.doc
+  const layout = watchTableGrid(table)
+  let grid:
+    | {
+        widths: number[]
+        width: number
+        margin?: { side: 'marginLeft' | 'marginRight'; px: number }
       }
+    | undefined
+  let lastWidth: number | undefined
+
+  function writeGrid() {
+    if (!grid) return
+    const { widths, width, margin } = grid
+    const { style } = binding.table
+    if (margin) style[margin.side] = margin.px + 'px'
+    style.width = width + 'px'
+    style.maxWidth = 'none'
+    style.tableLayout = 'fixed'
+    const total = widths.reduce((sum, w) => sum + w, 0)
+    widths.forEach((w, index) => {
+      const col = binding.colgroup.children[index] as HTMLTableColElement
+      col.style.width = ((w / total) * 100).toFixed(4) + '%'
+    })
+  }
+  function align(current: HTMLTableElement) {
+    if (view.dom.contains(current)) {
+      alignTableGapFills(view.dom, displayedCanvasScale(current.closest('.doc-zoom')), current)
+    }
+  }
+  function rebind() {
+    if (view.state.doc !== document) return
+    const current = view.nodeDOM(pos)
+    if (!(current instanceof HTMLTableElement) || current === binding.table) return
+    const next = bindGrid(current, count)
+    if (!next) return
+    binding = next
+    layout?.bind(current)
+    writeGrid()
+    lastWidth = undefined
+  }
+  mountedPreviews.set(view, rebind)
+
+  function end(notify = true) {
+    if (mountedPreviews.get(view) === rebind) mountedPreviews.delete(view)
+    layout?.finish(notify)
+  }
+  return {
+    get colgroup() {
+      return binding.colgroup
+    },
+    get table() {
+      return binding.table
+    },
+    paint(
+      widths: number[],
+      width: number,
+      margin?: { side: 'marginLeft' | 'marginRight'; px: number },
+    ) {
+      grid = { widths, width, margin }
+      writeGrid()
+      if (lastWidth !== width) align(binding.table)
+      lastWidth = width
+      layout?.changed()
+    },
+    dispose() {
+      end(false)
+    },
+    restore() {
+      if (mountedPreviews.get(view) === rebind) mountedPreviews.delete(view)
+      const { table, colgroup, originalColumns, originalStyle } = binding
+      if (originalStyle === null) table.removeAttribute('style')
+      else table.setAttribute('style', originalStyle)
+      Array.from(colgroup.children).forEach((col, index) => {
+        if (index >= originalColumns.length) col.remove()
+        else if (originalColumns[index] === null) col.removeAttribute('style')
+        else col.setAttribute('style', originalColumns[index]!)
+      })
+      align(table)
+      layout?.changed()
+      end()
+    },
+    commitPaper(current: Node | null | undefined) {
+      end()
+      if (current instanceof HTMLTableElement) align(current)
     },
   }
-}
-
-/**
- * Paint a grid onto the table the way renderHTML will after the commit
- * (colgroup percentages of a fixed table width), so the preview is the result.
- */
-export function paintPreview(preview: Preview, widths: number[], tableCssWidth: number): void {
-  const total = widths.reduce((sum, width) => sum + width, 0)
-  const { table, colgroup } = preview
-  table.style.width = `${tableCssWidth}px`
-  table.style.maxWidth = 'none'
-  table.style.tableLayout = 'fixed'
-  const cols = Array.from(colgroup.children) as HTMLElement[]
-  widths.forEach((width, index) => {
-    if (cols[index]) cols[index].style.width = `${((width / total) * 100).toFixed(4)}%`
-  })
-  preview.alignPaper(tableCssWidth)
-}
-
-export function restorePreview(preview: Preview): void {
-  const { table, colgroup, tableStyle, colStyles, createdCols } = preview
-  if (tableStyle === null) table.removeAttribute('style')
-  else table.setAttribute('style', tableStyle)
-  const cols = Array.from(colgroup.children) as HTMLElement[]
-  cols.forEach((col, index) => {
-    const style = colStyles[index]
-    if (style === null || style === undefined) col.removeAttribute('style')
-    else col.setAttribute('style', style)
-  })
-  for (const col of createdCols) col.remove()
 }
 
 /**
@@ -184,9 +219,9 @@ function startDrag(
     cssWidth - gridBorderPx($cell.node(-1)),
   )
   if (!grid) return false
-  const started = startPreview(table, grid.widths.length)
+  const started = startPreview(view, tableStart - 1, table, grid.widths.length)
   if (!started) return false
-  const preview: Preview = started
+  const preview = started
 
   let start = grid.widths
   const startTotal = start.reduce((sum, width) => sum + width, 0)
@@ -235,15 +270,12 @@ function startDrag(
   }
   const paint = (widths: number[]) => {
     const total = widths.reduce((sum, width) => sum + width, 0)
-    if (leadingDrag) {
-      // Used margins include the original center/right placement in this section.
-      if (attrs.tblFloat === 'right')
-        preview.table.style.marginRight =
-          (rtl ? startRight + startTotal - total : startRight) + 'px'
-      else
-        preview.table.style.marginLeft = (rtl ? startLeft : startLeft + startTotal - total) + 'px'
-    }
-    paintPreview(preview, widths, startCssWidth + total - startTotal)
+    const margin = leadingDrag
+      ? attrs.tblFloat === 'right'
+        ? { side: 'marginRight' as const, px: rtl ? startRight + startTotal - total : startRight }
+        : { side: 'marginLeft' as const, px: rtl ? startLeft : startLeft + startTotal - total }
+      : undefined
+    preview.paint(widths, startCssWidth + total - startTotal, margin)
   }
 
   const cleanup = (disarm = true) => {
@@ -299,7 +331,7 @@ function startDrag(
       view.dispatch(tr)
     }
     if (!changed || !setTableGridAtCell(cellPos, current)(view.state, dispatch)) {
-      restorePreview(preview)
+      preview.restore()
     } else {
       preview.commitPaper(view.nodeDOM(tableStart - 1))
     }
@@ -312,7 +344,7 @@ function startDrag(
   }
   function abort() {
     cleanup()
-    restorePreview(preview)
+    preview.restore()
   }
 
   // freeze the handle on this border while dragging (prosemirror-tables stops
@@ -325,7 +357,8 @@ function startDrag(
   paint(start)
   endDrags.set(view, (destroying = false) => {
     cleanup(!destroying)
-    restorePreview(preview)
+    if (destroying) preview.dispose()
+    else preview.restore()
   })
   win.addEventListener('blur', abort)
   win.addEventListener('pointercancel', abort)
@@ -349,6 +382,7 @@ export function tableColumnDrag(gridBorderPx: (table: PmNode) => number): Plugin
           // A changed table markup remounts its NodeView. Restore only the original
           // preview element, and cancel before an old cell position can be reused.
           if (!view.editable || prev.doc !== view.state.doc) endDrags.get(view)?.()
+          else mountedPreviews.get(view)?.()
         },
         destroy() {
           endDrags.get(view)?.(true)

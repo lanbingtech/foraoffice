@@ -10,6 +10,10 @@ import {
   alignTableGapFills,
   setPageGaps,
 } from '../src/renderer/editor/pagination-gaps'
+import {
+  activeTableGrid,
+  registerTableGridPagination,
+} from '../src/renderer/editor/table-grid-pagination'
 import { editorExtensions } from '../src/renderer/editor/extensions'
 import { setTableGridAtCell } from '../src/renderer/editor/table-sizing'
 import { dragColumnBorder, tableColumnDragKey } from '../src/renderer/editor/table-column-drag'
@@ -103,6 +107,22 @@ describe('Word-style column border drag in the editor', () => {
   afterEach(() => {
     vi.restoreAllMocks()
     document.body.innerHTML = ''
+  })
+
+  it('releases the drag without invoking the paginator during editor destruction', async () => {
+    const { editor, cells, table } = await openTable()
+    const root = editor.view.dom
+    const paginator = { paginate: vi.fn(), finish: vi.fn() }
+    const unregister = registerTableGridPagination(root, paginator)
+    expect(pressHandle(editor, cells[0], 180)).toBe(true)
+    expect(activeTableGrid(root)).toBe(table)
+    paginator.paginate.mockClear()
+    editor.destroy()
+    window.dispatchEvent(mouse('mousemove', 220))
+    expect(activeTableGrid(root)).toBeUndefined()
+    expect(paginator.paginate).not.toHaveBeenCalled()
+    expect(paginator.finish).not.toHaveBeenCalled()
+    unregister()
   })
 
   it.each(['left', 'center', 'right'])(

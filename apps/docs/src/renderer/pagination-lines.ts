@@ -1,7 +1,14 @@
 // DOM line-box sampling for page-crossing blocks (cached per element), the
 // line-split re-slice, table row cut positions and line anchors.
+import type { EditorView } from '@tiptap/pm/view'
 import { rangeSlot } from './dom-range'
-import { applyBlockMeta, lineLeadPx, lineSampleFacts, unshiftRunRect } from './pagination-measure'
+import {
+  applyBlockMeta,
+  lineLeadPx,
+  lineSampleFacts,
+  unshiftRunRect,
+  withNaturalTable,
+} from './pagination-measure'
 import { CapacityWindows, SortedYs } from './pagination-index'
 import { blockInlineExtraPx } from './pagination-sections'
 import {
@@ -124,16 +131,29 @@ export function sliceWithLineSplit(
   metaOf?: BlockMetaOf,
   out?: SliceOutputs,
   resume?: PassResume,
+  scopedView?: EditorView,
 ): PageSlice[] {
   applyBlockMeta(blocks, metaOf, zoomFactor)
   const outs: SliceOutputs = out ?? {}
   const passes = lineSplitPasses(blocks, geoms, totalHeight, outs, resume)
+  const sampledAtCapacity = scopedView ? new Map<BlockBox, number>() : undefined
   sigMemo = new Map()
   try {
     let pass = passes.next()
     while (!pass.done) {
       const { run, slices } = pass.value
-      const changed = fillLineBoxes(run, geoms, zoomFactor, slices, metaOf, outs.lineRequests)
+      const sampling = prepareLineSampling(run, geoms, slices, outs.lineRequests, sampledAtCapacity)
+      const fill = () => sampling.fill(zoomFactor, metaOf)
+      const changed = scopedView
+        ? withNaturalTable(
+            sampling.candidateIndexes().flatMap((i) => {
+              const el = run[i].el
+              return el?.querySelector('.page-gap-inline, .page-split-row') ? [el] : []
+            }),
+            fill,
+            scopedView,
+          )
+        : fill()
       const wrapped = fillColWraps(run, colWrapRequestsOf(run, slices, geoms, outs), zoomFactor)
       pass = passes.next(changed || wrapped)
     }
@@ -464,6 +484,7 @@ let lineSampleFontEpoch = 0
 export function bumpLineSampleFontEpoch(): void {
   lineSampleFontEpoch++
 }
+
 // the DOM does not change inside one slicing call, so its fixed-point iterations
 // share the per-element signature reads instead of repeating them
 let sigMemo: Map<HTMLElement, string> | null = null
@@ -494,7 +515,21 @@ function computeLineSampleSig(el: HTMLElement, textH: number): string {
     const per = Math.round((parseFloat(sp.style.wordSpacing) || 0) * -100)
     js = (js * 33 + per + (sp.textContent?.length ?? 0)) | 0
   }
-  return `${lineSampleFontEpoch}:${Math.round(textH * 4)}:${Math.round(w * 4)}:${nodes}:${h}:${js}`
+  // An interior border can redistribute row heights and cell lines without
+  // changing the table's text, outer dimensions or number of descendants.
+  const grid = el.firstElementChild
+  const widths =
+    grid?.tagName === 'COLGROUP'
+      ? Array.from(grid.children, (col) => (col as HTMLElement).style.width).join(',')
+      : ''
+  const fills =
+    el.tagName === 'TABLE'
+      ? Array.from(
+          el.querySelectorAll<HTMLTableRowElement>('tr[data-split-extra]'),
+          (row) => `${row.rowIndex}=${row.dataset.splitExtra}`,
+        ).join(',')
+      : ''
+  return `${lineSampleFontEpoch}:${Math.round(textH * 4)}:${Math.round(w * 4)}:${nodes}:${h}:${js}:${widths}:${fills}`
 }
 
 interface LineSampleCandidate {

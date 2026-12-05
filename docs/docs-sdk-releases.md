@@ -1,9 +1,14 @@
 # Docs SDK versioning and delivery
 
-The Docs SDK is a private development package, currently version `0.1.7`, built
+The Docs SDK is a private development package, currently version `0.1.8`, built
 from the Docs workspace version. It can be copied, packed and installed locally;
 this project does not promise a published registry package or signed desktop
 installers merely because the corresponding build commands exist.
+
+## 0.1.8
+
+Dragging a column border in a multipage table updates the page breaks when
+text wraps at the new width. The running header and footer stay on their pages.
 
 ## 0.1.7
 
