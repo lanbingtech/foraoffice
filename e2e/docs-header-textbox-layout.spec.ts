@@ -18,7 +18,8 @@ test('a centered auto-fit header keeps its text and both paragraph borders align
     '<wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:cNvSpPr txBox="1"/><wps:spPr/>' +
     '<wps:txbx><w:txbxContent><w:p>' +
     ruled +
-    '<w:r><w:t xml:space="preserve">Inspection report                  Page 28 of 51</w:t></w:r>' +
+    // The report uses 10.5 pt. Its half-em is seven whole CSS pixels on both Windows and Linux.
+    '<w:r><w:rPr><w:sz w:val="21"/></w:rPr><w:t xml:space="preserve">Inspection report                  Page 28 of 51</w:t></w:r>' +
     '</w:p></w:txbxContent></wps:txbx><wps:bodyPr wrap="none" lIns="0" rIns="0" tIns="0" bIns="0"><a:spAutoFit/></wps:bodyPr>' +
     '</wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>'
   const row =
