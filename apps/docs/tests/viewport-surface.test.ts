@@ -134,7 +134,7 @@ describe('model-backed editing surface', () => {
     view.dispatch(view.state.tr.insertText('!'))
     expect(read().state.doc.child(1).textContent).toBe('DE!F')
   })
-  it('preserves the shift anchor during focus transfer and restores the sheet the caret left', () => {
+  it.each([false, true])('extends during a page handoff after Shift=%s', (extendAtBreak) => {
     const { surface, read, dispatch } = fixture()
     const { state } = read()
     dispatch(state.tr.setSelection(TextSelection.create(state.doc, 4)))
@@ -146,12 +146,9 @@ describe('model-backed editing surface', () => {
     })
     const view = surface.view!
     view.focus()
-    const press = () =>
-      view.props.handleKeyDown!(
-        view,
-        new KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true }),
-      )
-    expect(press()).toBe(true)
+    const press = (shiftKey = true) =>
+      view.props.handleKeyDown!(view, new KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey }))
+    expect(press(extendAtBreak)).toBe(true)
     expect(view.state.doc.textContent).toBe('DEF')
     const native = document.getSelection()!
     const modify = vi.fn(() => native.extend(view.dom.querySelector('p')!.firstChild!, 1))
@@ -162,10 +159,11 @@ describe('model-backed editing surface', () => {
     } finally {
       Reflect.deleteProperty(native, 'modify')
     }
-    expect(read().state.selection.toJSON()).toEqual({ type: 'text', anchor: 4, head: 7 })
+    const expected = { type: 'text', anchor: extendAtBreak ? 4 : 6, head: 7 }
+    expect(read().state.selection.toJSON()).toEqual(expected)
     view.dom.blur()
     expect(view.state.doc.textContent).toBe('abc')
-    expect(read().state.selection.toJSON()).toEqual({ type: 'text', anchor: 4, head: 7 })
+    expect(read().state.selection.toJSON()).toEqual(expected)
   })
   it.each([
     { key: 'ArrowRight', first: 0, start: 4, next: 6, inside: 2, head: 7 },

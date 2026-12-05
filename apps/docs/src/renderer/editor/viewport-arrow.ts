@@ -67,10 +67,10 @@ export function caretOnLine(view: EditorView, x: number) {
   return best
 }
 
-/** Resolve one native Shift+arrow while the page only owns the moving end.
- * Chromium reports ordinary selection changes asynchronously. During a focus
- * transfer the next key can arrive before that report from the old page. */
-export function extendClippedArrow(
+/** Commit Shift+arrow on the keydown when the page owns only the moving end
+ * or temporarily hosts the destination caret. The old page's selectionchange
+ * may arrive after focus has transferred to the destination sheet. */
+export function extendViewportArrow(
   view: EditorView,
   editing: EditingViewport,
   source: EditorState,

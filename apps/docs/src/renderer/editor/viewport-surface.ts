@@ -22,7 +22,7 @@ import {
   arrowAcrossWindow,
   arrowDirection,
   caretOnLine,
-  extendClippedArrow,
+  extendViewportArrow,
   logicalDirection,
 } from './viewport-arrow'
 import { mountDocumentPresentation, type DocumentPresentation } from './document-presentation'
@@ -1012,8 +1012,9 @@ export function createViewportSurface(
           event.shiftKey,
         )
         if (target) return moveSelection(target.selection, target.caretX)
-        if (clipped && event.shiftKey) {
-          const extended = extendClippedArrow(editor, current.editing, source.state, arrow)
+        const horizontalHandoff = current.naturalFlow && (arrow === 'left' || arrow === 'right')
+        if (event.shiftKey && (clipped || horizontalHandoff)) {
+          const extended = extendViewportArrow(editor, current.editing, source.state, arrow)
           if (extended) return moveSelection(extended)
         }
         nativeArrow = { selection: source.state.selection, extend: event.shiftKey }
