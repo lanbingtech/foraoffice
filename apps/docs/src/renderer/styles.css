@@ -3571,6 +3571,10 @@ th[data-rev-fmt] {
   white-space: nowrap;
 }
 
+.page-hf-tabbed .doc-balanced-space {
+  white-space: pre;
+}
+
 /* text after the last tab that overflows the column wraps like body text */
 .page-hf-tabbed-flow {
   white-space: pre-wrap;

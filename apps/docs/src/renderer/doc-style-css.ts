@@ -577,8 +577,9 @@ export function docStyleCss(parsed: ParsedDocFull): string {
       base.eastAsia && baseLatin !== base.eastAsia
         ? cssDualFontFamily(baseLatin, base.eastAsia)
         : cssFontFamily(base.eastAsia ?? baseLatin)
-    decls.push(`font-family:${baseFamily}`, ...fontBoxCss(baseFamily))
-    if (base.eastAsia) decls.push(`--doc-east-asian-font:${cssFontFamily(base.eastAsia)}`)
+    const baseFonts = [`font-family:${baseFamily}`, ...fontBoxCss(baseFamily)]
+    if (base.eastAsia) baseFonts.push(`--doc-east-asian-font:${cssFontFamily(base.eastAsia)}`)
+    decls.push(...baseFonts)
     // Mixed declared/inherited-font paragraphs under a typed grid (blockAttrs
     // .doc-grid-strut): Chromium's line box unions the strut's and every inline
     // box's half-leading geometry, so a Latin-primary strut under EA-primary
@@ -667,6 +668,22 @@ export function docStyleCss(parsed: ParsedDocFull): string {
       stripVars.push(`--doc-line-mult:${docMult}`)
     }
     rules.push(`.page-wrap { ${stripVars.join(';')} }`)
+    // A page break can sit inside a styled body run or table. The header/footer
+    // is a separate Word story and starts from the document's own typography.
+    const stripType = [
+      ...baseFonts,
+      ...stripVars,
+      `--doc-grid-strut-tail:${baseFamily}`,
+      `--doc-latin-chain:${docLatinChainCss(baseLatin)}`,
+      `font-weight:${(normal?.bold ?? dd?.bold) ? 600 : 400}`,
+      `font-style:${(normal?.italic ?? dd?.italic) ? 'italic' : 'normal'}`,
+      `letter-spacing:${normal?.charSpacingTwips ? `${normal.charSpacingTwips / 20}pt` : 'normal'}`,
+      `text-transform:${normal?.caps === 'all' ? 'uppercase' : 'none'}`,
+      `font-variant-caps:${normal?.caps === 'small' ? 'small-caps' : 'normal'}`,
+      `line-height:${lh ?? cssGridLineBase()}`,
+    ]
+    if (!docMult) stripType.push('--doc-line-mult:1')
+    rules.push(`.page-hf, .doc-page .page-gap-hf { ${stripType.join(';')} }`)
     const docLeadTop = cssLeadTop(lhSrc?.lineRule, lhSrc?.lineRawTwips, lhSrc?.lineSpacing)
     if (docLeadTop && docLeadTop !== 'initial') decls.push(`--doc-lead-top:${docLeadTop}`)
     const docCap = cssExactLineCap(lhSrc?.lineRule, lhSrc?.lineRawTwips)

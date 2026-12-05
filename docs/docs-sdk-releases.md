@@ -1,9 +1,16 @@
 # Docs SDK versioning and delivery
 
-The Docs SDK is a private development package, currently version `0.1.6`, built
+The Docs SDK is a private development package, currently version `0.1.7`, built
 from the Docs workspace version. It can be copied, packed and installed locally;
 this project does not promise a published registry package or signed desktop
 installers merely because the corresponding build commands exist.
+
+## 0.1.7
+
+Centered header text boxes can grow to fit a single line. Paragraph borders
+are preserved independently inside the text box and on its anchor paragraph.
+Headers and footers use document typography at page breaks, including
+half-em spaces when the document requests East Asian balanced spacing.
 
 ## 0.1.6
 
