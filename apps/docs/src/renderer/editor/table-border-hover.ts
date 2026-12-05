@@ -222,8 +222,7 @@ export function tableBorderHover(): Plugin {
         if (!pointer || columnResizingPluginKey.getState(view.state)?.dragging) return
         const { clientX, clientY } = pointer
         const target = doc.elementFromPoint?.(clientX, clientY)
-        if (!target) return
-        const hit = borderAt(view, { target, clientX, clientY })
+        const hit = target && borderAt(view, { target, clientX, clientY })
         const current = hoverKey.getState(view.state)
         const handle = columnResizingPluginKey.getState(view.state)?.activeHandle
         const same =
@@ -233,7 +232,26 @@ export function tableBorderHover(): Plugin {
         if (!same) clearBorderHover(view)
       }
       const clear = () => {
+        pointer = null
         if (!columnResizingPluginKey.getState(view.state)?.dragging) clearBorderHover(view)
+      }
+      const scheduleCheck = () => {
+        if (
+          pointer &&
+          !frame &&
+          (hoverKey.getState(view.state) ||
+            (columnResizingPluginKey.getState(view.state)?.activeHandle ?? -1) >= 0)
+        ) {
+          frame = win.requestAnimationFrame(checkAfterLayout)
+        }
+      }
+      const scroll = (event: Event) => {
+        const source = event.target
+        // Margin comments have independent scrollers. Only editor content and
+        // its scrolling ancestors can move the border under the pointer.
+        if (source instanceof Node && (source.contains(view.dom) || view.dom.contains(source))) {
+          scheduleCheck()
+        }
       }
       const leave = (e: MouseEvent) => {
         const into = e.relatedTarget
@@ -256,18 +274,11 @@ export function tableBorderHover(): Plugin {
       view.dom.addEventListener('mouseout', leave)
       doc.addEventListener('mousemove', outside, true)
       win.addEventListener('blur', clear)
-      doc.addEventListener('scroll', clear, true)
+      doc.addEventListener('scroll', scroll, true)
       return {
         update() {
           if (!view.editable) clear()
-          else if (
-            pointer &&
-            !frame &&
-            (hoverKey.getState(view.state) ||
-              (columnResizingPluginKey.getState(view.state)?.activeHandle ?? -1) >= 0)
-          ) {
-            frame = win.requestAnimationFrame(checkAfterLayout)
-          }
+          else scheduleCheck()
         },
         destroy() {
           if (frame) win.cancelAnimationFrame(frame)
@@ -275,7 +286,7 @@ export function tableBorderHover(): Plugin {
           view.dom.removeEventListener('mouseout', leave)
           doc.removeEventListener('mousemove', outside, true)
           win.removeEventListener('blur', clear)
-          doc.removeEventListener('scroll', clear, true)
+          doc.removeEventListener('scroll', scroll, true)
         },
       }
     },

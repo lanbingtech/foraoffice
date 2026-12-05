@@ -204,6 +204,9 @@ describe('Word-style column border drag in the editor', () => {
       top: 0,
       bottom: 20,
     } as DOMRect)
+    document.elementFromPoint ??= () => null
+    const target = vi.spyOn(document, 'elementFromPoint').mockReturnValue(cell)
+    const painted = () => new Promise<void>((done) => requestAnimationFrame(() => done()))
     const arm = () => {
       cell.dispatchEvent(mouse('mousemove', 199, 0))
       expect(columnResizingPluginKey.getState(editor.state)?.activeHandle).toBeGreaterThanOrEqual(0)
@@ -211,10 +214,23 @@ describe('Word-style column border drag in the editor', () => {
     const cleared = () =>
       expect(columnResizingPluginKey.getState(editor.state)?.activeHandle).toBe(-1)
     arm()
+    const marginComments = document.body.appendChild(document.createElement('div'))
+    marginComments.className = 'comment-page'
+    // syncMarginAnnotations notifies its own viewport after remeasurement.
+    marginComments.dispatchEvent(new Event('scroll'))
+    expect(columnResizingPluginKey.getState(editor.state)?.activeHandle).toBeGreaterThanOrEqual(0)
     document.dispatchEvent(new Event('scroll'))
+    await painted()
+    expect(columnResizingPluginKey.getState(editor.state)?.activeHandle).toBeGreaterThanOrEqual(0)
+    target.mockReturnValue(document.body)
+    document.dispatchEvent(new Event('scroll'))
+    await painted()
     cleared()
+    target.mockReturnValue(cell)
     arm()
+    document.dispatchEvent(new Event('scroll'))
     window.dispatchEvent(new Event('blur'))
+    await painted()
     cleared()
     arm()
     document.body.dispatchEvent(mouse('mousemove', 250, 0))

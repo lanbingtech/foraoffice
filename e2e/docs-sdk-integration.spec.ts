@@ -528,6 +528,25 @@ test('a small drag on a continued row changes its document height by the mouse d
     const edge = await edges()
     await page.mouse.move(edge.left + 1, edge.y)
     await expect(table).toHaveClass(/table-border-start/)
+    // The margin-comment layer synchronizes its page scrollers after save.
+    await first.evaluate((cell) => {
+      const viewport = cell.ownerDocument.body.appendChild(document.createElement('div'))
+      viewport.className = 'comment-page'
+      viewport.dispatchEvent(new Event('scroll'))
+      viewport.remove()
+    })
+    await expect(table).toHaveClass(/table-border-start/)
+    // Restoring the scroll offset still queues a native scroll event.
+    await first.evaluate(async (cell) => {
+      const scroll = cell.closest('.editor-scroll')!
+      const top = scroll.scrollTop
+      scroll.scrollTop = top > 0 ? top - 10 : 10
+      scroll.scrollTop = top
+      await new Promise<void>((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => done())),
+      )
+    })
+    await expect(table).toHaveClass(/table-border-start/)
     await page.mouse.down()
     await page.mouse.move(edge.left + 7, edge.y, { steps: 3 })
     const assertLeftResize = async () => {
