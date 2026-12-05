@@ -19,6 +19,8 @@ export interface DocsHostAdapter {
   resources?: () => DocsResourceTools | undefined
   /** Whether the native print driver can invert the renderer's high-DPI print zoom. */
   supportsPrintScale?: boolean
+  /** Opt in when the host can capture the selected device paper and spool PDF parts. */
+  supportsPdfPartPrinting?: boolean
 }
 
 type NativeAgentService = keyof DocsNativeAgentApi
@@ -115,6 +117,12 @@ export function getDocsHost(): DocsEditorServices {
 
 export function supportsDocsPrintScale(): boolean {
   return installed?.supportsPrintScale !== false
+}
+
+export function supportsPdfPartPrinting(): boolean {
+  if (installed) return installed.supportsPdfPartPrinting === true
+  const services = electronDocsServices()
+  return !!(services?.getPrintPaper && services.printPdfParts)
 }
 
 /** Only the native Agent adapter may request its model transport and providers. */

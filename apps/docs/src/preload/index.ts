@@ -22,6 +22,28 @@ import type {
 import type { ProjectApi } from '@genoffice/project-store'
 import { installDropOpenBridge } from '@genoffice/electron-utils/drop-open'
 
+window.addEventListener('message', (event) => {
+  if (event.source !== window) return
+  if (event.data === 'docs:disconnect-layout') {
+    ipcRenderer.send('docs:disconnect-layout')
+    return
+  }
+  if (event.data?.type !== 'docs:connect-layout' || event.ports.length !== 1) return
+  const { width, height, expectedScale } = event.data
+  const deviceScaleFactor = window.devicePixelRatio
+  if (
+    typeof width !== 'number' ||
+    typeof height !== 'number' ||
+    expectedScale !== deviceScaleFactor
+  ) {
+    event.ports[0].close()
+    return
+  }
+  ipcRenderer.postMessage('docs:connect-layout', { width, height, deviceScaleFactor }, [
+    event.ports[0],
+  ])
+})
+
 const api: DesktopApi = {
   getLanguage: () => ipcRenderer.invoke('app:get-language'),
   getSystemLocale: () => ipcRenderer.invoke('docs:system-locale'),
@@ -165,6 +187,11 @@ const api: DesktopApi = {
   print: (scale?: number, job?: PrintJobOptions, paper?: PrintPaper) =>
     ipcRenderer.invoke('docs:print', scale, job, paper),
   listPrinters: () => ipcRenderer.invoke('docs:printers'),
+  ...(process.platform === 'win32' && {
+    getPrintPaper: (job: PrintJobOptions) => ipcRenderer.invoke('docs:get-print-paper', job),
+    printPdfParts: (parts: string[], job: PrintJobOptions, paper: PrintPaper) =>
+      ipcRenderer.invoke('docs:print-pdf-parts', parts, job, paper),
+  }),
   exportPdf: (
     defaultName: string,
     pageWidthTwips: number,
@@ -199,7 +226,11 @@ const api: DesktopApi = {
     links?: PdfInternalLink[],
   ) => ipcRenderer.invoke('docs:save-merged-pdf', defaultName, base64Parts, outPath, links),
   pickExportImagesTarget: () => ipcRenderer.invoke('docs:pick-export-images-target'),
-  takeExportPdf: (pdfPath: string) => ipcRenderer.invoke('docs:take-export-pdf', pdfPath),
+  exportImageBatch: (batch) => ipcRenderer.invoke('docs:export-image-batch', batch),
+  readExportPdfChunk: (pdfPath: string, offset: number) =>
+    ipcRenderer.invoke('docs:read-export-pdf-chunk', pdfPath, offset),
+  takeExportPdf: (pdfPath: string, discardOnly?: boolean) =>
+    ipcRenderer.invoke('docs:take-export-pdf', pdfPath, discardOnly),
   writeExportImage: (dir: string, fileName: string, pngBase64: string) =>
     ipcRenderer.invoke('docs:write-export-image', dir, fileName, pngBase64),
   saveImageAs: (src: string) => ipcRenderer.invoke('docs:save-image-as', src),

@@ -5,6 +5,7 @@
  * with it selected. The layer stays pointer-events: none (body paragraphs
  * paint over it), so presses are hit-tested against the pictures' boxes.
  */
+import { displayedCanvasScale } from '../canvas-scale'
 import type { HfPictureEdit } from '@genoffice/docx-engine'
 import type { HfView } from '../doc-state'
 
@@ -50,7 +51,7 @@ export function tagHfFloatEl(
 /** CSS zoom of the page canvas around el: client px divided by it are CSS px */
 function zoomOf(el: Element): number {
   const zoomEl = el.closest('.doc-zoom') as HTMLElement | null
-  return zoomEl ? parseFloat(getComputedStyle(zoomEl).zoom || '1') || 1 : 1
+  return displayedCanvasScale(zoomEl)
 }
 
 /** the box the element is laid out at (makeHfFloatImgEl) */

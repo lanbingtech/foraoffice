@@ -1,7 +1,14 @@
 // DOM line-box sampling for page-crossing blocks (cached per element), the
 // line-split re-slice, table row cut positions and line anchors.
+import type { EditorView } from '@tiptap/pm/view'
 import { rangeSlot } from './dom-range'
-import { applyBlockMeta, lineLeadPx, unshiftRunRect } from './pagination-measure'
+import {
+  applyBlockMeta,
+  lineLeadPx,
+  lineSampleFacts,
+  unshiftRunRect,
+  withNaturalTable,
+} from './pagination-measure'
 import { CapacityWindows, SortedYs } from './pagination-index'
 import { blockInlineExtraPx } from './pagination-sections'
 import {
@@ -19,8 +26,10 @@ import type {
   ColWrapRequest,
   ColWrapTable,
   PageSlice,
+  ParagraphLineSample,
   RowCellBox,
   RowSplitPatch,
+  RowSplitRule,
   SectionGeom,
   SliceOutputs,
   TableRowBox,
@@ -122,9 +131,47 @@ export function sliceWithLineSplit(
   metaOf?: BlockMetaOf,
   out?: SliceOutputs,
   resume?: PassResume,
+  scopedView?: EditorView,
 ): PageSlice[] {
   applyBlockMeta(blocks, metaOf, zoomFactor)
   const outs: SliceOutputs = out ?? {}
+  const passes = lineSplitPasses(blocks, geoms, totalHeight, outs, resume)
+  const sampledAtCapacity = scopedView ? new Map<BlockBox, number>() : undefined
+  sigMemo = new Map()
+  try {
+    let pass = passes.next()
+    while (!pass.done) {
+      const { run, slices } = pass.value
+      const sampling = prepareLineSampling(run, geoms, slices, outs.lineRequests, sampledAtCapacity)
+      const fill = () => sampling.fill(zoomFactor, metaOf)
+      const changed = scopedView
+        ? withNaturalTable(
+            sampling.candidateIndexes().flatMap((i) => {
+              const el = run[i].el
+              return el?.querySelector('.page-gap-inline, .page-split-row') ? [el] : []
+            }),
+            fill,
+            scopedView,
+          )
+        : fill()
+      const wrapped = fillColWraps(run, colWrapRequestsOf(run, slices, geoms, outs), zoomFactor)
+      pass = passes.next(changed || wrapped)
+    }
+    return pass.value
+  } finally {
+    sigMemo = null
+  }
+}
+
+/** Pause after each cut calculation so a windowed view can mount only the
+ * requested source ranges, release them, and resume the same fixed-point loop. */
+export function* lineSplitPasses(
+  blocks: BlockBox[],
+  geoms: SectionGeom[],
+  totalHeight: number,
+  outs: SliceOutputs,
+  resume?: PassResume,
+): Generator<{ run: BlockBox[]; slices: PageSlice[] }, PageSlice[], boolean> {
   outs.colWrapRequests ??= []
   outs.lineRequests ??= new Set()
   const prefix = resume ? resume.prevSlices.slice(0, resume.page) : []
@@ -141,24 +188,18 @@ export function sliceWithLineSplit(
   outs.iterationsCapped = true
   outs.fillMs = 0
   outs.sliceRunMs = 0
-  sigMemo = new Map()
-  try {
-    for (let i = 0; i < maxPasses; i++) {
-      const t0 = performance.now()
-      const changed = fillLineBoxes(run, geoms, zoomFactor, slices, metaOf, outs.lineRequests)
-      const wrapped = fillColWraps(run, colWrapRequestsOf(run, slices, geoms, outs), zoomFactor)
-      outs.fillMs += performance.now() - t0
-      if (!changed && !wrapped) {
-        outs.iterationsCapped = false
-        break
-      }
-      const t1 = performance.now()
-      slices = prefix.concat(computeSectionedSlicesF2(run, geoms, totalHeight, outs, seed))
-      outs.sliceRunMs += performance.now() - t1
-      outs.iterations++
+  for (let i = 0; i < maxPasses; i++) {
+    const t0 = performance.now()
+    const changed = yield { run, slices }
+    outs.fillMs += performance.now() - t0
+    if (!changed) {
+      outs.iterationsCapped = false
+      break
     }
-  } finally {
-    sigMemo = null
+    const t1 = performance.now()
+    slices = prefix.concat(computeSectionedSlicesF2(run, geoms, totalHeight, outs, seed))
+    outs.sliceRunMs += performance.now() - t1
+    outs.iterations++
   }
   if (resume?.prevOut) keepPatchesAbove(outs, resume.prevOut, resume.prevSlices[resume.page].start)
   outs.preParity = slices
@@ -208,7 +249,7 @@ function keepPatchesAbove(outs: SliceOutputs, prev: SliceOutputs, y: number): vo
 
 /** Balance requests plus the tables every line-cut paragraph between unequal
  *  columns needs for its split shape (tail height at the second width). */
-function colWrapRequestsOf(
+export function colWrapRequestsOf(
   blocks: BlockBox[],
   slices: PageSlice[],
   geoms: SectionGeom[],
@@ -264,7 +305,7 @@ function colWrapSig(el: HTMLElement, zoomFactor: number): string {
   return `${lineSampleFontEpoch}:${Math.round(zoomFactor * 1000)}:${props}:${h}`
 }
 
-const sameWraps = (t: { headWidthPx: number; tailWidthPx: number }, r: ColWrapRequest) =>
+export const sameWraps = (t: { headWidthPx: number; tailWidthPx: number }, r: ColWrapRequest) =>
   Math.abs(t.headWidthPx - r.headWidthPx) < 0.5 && Math.abs(t.tailWidthPx - r.tailWidthPx) < 0.5
 
 /**
@@ -431,10 +472,8 @@ const lineSampleCache = new WeakMap<
   HTMLElement,
   {
     sig: string
-    boundaries?: number[]
+    paragraph?: ParagraphLineSample
     rows?: TableRowBox[]
-    soleLineBottom?: number
-    soleLineTop?: number
   }
 >()
 
@@ -445,6 +484,7 @@ let lineSampleFontEpoch = 0
 export function bumpLineSampleFontEpoch(): void {
   lineSampleFontEpoch++
 }
+
 // the DOM does not change inside one slicing call, so its fixed-point iterations
 // share the per-element signature reads instead of repeating them
 let sigMemo: Map<HTMLElement, string> | null = null
@@ -475,17 +515,41 @@ function computeLineSampleSig(el: HTMLElement, textH: number): string {
     const per = Math.round((parseFloat(sp.style.wordSpacing) || 0) * -100)
     js = (js * 33 + per + (sp.textContent?.length ?? 0)) | 0
   }
-  return `${lineSampleFontEpoch}:${Math.round(textH * 4)}:${Math.round(w * 4)}:${nodes}:${h}:${js}`
+  // An interior border can redistribute row heights and cell lines without
+  // changing the table's text, outer dimensions or number of descendants.
+  const grid = el.firstElementChild
+  const widths =
+    grid?.tagName === 'COLGROUP'
+      ? Array.from(grid.children, (col) => (col as HTMLElement).style.width).join(',')
+      : ''
+  const fills =
+    el.tagName === 'TABLE'
+      ? Array.from(
+          el.querySelectorAll<HTMLTableRowElement>('tr[data-split-extra]'),
+          (row) => `${row.rowIndex}=${row.dataset.splitExtra}`,
+        ).join(',')
+      : ''
+  return `${lineSampleFontEpoch}:${Math.round(textH * 4)}:${Math.round(w * 4)}:${nodes}:${h}:${js}:${widths}:${fills}`
 }
 
-export function fillLineBoxes(
-  blocks: BlockBox[],
+interface LineSampleCandidate {
+  index: number
+  capH: number
+  contentH: number
+  clipMarked?: true
+  leadOnly: boolean
+}
+
+/** Index this pass's physical page and column boundaries once for every measurement window. */
+export function prepareLineSampling(
+  blocks: readonly BlockBox[],
   geoms: SectionGeom[],
-  zoomFactor: number,
   slices?: PageSlice[],
-  metaOf?: BlockMetaOf,
-  requested?: Set<BlockBox>,
-): boolean {
+  requested?: ReadonlySet<BlockBox>,
+  /** Scoped to one fixed-point solve of immutable measured geometry. A genuine
+   * one-line paragraph has no split boundaries to attach to its BlockBox. */
+  sampledAtCapacity?: Map<BlockBox, number>,
+) {
   const geomOf = (s: number) => geoms[Math.max(0, Math.min(s, geoms.length - 1))]
   // cut bounds = page bounds + column bounds of multi-column pages (blocks crossing within a column also need line-level splits)
   const breaks: number[] = []
@@ -510,60 +574,116 @@ export function fillLineBoxes(
   })
   const capWindows = new CapacityWindows(windows)
   const breakYs = new SortedYs(breaks)
+  function* candidates(
+    factsOf: (block: BlockBox) => ReturnType<typeof lineSampleFacts> | undefined,
+    indexes?: ReadonlySet<number>,
+    recordSample = false,
+  ): Generator<LineSampleCandidate> {
+    const order = indexes ? Array.from(indexes).sort((a, b) => a - b) : blocks.keys()
+    for (const i of order) {
+      const block = blocks[i]
+      if (block.lineBoxes || block.tableRows) continue
+      const facts = factsOf(block)
+      // Anchored textbox/shape blocks are atomic like Word shapes: their inner
+      // text lines (usually inside fixed, clipped boxes) are not page-break
+      // points. Left line-less, an over-page block places whole and overlaps the
+      // bottom margin; the next block turns the page (Word-like shape overflow).
+      if (!facts || facts.lineSampleKind === 'atomic') continue
+      const contentH = geomOf(block.section ?? 0)?.contentHeight ?? 0
+      if (contentH <= 0) continue
+      const bottom = block.top + block.height
+      const crossing = breakYs.hasBetween(block.top, bottom)
+      const atPageTop = breakYs.hasNear(block.top, 0.5)
+      // region-aware capacity: a block in a mixed-column page's later region has
+      // only the region's height, not the full page — a table there must get row
+      // data even when its height fits a page (otherwise the first pass places
+      // it whole as an "over-page" block and the collapse becomes a fixed point:
+      // the ANSI table after a 3-col region). A block on a
+      // section's FIRST page likewise has only the titlePg capacity.
+      const capH = capWindows.capAt(block.top, contentH)
+      if (sampledAtCapacity?.get(block) === capH) continue
+      // a block already carrying the renderer-baked oversize clip measures at the
+      // clipped (fitting) height, so it must bypass the fit gates to re-qualify —
+      // otherwise the flag drops, the clip clears, and the layout oscillates
+      const clipMarked = facts.clipMarked
+      if (
+        !clipMarked &&
+        block.height <= capH &&
+        !crossing &&
+        !atPageTop &&
+        !requested?.has(block) &&
+        // a mid-paragraph page break splits the block at a line boundary
+        !block.innerBreaks?.length &&
+        // an in-cell page break needs row data to act on even without a crossing
+        !block.hasCellBreak &&
+        // chain anchors always need line/row data: the chain only keeps with the
+        // anchor's first line(s)/row, so the whole-block height is misleading
+        !(i > 0 && blocks[i - 1].keepNext && !block.keepNext)
+      )
+        continue
+      // The line lead still matters for a fitting protected image at a page edge.
+      const leadOnly =
+        !clipMarked && facts.lineSampleKind === 'protectedImage' && block.height <= capH
+      if (!leadOnly || block.lineLeadPx === undefined) {
+        yield { index: i, capH, contentH, clipMarked, leadOnly }
+        if (recordSample) sampledAtCapacity?.set(block, capH)
+      }
+    }
+  }
+  return {
+    candidateIndexes() {
+      return Array.from(
+        candidates((b) => b.sourceKind && b),
+        ({ index }) => index,
+      )
+    },
+    fillRetained() {
+      const retained = candidates((b) => b.paragraphLines && b, undefined, true)
+      return fillMeasuredLineBoxes(blocks, retained, 1)
+    },
+    fill(zoomFactor: number, metaOf?: BlockMetaOf, indexes?: ReadonlySet<number>) {
+      const mounted = candidates(
+        (b) => b.el && (b.sourceKind ? b : lineSampleFacts(b.el)),
+        indexes,
+        true,
+      )
+      return fillMeasuredLineBoxes(blocks, mounted, zoomFactor, metaOf)
+    },
+  }
+}
+
+export function fillLineBoxes(
+  blocks: BlockBox[],
+  geoms: SectionGeom[],
+  zoomFactor: number,
+  slices?: PageSlice[],
+  metaOf?: BlockMetaOf,
+  requested?: Set<BlockBox>,
+): boolean {
+  return prepareLineSampling(blocks, geoms, slices, requested).fill(zoomFactor, metaOf)
+}
+
+function fillMeasuredLineBoxes(
+  blocks: readonly BlockBox[],
+  candidates: Iterable<LineSampleCandidate>,
+  zoomFactor: number,
+  metaOf?: BlockMetaOf,
+): boolean {
   let changed = false
-  for (let i = 0; i < blocks.length; i++) {
-    const block = blocks[i]
-    if (!block.el || block.lineBoxes || block.tableRows) continue
-    // Anchored textbox/shape blocks are atomic like Word shapes: their inner
-    // text lines (usually inside fixed, clipped boxes) are not page-break
-    // points. Left line-less, an over-page block places whole and overlaps the
-    // bottom margin; the next block turns the page (Word-like shape overflow).
-    if (
-      block.el.classList.contains('doc-protected-textboxes') ||
-      block.el.classList.contains('img-wrap-band')
-    )
-      continue
-    const contentH = geomOf(block.section ?? 0)?.contentHeight ?? 0
-    if (contentH <= 0) continue
-    const bottom = block.top + block.height
-    const crossing = breakYs.hasBetween(block.top, bottom)
-    const atPageTop = breakYs.hasNear(block.top, 0.5)
-    // region-aware capacity: a block in a mixed-column page's later region has
-    // only the region's height, not the full page — a table there must get row
-    // data even when its height fits a page (otherwise the first pass places
-    // it whole as an "over-page" block and the collapse becomes a fixed point:
-    // the ANSI table after a 3-col region). A block on a
-    // section's FIRST page likewise has only the titlePg capacity.
-    const capH = capWindows.capAt(block.top, contentH)
-    // a block already carrying the renderer-baked oversize clip measures at the
-    // clipped (fitting) height, so it must bypass the fit gates to re-qualify —
-    // otherwise the flag drops, the clip clears, and the layout oscillates
-    const clipMarked = block.el.dataset.oversizeClip !== undefined
-    if (
-      !clipMarked &&
-      block.height <= capH &&
-      !crossing &&
-      !atPageTop &&
-      !requested?.has(block) &&
-      // a mid-paragraph page break splits the block at a line boundary
-      !block.innerBreaks?.length &&
-      // an in-cell page break needs row data to act on even without a crossing
-      !block.hasCellBreak &&
-      // chain anchors always need line/row data: the chain only keeps with the
-      // anchor's first line(s)/row, so the whole-block height is misleading
-      !(i > 0 && blocks[i - 1].keepNext && !block.keepNext)
-    )
-      continue
+  for (const { index, capH, contentH, clipMarked, leadOnly } of candidates) {
+    const block = blocks[index]
+    const el = block.el
+    const retained = block.paragraphLines
+    if (!retained && !el) continue
     if (block.lineLeadPx === undefined) {
-      block.lineLeadPx = lineLeadPx(block.el)
+      block.lineLeadPx = retained?.lead ?? lineLeadPx(el!)
       if (block.lineLeadPx > 0.5) changed = true
     }
     // a protected image block is atomic like a shape: the tiny lead line its
     // anchor marker / leading spaces form is not a page-break point (cutting
     // there left a sliver strip of a page-crossing photo behind). Over-page
     // images still fall through for the oversize-clip flag.
-    if (!clipMarked && block.el.classList.contains('doc-protected-image') && block.height <= capH)
-      continue
+    if (leadOnly) continue
 
     // line boxes tile only the text area (block height includes the merged-in
     // space-after, any folded-in leading space-before, and the footnote
@@ -573,16 +693,14 @@ export function fillLineBoxes(
       (block.spaceAfterPx ?? 0) -
       (block.spaceBeforePx ?? 0) -
       (block.footnoteExtraPx ?? 0)
-    const sig = lineSampleSig(block.el, textH)
-    const cached = lineSampleCache.get(block.el)
+    const sig = retained || !el ? '' : lineSampleSig(el, textH)
+    const cached = el && !retained ? lineSampleCache.get(el) : undefined
     const hit = cached?.sig === sig ? cached : null
 
-    if (block.el.querySelector('tr')) {
+    if (!retained && el?.querySelector('tr')) {
       // flags mutate the rows, so cached rows are cloned per use
-      const rows = hit?.rows
-        ? hit.rows.map((r) => ({ ...r }))
-        : domTableRows(block.el, textH, zoomFactor)
-      if (!hit?.rows) lineSampleCache.set(block.el, { sig, rows: rows.map((r) => ({ ...r })) })
+      const rows = hit?.rows ? hit.rows.map((r) => ({ ...r })) : domTableRows(el, textH, zoomFactor)
+      if (!hit?.rows) lineSampleCache.set(el, { sig, rows: rows.map((r) => ({ ...r })) })
       if (block.rowPlan) {
         // model-side keep policy (pagination-plan.ts): the tr attributes and
         // the table XML are not consulted; vMergeContinue stays unapplied until
@@ -595,7 +713,7 @@ export function fillLineBoxes(
           if (rp.keepNext) r.keepNext = true
           if (rp.minHPt !== undefined) r.minHPx = (rp.minHPt * 96) / 72
         })
-      } else overlayLiveRowFlags(block.el, rows)
+      } else overlayLiveRowFlags(el, rows)
       if (rows.length > 0) {
         const flags =
           block.rowPlan || block.docxIndex === undefined
@@ -616,31 +734,17 @@ export function fillLineBoxes(
         if (rows.every((r) => r.keepNext)) block.keepNext = true
         const bands =
           block.docxIndex !== undefined ? metaOf?.(block.docxIndex)?.footnoteBands : undefined
-        if (bands) applyRowNotes(block.el, rows, bands)
+        if (bands) applyRowNotes(el, rows, bands)
         block.tableRows = rows
         changed = true
       }
       continue
     }
     // synthesized over-page cuts below mutate the list, so cached entries are copied out
-    let boundaries: number[]
-    let soleLineBottom: number | undefined
-    let soleLineTop: number
-    if (hit?.boundaries) {
-      boundaries = [...hit.boundaries]
-      soleLineBottom = hit.soleLineBottom
-      soleLineTop = hit.soleLineTop ?? 0
-    } else {
-      const lines = domLineRects(block.el, zoomFactor)
-      boundaries = lineBreakBoundaries(lines)
-      soleLineBottom = lines.length === 1 ? lines[0].bottom : undefined
-      soleLineTop = lines.length === 1 ? lines[0].offset : 0
-      lineSampleCache.set(block.el, {
-        sig,
-        boundaries: [...boundaries],
-        ...(soleLineBottom !== undefined ? { soleLineBottom, soleLineTop } : {}),
-      })
-    }
+    const paragraph =
+      retained ?? hit?.paragraph ?? measureParagraphLines(el!, zoomFactor, block.lineLeadPx)
+    if (!retained && !hit?.paragraph) lineSampleCache.set(el!, { sig, paragraph })
+    const boundaries = [...paragraph.boundaries]
     // sole line taller than the column (oversized inline picture): no break
     // points exist, so flag the block for the atomic page-bottom clip instead
     // of cutting (Word overflow-clips the line; see the placement branch).
@@ -650,8 +754,8 @@ export function fillLineBoxes(
     // A text line counts by its own height: a short line pushed under a
     // page-tall float ends below the capacity too, but it belongs at the next
     // page top (the synthesized cut below), not under the clip.
-    if (boundaries.length === 0 && soleLineBottom !== undefined) {
-      const replaced = replacedSoleLine(block.el)
+    if (boundaries.length === 0 && paragraph.soleLine) {
+      const { top: soleLineTop, bottom: soleLineBottom, replaced } = paragraph.soleLine
       const overCap = !replaced
         ? soleLineBottom - soleLineTop > capH + 0.5
         : clipMarked
@@ -695,6 +799,28 @@ export function fillLineBoxes(
   return changed
 }
 
+/** Snapshot browser line ink before releasing the source block's DOM. */
+export function measureParagraphLines(
+  el: HTMLElement,
+  zoom: number,
+  lead = lineLeadPx(el),
+  offsetOf?: (anchor: LineAnchor) => number,
+): ParagraphLineSample {
+  const lines = domLineRects(el, zoom)
+  const sole = lines.length === 1 ? lines[0] : undefined
+  return {
+    lead,
+    boundaries: lineBreakBoundaries(lines),
+    ...(offsetOf &&
+      lines.length > 1 && {
+        continuationOffsets: lines.slice(1).map((line) => offsetOf(lineRectAnchor(line, zoom))),
+      }),
+    ...(sole && {
+      soleLine: { top: sole.offset, bottom: sole.bottom, replaced: replacedSoleLine(el) },
+    }),
+  }
+}
+
 function replacedSoleLine(el: HTMLElement): boolean {
   if (el.classList.contains('doc-protected-image') || el.classList.contains('doc-protected-chart'))
     return true
@@ -729,6 +855,44 @@ export function outerTableRows(el: HTMLElement): HTMLElement[] {
  *  with the block) and, on the page each fragment lands on, translate / clip / hide
  *  the cells' children so only that fragment's lines show, at its top, while the
  *  clone stays a plain clip of the canvas flow */
+export function rowSplitRuleStyle(r: RowSplitRule): string {
+  const px = (v: number) => `${v.toFixed(1)}px`
+  if (r.dy !== undefined) return `transform:translateY(${px(r.dy)})`
+  if (r.clipTop !== undefined || r.clipBottom !== undefined)
+    return `clip-path:inset(${px(r.clipTop ?? 0)} 0 ${px(r.clipBottom ?? 0)} 0)`
+  return 'visibility:hidden'
+}
+
+/** A row can turn in several cells at different source positions. Each cell
+ * child paints only its own visible portion, with its own vertical shift. */
+export function fragmentTargetOffset(
+  rules: readonly RowSplitRule[],
+  cell: number,
+  child: number,
+  yInChild: number,
+  childHeight: number,
+): number | undefined {
+  let dy = 0
+  let top = 0
+  let bottom = childHeight
+  for (const rule of rules) {
+    if (rule.cell !== cell || (rule.tail ? child < rule.child : child !== rule.child)) continue
+    if (rule.hide) return
+    if (rule.dy !== undefined) dy = rule.dy
+    if (rule.clipTop !== undefined || rule.clipBottom !== undefined) {
+      top = rule.clipTop ?? 0
+      bottom = childHeight - (rule.clipBottom ?? 0)
+    }
+  }
+  return yInChild >= top && yInChild < bottom ? dy : undefined
+}
+
+export function rowSplitRulePage(slices: readonly { start: number }[], y: number): number {
+  let pg = 0
+  while (pg + 1 < slices.length && slices[pg + 1].start <= y + ROW_SEAM_TOL_PX) pg++
+  return pg
+}
+
 export function rowSplitCss(
   splits: RowSplitPatch[],
   blocks: BlockBox[],
@@ -737,12 +901,6 @@ export function rowSplitCss(
   const root = blocks[0]?.el?.parentElement
   for (const el of root?.querySelectorAll('[data-pv-split]') ?? [])
     el.removeAttribute('data-pv-split')
-  const pageOf = (y: number) => {
-    let pg = 0
-    while (pg + 1 < slices.length && slices[pg + 1].start <= y + ROW_SEAM_TOL_PX) pg++
-    return pg
-  }
-  const px = (v: number) => `${v.toFixed(1)}px`
   const out: string[] = []
   splits.forEach((split, n) => {
     // the preview's snapshot blocks were never sliced (no tableRows): the row is found by top
@@ -755,14 +913,8 @@ export function rowSplitCss(
     if (!tr) return
     tr.dataset.pvSplit = String(n)
     for (const r of split.rules) {
-      const decl =
-        r.dy !== undefined
-          ? `transform:translateY(${px(r.dy)})`
-          : r.clipTop !== undefined || r.clipBottom !== undefined
-            ? `clip-path:inset(${px(r.clipTop ?? 0)} 0 ${px(r.clipBottom ?? 0)} 0)`
-            : 'visibility:hidden'
       out.push(
-        `.pv-page[data-pv-page="${pageOf(r.from)}"] .pv-content tr[data-pv-split="${n}"] > :nth-child(${r.cell + 1}) > :nth-child(${r.tail ? 'n+' : ''}${r.child + 1}){${decl}}`,
+        `.pv-page[data-pv-page="${rowSplitRulePage(slices, r.from)}"] .pv-content tr[data-pv-split="${n}"] > :nth-child(${r.cell + 1}) > :nth-child(${r.tail ? 'n+' : ''}${r.child + 1}){${rowSplitRuleStyle(r)}}`,
       )
     }
   })
@@ -826,12 +978,15 @@ function domTableRows(el: HTMLElement, blockHeight: number, zoomFactor: number):
   const gapAbove = (top: number) => gaps.reduce((s, g) => (g.top <= top ? s + g.height : s), 0)
   const elTop = el.getBoundingClientRect().top
   const trs = outerTableRows(el)
-  const tops = trs.map((tr) => {
-    const trTop = tr.getBoundingClientRect().top
-    return (trTop - elTop - gapAbove(trTop)) / zoomFactor
-  })
+  const rects = trs.map((tr) => tr.getBoundingClientRect())
+  const tops = rects.map(({ top }) => (top - elTop - gapAbove(top)) / zoomFactor)
   return indexedRowBoxes(tops, blockHeight).map((b, i) => {
     if (!trs[i]) return { height: b.height }
+    const rect = rects[i]
+    const insideGaps = gaps.reduce(
+      (sum, g) => sum + Math.max(0, Math.min(rect.bottom, g.bottom) - Math.max(rect.top, g.top)),
+      0,
+    )
     const { cuts, contentBottom, cells, forcedCuts } = rowCutYs(
       trs[i],
       b.offsetInBlock,
@@ -843,6 +998,7 @@ function domTableRows(el: HTMLElement, blockHeight: number, zoomFactor: number):
     const splitExtra = parseFloat(trs[i].dataset.splitExtra ?? '')
     return {
       height: b.height,
+      outsideRowPx: b.height - (rect.height - insideGaps) / zoomFactor,
       contentBottom,
       ...(trs[i].hasAttribute('data-repeat-header')
         ? { isHeader: trs[i].getAttribute('data-repeat-header') === '1' }
@@ -945,10 +1101,15 @@ function rowCutYs(
       (r.top - elTop - gapAbove(r.top)) / zoomFactor - rowTop,
       (r.bottom - elTop - gapAbove(r.bottom)) / zoomFactor - rowTop,
     ]
+    // A split-row paper band is mounted directly in a cell. Slicing rules
+    // index authored children, including when the previous band is still mounted.
+    const children = Array.from(cell.children).filter(
+      (child) => !child.classList.contains('ProseMirror-widget'),
+    )
     const childIndexOf = (node: Node | null): number => {
       let e: Node | null = node
       while (e && e.parentNode !== cell) e = e.parentNode
-      return e ? Array.prototype.indexOf.call(cell.children, e) : -1
+      return e instanceof Element ? children.indexOf(e) : -1
     }
     const paraIdOf = (para: Element | null, child: number) => {
       if (!para) return -1 - child
@@ -1008,7 +1169,8 @@ function rowCutYs(
     }
     if (bands.length > 0) cellBands.push(bands)
     for (const list of byPara.values()) paraBands.push(list)
-    if (cellsOk) cellBoxes.push(cellBoxOf(cell as HTMLElement, entries, zoomFactor, toBand))
+    if (cellsOk)
+      cellBoxes.push(cellBoxOf(cell as HTMLElement, children, entries, zoomFactor, toBand))
   }
   const contentBottom = cellBands.reduce(
     (max, bands) => bands.reduce((m, [, b]) => Math.max(m, b), max),
@@ -1033,6 +1195,7 @@ function rowCutYs(
  *  removed here (Word aligns within each row fragment, not the whole row) */
 function cellBoxOf(
   cell: HTMLElement,
+  children: Element[],
   entries: Array<{ band: [number, number]; child: number; para: number }>,
   zoomFactor: number,
   toBand: (r: DOMRect) => [number, number],
@@ -1040,7 +1203,7 @@ function cellBoxOf(
   const va = cell.style.verticalAlign
   let alignDy = 0
   let alignFrac = 0
-  const first = cell.firstElementChild
+  const first = children[0]
   if ((va === 'middle' || va === 'bottom') && first && entries.length > 0) {
     alignFrac = va === 'middle' ? 0.5 : 1
     // rects are zoomed, computed lengths are not
@@ -1058,7 +1221,7 @@ function cellBoxOf(
         band: [e.band[0] - alignDy, e.band[1] - alignDy] as [number, number],
       }))
     : entries
-  const childBox = Array.from(cell.children, (ch): [number, number] => {
+  const childBox = children.map((ch): [number, number] => {
     const [t, b] = toBand(ch.getBoundingClientRect())
     return [t - alignDy, b - alignDy]
   })
@@ -1066,12 +1229,9 @@ function cellBoxOf(
   // last line or the paragraph does not end on the page; a continuation that
   // opens at a new paragraph keeps that paragraph's space-before, except when
   // the previous paragraph's HTML auto space-after already collapsed it
-  const childAfter = Array.from(
-    cell.children,
-    (ch) => parseFloat(getComputedStyle(ch).marginBottom) || 0,
-  )
-  const childBefore = Array.from(cell.children, (ch, i) =>
-    i > 0 && cell.children[i - 1].classList.contains('sp-auto-a')
+  const childAfter = children.map((ch) => parseFloat(getComputedStyle(ch).marginBottom) || 0)
+  const childBefore = children.map((ch, i) =>
+    i > 0 && children[i - 1].classList.contains('sp-auto-a')
       ? 0
       : parseFloat(getComputedStyle(ch).marginTop) || 0,
   )
@@ -1374,7 +1534,10 @@ function lineStartCharOffset(node: Text, lineTop: number, zoomFactor: number): n
   return ans
 }
 
-const toAnchor = (ln: { node: Text | Element; top: number }, zoomFactor: number): LineAnchor =>
+export const lineRectAnchor = (
+  ln: { node: Text | Element; top: number },
+  zoomFactor: number,
+): LineAnchor =>
   ln.node instanceof Element
     ? { node: ln.node, charOffset: 0 }
     : { node: ln.node, charOffset: lineStartCharOffset(ln.node, ln.top, zoomFactor) }
@@ -1391,7 +1554,7 @@ export function lineStartAnchor(
   rectsOf: DomLineRectsFn = domLineRects,
 ): LineAnchor | null {
   for (const ln of rectsOf(el, zoomFactor)) {
-    if (Math.abs(ln.offset - offsetInBlock) < 1.5) return toAnchor(ln, zoomFactor)
+    if (Math.abs(ln.offset - offsetInBlock) < 1.5) return lineRectAnchor(ln, zoomFactor)
   }
   return null
 }
@@ -1404,7 +1567,7 @@ export function nextLineAnchor(
   rectsOf: DomLineRectsFn = domLineRects,
 ): LineAnchor | null {
   for (const ln of rectsOf(el, zoomFactor)) {
-    if (ln.offset >= offsetInBlock - 1.5) return toAnchor(ln, zoomFactor)
+    if (ln.offset >= offsetInBlock - 1.5) return lineRectAnchor(ln, zoomFactor)
   }
   return null
 }
@@ -1462,7 +1625,11 @@ function cellContentBottom(cell: Element): number {
  */
 function insideVerticalMerge(row: Element): boolean {
   const table = (row as HTMLTableRowElement).closest('table')
-  const rows = table ? Array.from(table.rows) : []
+  const rows = table
+    ? Array.from(table.rows).filter(
+        (tr) => !tr.classList.contains('page-gap') && !tr.classList.contains('page-repeat-header'),
+      )
+    : []
   const i = rows.indexOf(row as HTMLTableRowElement)
   if (i < 0) return false
   for (let k = 0; k <= i; k++) {

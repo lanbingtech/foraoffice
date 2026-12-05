@@ -1,6 +1,7 @@
 // Field-code display (PAGE, TOC, REF, ...) and TOC entry numbering.
 import { inlineEqFieldResults } from './eq-field'
 import { computeListMarkers, type ListItemRef } from './list-markers'
+import { fieldInstructions } from './parse-props'
 import { decodeEntities, plainText } from './parse-xml-text'
 import type { Block, FieldDisplay, NumberingDef, StyleInfo, TabStop } from './types'
 import {
@@ -148,7 +149,8 @@ const DEL_WRAPPER_RE = /<w:del(?:\s[^>]*)?(?<!\/)>[\s\S]*?<\/w:del>/g
  * as if the attribute were absent.
  */
 export function tagAttr(xml: string, tag: string, name: string): string | undefined {
-  return new RegExp(`<${tag}\\b[^>]*\\s${name}=(["'])([^"']*)\\1`).exec(xml)?.[2]
+  const match = new RegExp(`<${tag}\\b[^>]*\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(xml)
+  return match?.[1] ?? match?.[2]
 }
 
 /** direct paragraph geometry Word applies over the style: before/after spacing and w:ind
@@ -292,9 +294,12 @@ export function fieldDisplayOf(
     const re =
       /<w:(?:t|delText)(?:\s[^>]*)?>([\s\S]*?)<[/]w:(?:t|delText)>|<w:tab\s*[/]>|<w:tab>\s*<[/]w:tab>/g
     let m: RegExpExecArray | null
+    let pageStart = 0
     while ((m = re.exec(deleted ? xml : live)) !== null) {
-      if (m[1] === undefined) segs.push('')
-      else segs[segs.length - 1] += m[1]
+      if (m[1] === undefined) {
+        segs.push('')
+        pageStart = re.lastIndex
+      } else segs[segs.length - 1] += m[1]
     }
     const right = segs.length > 1 ? segs.pop()! : ''
     const numTab = tocNumTabOf(pPr, styles?.get(styleId), eff.tabStops)
@@ -315,7 +320,20 @@ export function fieldDisplayOf(
       .map((s) => decodeEntities(s).trim())
       .filter(Boolean)
       .join(' ')
-    const anchor = /<w:hyperlink [^>]*w:anchor="([^"]+)"/.exec(xml)?.[1]
+    const anchor = decodeEntities(tagAttr(xml, 'w:hyperlink', 'w:anchor') ?? '')
+    let pageRef: string | undefined
+    if (pageStart && !anchor && !deleted) {
+      const pageXml = live.slice(pageStart)
+      const simple = tagAttr(pageXml, 'w:fldSimple', 'w:instr')
+      const instructions = simple ? [decodeEntities(simple)] : fieldInstructions(pageXml)
+      for (const instr of instructions) {
+        const target =
+          /^\s*PAGEREF\s+(?:"([^"]+)"|([^\s\\"]+))(?:\s+\\h|\s+\\\*\s+(?:MERGEFORMAT|CHARFORMAT))*\s*$/i.exec(
+            instr,
+          )
+        if (target) pageRef = target[1] ?? target[2]
+      }
+    }
     // direct pPr/run metrics: Word sizes TOC lines by them while the style
     // (html2docx exports) often carries nothing
     const rightTab = tocRightTabOf(pPr, styles?.get(styleId), eff.tabStops)
@@ -346,6 +364,7 @@ export function fieldDisplayOf(
       ...(num && numTab ? { numTabTwips: Math.max(0, numTab - firstLineStart) } : {}),
       ...(firstLine ? { hangTwips: firstLine } : {}),
       ...(anchor ? { anchor } : {}),
+      ...(pageRef ? { pageRef } : {}),
       ...(deleted ? { deleted } : {}),
       ...(deleted && /<w:del\b[^>]*\/>/.test(pPr) ? { markDeleted: true } : {}),
       ...(sz > 0 ? { szHalfPoints: sz } : {}),

@@ -1,0 +1,176 @@
+import type { MountedModelWindow } from './editor/model-measure-window'
+import {
+  rowFillDecorations,
+  rowFillKey,
+  rowFillSignature,
+  type RowFillTarget,
+} from './editor/pagination-gaps'
+import { BlockIndex } from './pagination-index'
+import { outerTableRows } from './pagination-lines'
+import { noteRefOffsets } from './pagination-measure'
+import type { measureModelFlow, ModelFlowSource } from './pagination-model'
+import type { BlockBox, RowFillPatch } from './pagination-types'
+
+type ModelRowFill = Omit<RowFillPatch, 'blockTop'>
+/** Table positions belong to one immutable source document revision. */
+export type ModelRowFills = ReadonlyMap<number, readonly ModelRowFill[]>
+
+/** Resolve solver Y coordinates before a row height change moves later tables. */
+export function modelRowFills(blocks: BlockBox[], patches: readonly RowFillPatch[]): ModelRowFills {
+  const tables = new Map<number, ModelRowFill[]>()
+  if (!patches.length) return tables
+  const index = new BlockIndex(blocks)
+  for (const { blockTop, ...fill } of patches) {
+    const block = blocks[index.firstAtTop(blockTop, (b) => !!b.tableRows)]
+    if (block?.sourcePos === undefined || !block.tableRows?.[fill.row])
+      throw new Error(`Split-row patch has no source row at Y ${blockTop}, row ${fill.row}`)
+    const rows = tables.get(block.sourcePos) ?? []
+    rows.push(fill)
+    tables.set(block.sourcePos, rows)
+  }
+  for (const rows of tables.values()) rows.sort((a, b) => a.row - b.row)
+  return tables
+}
+
+/** Removing a fill also requires a new natural row measurement. */
+export function changedRowFillTables(previous: ModelRowFills, next: ModelRowFills): number[] {
+  const changed = []
+  for (const pos of new Set([...previous.keys(), ...next.keys()])) {
+    const a = previous.get(pos)
+    const b = next.get(pos)
+    if (
+      !a ||
+      !b ||
+      a.length !== b.length ||
+      a.some((f, i) => rowFillSignature(f) !== rowFillSignature(b[i]))
+    )
+      changed.push(pos)
+  }
+  return changed
+}
+
+function windowRowTargets(window: MountedModelWindow, tables: ModelRowFills): RowFillTarget[] {
+  const { view, sourceFrom } = window
+  const targets: RowFillTarget[] = []
+  view.state.doc.forEach((_node, pos) => {
+    const fills = tables.get(sourceFrom + pos)
+    if (!fills) return
+    const table = view.nodeDOM(pos)
+    if (!(table instanceof HTMLElement)) throw new Error('Missing table in model window')
+    const rows = outerTableRows(table)
+    for (const fill of fills) {
+      const el = rows[fill.row]
+      if (!el)
+        throw new Error(`Missing row ${fill.row} of table at source position ${sourceFrom + pos}`)
+      targets.push({ el, ...fill })
+    }
+  })
+  return targets
+}
+
+/** Replace all fills in this window, including clearing inherited fills. The
+ * shared PM row resolver skips DOM-only rows just as it does in the editor. */
+export function applyModelRowFills(window: MountedModelWindow, tables: ModelRowFills): void {
+  const { view } = window
+  const next = rowFillDecorations(view, windowRowTargets(window, tables))
+  if (next) view.updateState(view.state.apply(view.state.tr.setMeta(rowFillKey, next)))
+}
+
+type Geometry = Awaited<ReturnType<typeof measureModelFlow>>
+
+/** Re-read changed native tables. In normal block flow a row height delta
+ * translates following blocks without changing their internal layout. A table
+ * sharing float/join geometry needs the ordinary bounded measurement pass. */
+export async function remeasureModelRowFillTables(
+  source: ModelFlowSource,
+  previous: Geometry,
+  changedPositions: readonly number[],
+  previousFills?: ModelRowFills,
+): Promise<Geometry | null> {
+  source.signal.throwIfAborted()
+  if (!changedPositions.length) return previous
+  const changed = new Set(changedPositions)
+  const targets = previous.blocks.filter(
+    (b) => b.sourcePos !== undefined && changed.has(b.sourcePos),
+  )
+  if (
+    targets.length !== changed.size ||
+    previous.blocks.some((b) => b.sourcePos === undefined || b.domHeight === undefined) ||
+    targets.some((b) => b.sourceKind !== 'table' || b.floated || b.floatTable || b.measureSpan) ||
+    previous.floats.some((f) => changed.has(f.sourcePos))
+  )
+    return null
+
+  const ordinals = new Map<number, number>()
+  source.doc.forEach((_node, pos, i) => {
+    if (changed.has(pos)) ordinals.set(pos, i)
+  })
+  const updates = new Map<number, BlockBox>()
+  try {
+    for (const table of targets) {
+      source.signal.throwIfAborted()
+      const pos = table.sourcePos!
+      const index = ordinals.get(pos)
+      if (index === undefined) throw new Error('Table does not belong to the measured document')
+      const window = source.window.render(
+        Math.max(0, index - 1),
+        Math.min(source.doc.childCount, index + 2),
+      )
+      await source.prepare(window, source.rowFills)
+      source.signal.throwIfAborted()
+      if (
+        previousFills &&
+        !rowFillDecorations(window.view, windowRowTargets(window, previousFills))
+      )
+        continue
+      const el = window.view.nodeDOM(pos - window.sourceFrom)
+      if (!(el instanceof HTMLElement) || !el.matches('table')) return null
+      const { height: domHeight, width } = el.getBoundingClientRect()
+      if (table.fixedWidthPx !== undefined && Math.abs(width - table.fixedWidthPx) > 0.01)
+        return null
+      const updated = { ...table, height: table.height + (domHeight - table.domHeight!), domHeight }
+      // Cell content and split-extra may change even at unchanged table height.
+      delete updated.tableRows
+      delete updated.lineLeadPx
+      if (table.noteBands) {
+        const offsets = noteRefOffsets(el, 1)
+        if (offsets.length !== table.noteBands.length) return null
+        updated.noteBands = table.noteBands.map((band, i) => ({ ...band, offset: offsets[i] }))
+      }
+      updates.set(pos, updated)
+    }
+  } finally {
+    source.window.destroy()
+  }
+  if (!updates.size) return previous
+
+  let shift = 0
+  let totalHeight = 0
+  let oldHeight = 0
+  const shifts: { pos: number; after: number }[] = []
+  const blocks = previous.blocks.map((b) => {
+    const pos = b.sourcePos!
+    const next = updates.get(pos) ?? b
+    // Group-independent floats later in the document move with their anchors.
+    const block = { ...next, top: b.top + shift }
+    if (b.floatBottom !== undefined) block.floatBottom = b.floatBottom + shift
+    const padding = (b.leadFoldPx ?? 0) + (b.floatShiftPx ?? 0)
+    oldHeight = Math.max(oldHeight, b.top + padding + b.domHeight!)
+    totalHeight = Math.max(totalHeight, block.top + padding + next.domHeight!)
+    if (next.domHeight !== b.domHeight) {
+      shift += next.domHeight! - b.domHeight!
+      shifts.push({ pos, after: shift })
+    }
+    return block
+  })
+  if (Math.abs(oldHeight - previous.totalHeight) > 0.01) return null
+  // The source traversal emits floats in document order, including zero-height
+  // wrappers that own no BlockBox.
+  let i = 0
+  const floats = previous.floats.map((f) => {
+    while (i < shifts.length && shifts[i].pos < f.sourcePos) i++
+    const dy = i ? shifts[i - 1].after : 0
+    return { ...f, top: f.top + (f.pinned ? 0 : dy), anchorTop: f.anchorTop + dy }
+  })
+  return { ...previous, blocks, totalHeight, floats }
+}

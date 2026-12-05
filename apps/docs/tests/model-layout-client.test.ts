@@ -1,0 +1,116 @@
+﻿import { Schema } from '@tiptap/pm/model'
+import { expect, it, vi } from 'vitest'
+import {
+  connectModelLayout,
+  layoutAppearance,
+  layoutInputRange,
+} from '../src/renderer/model-layout-client'
+import type { ModelLayoutEnvironment } from '../src/renderer/model-layout-environment'
+import type {
+  LayoutRequest,
+  LayoutResponse,
+  WireLayout,
+} from '../src/renderer/model-layout-protocol'
+
+import { buildBlockPlan } from '../src/renderer/pagination-plan'
+
+const schema = new Schema({
+  nodes: {
+    doc: { content: 'paragraph+' },
+    paragraph: { content: 'text*', attrs: { invisibleMarker: { default: false } } },
+    text: {},
+  },
+})
+const para = (text: string) => schema.node('paragraph', null, schema.text(text))
+const settings = {
+  sections: [],
+  geoms: [],
+  hfHeights: [],
+  endnotes: [],
+  noteSeparatorHeight: 0,
+  bottomOverhang: 0,
+  cuts: {},
+}
+
+it('streams the complete initial input and only the modified ordinal interval on the next solve', async () => {
+  const a = para('head'),
+    b = para('middle'),
+    c = para('tail')
+  const marker = schema.node('paragraph', { invisibleMarker: true })
+  const first = schema.node('doc', null, [a, b, marker, c]),
+    next = schema.node('doc', null, [a, para('edited'), marker, c])
+  expect(layoutInputRange(first, next)).toEqual({ from: 1, end: 2, remove: 1 })
+  let worker: MessagePort | undefined
+  const received: LayoutRequest[] = []
+  const messages = vi.spyOn(window, 'postMessage').mockImplementation(((
+    data: unknown,
+    _origin: string,
+    ports: Transferable[],
+  ) => {
+    if (
+      typeof data !== 'object' ||
+      data === null ||
+      !('type' in data) ||
+      data.type !== 'docs:connect-layout'
+    )
+      return
+    worker = ports[0] as MessagePort
+    const port = worker
+    port.onmessage = ({ data }: MessageEvent<LayoutRequest>) => {
+      received.push(data)
+      if (data.type === 'solve')
+        port.postMessage({
+          type: 'layout',
+          revision: data.revision,
+          publication: 1,
+          partial: false,
+          layout: { blocks: [] } as unknown as WireLayout,
+        } satisfies LayoutResponse)
+    }
+    port.start()
+    port.postMessage({ type: 'ready' } satisfies LayoutResponse)
+  }) as typeof window.postMessage)
+  const client = connectModelLayout({
+    environment: {} as ModelLayoutEnvironment,
+    appearance: layoutAppearance(document.body, {}),
+    fallback: {} as Parameters<typeof connectModelLayout>[0]['fallback'],
+    mirrorMargins: false,
+  })
+  try {
+    const published = vi.fn()
+    for (const [revision, doc] of [first, next].entries()) {
+      await client.paginate(
+        {
+          doc,
+          marginTopPx: 0,
+          plans: buildBlockPlan(doc, {
+            paraEffective: () => undefined,
+            additiveSpacing: false,
+            autoSpacingPt: 0,
+            showDeleted: false,
+          }),
+        },
+        settings,
+        revision,
+        false,
+        new AbortController().signal,
+        published,
+      )
+    }
+    expect(published).toHaveBeenCalledTimes(2)
+    const begin = received.filter((m) => m.type === 'begin')
+    expect(begin.map((m) => [m.from, m.remove])).toEqual([
+      [0, 0],
+      [1, 1],
+    ])
+    expect(received.filter((m) => m.type === 'append').map((m) => m.blocks.length)).toEqual([4, 1])
+    expect(received.filter((m) => m.type === 'solve').at(-1)?.following?.index).toBe(3)
+    const oldRead = client.page(1, 1, 2)
+    client.cancel(1)
+    await expect(oldRead).rejects.toMatchObject({ name: 'AbortError' })
+  } finally {
+    client.destroy()
+    worker?.close()
+    messages.mockRestore()
+  }
+})

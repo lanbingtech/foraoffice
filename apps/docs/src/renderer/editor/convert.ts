@@ -1373,6 +1373,16 @@ export function tableModelToPmNode(
       // w:tblpPr supersedes w:tblInd: a float keeps only the legacy cell-margin hang
       indentTwips:
         tblFloat && !(legacyIndent && marginHungFloat(model)) ? null : (model.indentTwips ?? null),
+      legacyIndentOffset: legacyIndent
+        ? -(
+            legacyIndentTable({
+              ...sourceModel,
+              align: 'left',
+              floatSide: undefined,
+              indentTwips: 0,
+            }).indentTwips ?? 0
+          )
+        : 0,
       tblStyleId: model.tblStyleId ?? null,
       tblLook: model.tableLook ?? null,
       tblLookEdited: false,
@@ -1582,6 +1592,10 @@ export function tableStructureSignature(table: PmNode): string {
     tblFloatVertAnchor: table.attrs?.tblFloatVertAnchor ?? null,
     tblFloatDistance: table.attrs?.tblFloatDistance ?? null,
     tblFloatEdited: table.attrs?.tblFloatEdited ?? false,
+    ...(table.attrs?.authoredIndentTwips != null
+      ? { indentTwips: table.attrs.authoredIndentTwips }
+      : {}),
+    ...(table.attrs?.tblFloatXEdited ? { tblFloatXEdited: true } : {}),
     tblLook: table.attrs?.tblLook ?? null,
     tblLookEdited: table.attrs?.tblLookEdited ?? false,
     tblCaption: table.attrs?.tblCaption ?? null,
@@ -2195,6 +2209,10 @@ export function pmTableToModel(table: PmNode): TableModel {
     // explicit only when set ('left' = remove w:jc); null leaves the original
     // tblPr untouched so unmapped w:jc values (e.g. 'start') survive rebuilds
     ...(table.attrs?.tblAlign ? { align: table.attrs.tblAlign as TableModel['align'] } : {}),
+    ...(table.attrs?.authoredIndentTwips != null
+      ? { indentTwips: Number(table.attrs.authoredIndentTwips) }
+      : {}),
+    ...(table.attrs?.tblFloatXEdited ? { floatXTwips: Number(table.attrs.tblFloatXTwips) } : {}),
     ...(tablePropsEdited('tblAutoFitEdited')
       ? { autoFit: table.attrs?.tblAutoFit as NonNullable<TableModel['autoFit']> }
       : {}),
@@ -2247,6 +2265,10 @@ export function runsToInline(runs: Run[], commentEndOffsets?: Record<string, num
     runStart = commentEndOffsets && run.commentEndTextOffsets ? inlineSize() : 0
     const marks = runMarks(run)
     const atomMarks = marks.length > 0 ? { marks } : {}
+    if (run.emptySdtXml) {
+      nodes.push({ type: 'emptyInlineSdt', ...atomMarks, attrs: { xml: run.emptySdtXml } })
+      continue
+    }
     if (run.math) {
       nodes.push({
         type: 'docInlineMath',
@@ -2380,6 +2402,9 @@ function styleXorValue(run: Run, key: 'bold' | 'italic'): boolean | null {
 function runMarks(run: Run): PmMark[] {
   const marks: PmMark[] = []
   const cs = run.effective?.cs ? run.effective : undefined
+  run.inlineSdt?.forEach((shell, depth) =>
+    marks.push({ type: 'inlineSdt', attrs: { shell, depth } }),
+  )
   if (run.bold) marks.push({ type: 'bold' })
   if (run.italic) marks.push({ type: 'italic' })
   if (run.underline) marks.push({ type: 'underline' })
@@ -2397,7 +2422,12 @@ function runMarks(run: Run): PmMark[] {
   if (run.refField !== undefined)
     marks.push({
       type: 'refField',
-      attrs: { name: run.refField, instr: run.refInstr ?? null, dirty: run.fldDirty === true },
+      attrs: {
+        name: run.refField,
+        instr: run.refInstr ?? null,
+        dirty: run.fldDirty === true,
+        resultGroup: run.fieldResultGroup ?? null,
+      },
     })
   if (run.sym) marks.push({ type: 'docSym', attrs: { font: run.sym.font, char: run.sym.char } })
   if (run.instrField !== undefined) {
@@ -2416,6 +2446,7 @@ function runMarks(run: Run): PmMark[] {
       attrs: {
         instr: run.instrField,
         beginXml: run.fldBeginXml ?? null,
+        resultGroup: run.fieldResultGroup ?? null,
         dirty: run.fldDirty === true,
         fieldId,
         fieldPart: run.zoteroFieldPart ?? null,
@@ -4040,8 +4071,8 @@ function nodeFormat(node: PmNode): ParaFormat | undefined {
   // on both sides. Before this, the signature compared the effective value with
   // the direct one, so every style-inherited paragraph looked edited and an
   // untouched document came back carrying a frozen direct indent.
-  const firstLineChars = Number(node.attrs?.indentFirstLineChars)
-  if (Number.isFinite(firstLineChars) && firstLineChars > 0) {
+  const firstLineChars = Number(node.attrs?.indentFirstLineChars ?? NaN)
+  if (Number.isFinite(firstLineChars) && firstLineChars >= 0) {
     format.charIndents = { ...format.charIndents, firstLine: firstLineChars }
     format.directCharIndents = { ...format.directCharIndents, firstLine: firstLineChars }
   }
@@ -4304,6 +4335,10 @@ function newPictureXml(node: PmNode): string {
 export function inlineToRuns(content: PmNode[]): Run[] {
   const runs: Run[] = []
   for (const node of content) {
+    if (node.type === 'emptyInlineSdt') {
+      runs.push({ ...atomBase(node), text: '', emptySdtXml: String(node.attrs?.xml) })
+      continue
+    }
     if (node.type === 'hardBreak') {
       // the break lives inside the preceding m:oMath fragment, which saves verbatim
       if (node.attrs?.mathBreak) continue
@@ -4442,6 +4477,11 @@ function atomBase(node: PmNode): Partial<Run> {
 
 function runFromMarks(text: string, marks: PmMark[]): Run {
   const run: Run = { text }
+  if (marks.some((m) => m.type === 'inlineSdt'))
+    run.inlineSdt = marks
+      .filter((m) => m.type === 'inlineSdt')
+      .sort((a, b) => Number(a.attrs?.depth) - Number(b.attrs?.depth))
+      .map((m) => m.attrs?.shell as NonNullable<Run['inlineSdt']>[number])
   for (const mark of marks) {
     if (mark.type === 'redaction') {
       // rawRPr is the whole story: it carries both the w:bdr Word draws and the
@@ -4464,6 +4504,8 @@ function runFromMarks(text: string, marks: PmMark[]): Run {
       }
     } else if (mark.type === 'refField') {
       run.refField = String(mark.attrs?.name ?? '')
+      if (mark.attrs?.resultGroup)
+        run.fieldResultGroup = mark.attrs.resultGroup as Run['fieldResultGroup']
       if (mark.attrs?.instr) run.refInstr = String(mark.attrs.instr)
       if (mark.attrs?.dirty === true) run.fldDirty = true
     } else if (mark.type === 'docSym') {
@@ -4472,6 +4514,8 @@ function runFromMarks(text: string, marks: PmMark[]): Run {
         run.text = symbolGlyph(run.sym.font, run.sym.char) ?? run.text
     } else if (mark.type === 'instrField') {
       run.instrField = String(mark.attrs?.instr ?? '')
+      if (mark.attrs?.resultGroup)
+        run.fieldResultGroup = mark.attrs.resultGroup as Run['fieldResultGroup']
       if (mark.attrs?.beginXml) run.fldBeginXml = String(mark.attrs.beginXml)
       if (mark.attrs?.dirty === true) run.fldDirty = true
       if (/^\s*(?:ADDIN\s+)?(?:ZOTERO_|CSL_)/i.test(run.instrField)) {
@@ -4571,6 +4615,8 @@ function mergeRuns(runs: Run[]): Run[] {
     // reference markers / index entries / inline math / fields are atomic and
     // never merge — two identical FORMCHECKBOX runs must stay two fields
     const atomic =
+      run.emptySdtXml ||
+      prev?.emptySdtXml ||
       run.noteRef ||
       run.xeTerm !== undefined ||
       run.instrField !== undefined ||
@@ -4633,8 +4679,11 @@ function runStyleKey(run: Run): string {
     run.refField ?? null,
     run.instrField ?? null,
     run.fldBeginXml ?? null,
+    run.fieldResultGroup ?? null,
     run.fldDirty ?? null,
     run.sdtCheckboxXml ?? null,
+    run.inlineSdt ?? null,
+    run.emptySdtXml ?? null,
     run.math?.omml ?? null,
     run.sym ? [run.sym.font, run.sym.char] : null,
     run.ruby?.xml ?? null,
@@ -4662,11 +4711,33 @@ function revisionKey(run: Run): string | null {
 // ---- signatures: "did the user actually change this block?" ----
 
 function normalizedRuns(runs: Run[]): unknown[] {
+  // Parser occurrence numbers are document-wide. A save/reopen can renumber
+  // them after an earlier edit without changing any control in this paragraph.
+  const occurrences = new Map<number, number>()
+  const fields = new Map<number, number>()
+  const fieldMembership = (r: Run) => {
+    if (!r.fieldResultGroup) return null
+    const { id, outerDepth } = r.fieldResultGroup
+    if (!fields.has(id)) fields.set(id, fields.size)
+    return [fields.get(id), outerDepth]
+  }
+  const membership = (r: Run) =>
+    r.inlineSdt?.map(({ occurrence, openXml, closeXml }) => {
+      if (!occurrences.has(occurrence)) occurrences.set(occurrence, occurrences.size)
+      return [occurrences.get(occurrence), openXml, closeXml]
+    }) ?? null
   return mergeRuns(runs).map((r) =>
     // a picture/rule run's rPr-derived display fields do not survive the image
     // node round trip; its identity is the fragment plus the raw rPr it re-emits
     r.text === '' && r.image
-      ? ['image', r.rawRPr ?? null, r.image.xml, r.link?.href ?? null, revisionKey(r)]
+      ? [
+          'image',
+          r.rawRPr ?? null,
+          r.image.xml,
+          r.link?.href ?? null,
+          revisionKey(r),
+          membership(r),
+        ]
       : [
           r.text,
           // Managed values are merged into the retained source XML on save.
@@ -4694,8 +4765,11 @@ function normalizedRuns(runs: Run[]): unknown[] {
           r.instrField ?? null,
           r.zoteroFieldPart ?? null,
           r.fldBeginXml ?? null,
+          fieldMembership(r),
           r.fldDirty ?? null,
           r.sdtCheckboxXml ?? null,
+          membership(r),
+          r.emptySdtXml ?? null,
           r.math?.omml ?? null,
           r.sym ? [r.sym.font, r.sym.char] : null,
           r.ruby?.xml ?? null,

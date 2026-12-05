@@ -2,6 +2,29 @@
 import type { DocsErrorCode, DocsSaveOutcome } from './operation-result'
 import type { Lang } from '@genoffice/i18n'
 
+export const PDF_PRINT_GROUP_PAGES = 10
+
+export interface ImageExportTarget {
+  rasterBatches?: true
+  dir: string
+  pdfPath: string
+  /** This host supports bounded binary reads and discard-only temp cleanup. */
+  chunkedPdf?: true
+}
+
+export type ImageExportBatch =
+  | { pdfPath: string; finish: true }
+  | {
+      pdfPath: string
+      baseName: string
+      first: number
+      pages: number
+      total: number
+      w: number
+      h: number
+      scale: number
+    }
+
 export interface OpenFileResult {
   path: string
   name: string
@@ -662,6 +685,12 @@ export interface DocsEditorApi {
   ): Promise<{ ok: boolean; error?: string }>
   /** installed printers for the in-app print dialog */
   listPrinters(): Promise<PrinterInfo[]>
+  getPrintPaper?(job: PrintJobOptions): Promise<PrintPaper | null>
+  printPdfParts?(
+    parts: string[],
+    job: PrintJobOptions,
+    paper: PrintPaper,
+  ): Promise<{ ok: boolean; error?: string }>
   /** render the document to PDF and ask where to save; size in twips.
    *  outPath is only honored when a previous export dialog chose that exact path */
   exportPdf(
@@ -699,9 +728,19 @@ export interface DocsEditorApi {
   ): Promise<{ ok: boolean; path?: string; error?: string }>
   /** Export as images: the folder picker plus a pre-authorized temp PDF path the
    *  regular PDF export writes to silently (no reveal, no open) */
-  pickExportImagesTarget(): Promise<{ dir: string; pdfPath: string } | null>
+  pickExportImagesTarget(): Promise<ImageExportTarget | null>
+  exportImageBatch?(
+    batch: ImageExportBatch,
+  ): Promise<{ ok: boolean; error?: string; retryCapture?: boolean }>
+  readExportPdfChunk?(
+    pdfPath: string,
+    offset: number,
+  ): Promise<{ data: Uint8Array; fileSize: number }>
   /** Read back and delete the temp PDF written for an image export */
-  takeExportPdf(pdfPath: string): Promise<{ ok: boolean; base64?: string; error?: string }>
+  takeExportPdf(
+    pdfPath: string,
+    discardOnly?: boolean,
+  ): Promise<{ ok: boolean; base64?: string; error?: string }>
   /** Write one page PNG into the folder chosen by pickExportImagesTarget */
   writeExportImage(
     dir: string,

@@ -1,4 +1,5 @@
 // Modified for ForaOffice: existing object gestures address the pressed drawing child.
+import { displayedCanvasScale } from '../canvas-scale'
 import { Plugin } from '@tiptap/pm/state'
 import type { TextboxDisplay } from '@genoffice/docx-engine'
 import { selectBoxAt } from './selected-box'
@@ -43,7 +44,7 @@ export function drawingChildInteraction(): Plugin {
           view.focus()
           const gestureDoc = view.state.doc
           const zoomEl = wrapper.closest<HTMLElement>('.doc-zoom')
-          const zoom = zoomEl ? parseFloat(getComputedStyle(zoomEl).zoom) || 1 : 1
+          const zoom = displayedCanvasScale(zoomEl)
           const x = event.clientX
           const y = event.clientY
           const rect = el.getBoundingClientRect()

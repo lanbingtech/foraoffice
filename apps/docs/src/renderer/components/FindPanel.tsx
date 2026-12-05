@@ -4,6 +4,7 @@ import type { Editor } from '@tiptap/core'
 import { TextSelection, type Transaction } from '@tiptap/pm/state'
 import { useI18n, type StringKey } from '../i18n/locale'
 import { searchPluginKey } from '../editor/extensions'
+import { mountedDocumentPresentation } from '../editor/document-presentation'
 import {
   HIGHLIGHT_CAP,
   RESULTS_LIST_CAP,
@@ -105,6 +106,11 @@ function jumpTo(editor: Editor, pos: number): void {
   const { state, view } = editor
   const clamped = Math.max(0, Math.min(pos, state.doc.content.size))
   const sel = TextSelection.near(state.doc.resolve(clamped), 1)
+  const body = mountedDocumentPresentation(editor)
+  if (body?.select) {
+    body.select(sel, true)
+    return
+  }
   view.dispatch(state.tr.setSelection(sel).scrollIntoView())
   const { node } = view.domAtPos(sel.from)
   const el = node instanceof HTMLElement ? node : node.parentElement
@@ -411,10 +417,9 @@ export function FindPanel({
     if (target === 'page' || target === 'section') {
       if (!lay) return setGotoMiss(true)
       positions = target === 'page' ? pagePositions(view, lay) : sectionPositions(view, lay)
-      const bi = blockIndexAtPos(view, lay, caret)
       current =
-        target === 'page'
-          ? pageOfBlock(lay, Math.max(bi, 0)) - 1
+        target === 'page' && lay.pageStarts?.document !== view.state.doc
+          ? pageOfBlock(lay, Math.max(blockIndexAtPos(view, lay, caret), 0)) - 1
           : Math.max(0, lastAtOrBefore(positions, caret))
     } else if (target === 'line') {
       if (!lay) return setGotoMiss(true)

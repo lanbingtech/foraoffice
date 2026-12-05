@@ -9,6 +9,7 @@ import type { LayoutBatch } from './pagination-gaps'
 import { columnDecoration, mapColumnDecorations } from './column-layout-recovery'
 
 const key = new PluginKey<DecorationSet>('columnLayout')
+export { key as columnLayoutKey }
 
 /**
  * Mixed-column canvas layout (documents whose sections disagree on column

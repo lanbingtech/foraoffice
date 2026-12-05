@@ -1,3 +1,4 @@
+import { displayedCanvasScale } from '../canvas-scale'
 import type { Fragment, Node as PmNode, Schema } from '@tiptap/pm/model'
 import type { Command, EditorState, Transaction } from '@tiptap/pm/state'
 import { NodeSelection, TextSelection } from '@tiptap/pm/state'
@@ -451,7 +452,7 @@ function rowRange(rect: ReturnType<typeof selectedRect>): [number, number] {
 
 function zoomOf(view: EditorView): number {
   const zoomEl = view.dom.closest('.doc-zoom') as HTMLElement | null
-  return zoomEl ? parseFloat(getComputedStyle(zoomEl).zoom || '1') || 1 : 1
+  return displayedCanvasScale(zoomEl)
 }
 
 /** Distribute Rows Evenly: the selected rows (or all) take their measured average height */

@@ -14,9 +14,29 @@ export interface LineBox {
   height: number
   lead?: boolean
 }
+/** Natural ink in block-local coordinates, independent of page capacity. */
+export interface ParagraphLineSample {
+  boundaries: number[]
+  lead: number
+  /** PM offsets from the block start for the second and later visual lines. */
+  continuationOffsets?: number[]
+  soleLine?: { top: number; bottom: number; replaced: boolean }
+}
 export interface BlockBox {
+  paragraphLines?: ParagraphLineSample
   top: number
   height: number
+  /** A source block survives release of its measurement window. Virtual endnote
+   * and float-spill blocks have no source. Unsaved paragraphs have one. */
+  sourceKind?: 'body' | 'table'
+  /** Anchored shapes never split. A protected image only splits when oversized. */
+  lineSampleKind?: 'atomic' | 'protectedImage'
+  /** The measured height already includes the renderer's oversize clip. */
+  clipMarked?: true
+  /** Position before the block in the ProseMirror revision that supplied its plan. */
+  sourcePos?: number
+  /** Source block ordinals sharing float or joined-paragraph layout [first, end). */
+  measureSpan?: { first: number; end: number }
   /** paragraph pageBreakBefore: force a page break before the block */
   breakBefore?: boolean
   /** breakBefore comes from a leading w:br (real break character, not the
@@ -152,6 +172,8 @@ export interface BlockBox {
    *  at the page lead / a forced section start. Plan-less blocks read the
    *  computed margin there instead. */
   marginBeforePx?: number
+  /** Computed bottom margin retained when releasing a measurement window. */
+  marginAfterPx?: number
   /** BlockPlan.dropAtPageTop of a planned block: a natural page lead drops its
    *  space before (absent for plan-less blocks: the section rule decides) */
   dropAtPageTop?: boolean
@@ -215,6 +237,21 @@ export interface BlockBox {
   cellWidowOff?: true
 }
 
+/** Mounted measurements can still be used directly by the editor and print preview. */
+export function blockSourceKind(block: BlockBox): BlockBox['sourceKind'] {
+  if (block.sourceKind || !block.el) return block.sourceKind
+  return block.el.tagName === 'TABLE' ? 'table' : 'body'
+}
+
+/** Transfer settled pagination inputs when discarding the measurement window.
+ * The retained record owns the existing row and line arrays; a new measurement
+ * must use fresh records if both revisions need to survive. */
+export function retainBlockGeometry(block: BlockBox): Omit<BlockBox, 'el' | 'shadowScrape'> {
+  const { el: _el, shadowScrape: _shadowScrape, ...geometry } = block
+  geometry.sourceKind = blockSourceKind(block)
+  return geometry
+}
+
 /** Model-side keep policy of one table row (pagination-plan.ts) */
 export interface RowPlan {
   isHeader: boolean
@@ -235,6 +272,8 @@ export interface RowPlan {
 export interface TableRowBox {
   /** row height (px) */
   height: number
+  /** Portion of this row's pagination pitch outside its tr border box, in unscaled px. */
+  outsideRowPx?: number
   /** cantSplit: the row cannot be broken internally (whole row stays on one page) */
   cantSplit?: boolean
   /** tblHeader: the row is a header row, repeated at the top of the next page after a break */
@@ -413,8 +452,9 @@ export interface RowFillPatch {
   blockTop: number
   /** row index (same tr filtering/order as domTableRows) */
   row: number
-  /** row total target height (px); the DOM tr gets it as a minimum */
+  /** Target pagination pitch, including any table border or spacing outside the tr. */
   targetPx: number
+  outsideRowPx?: number
   /** part of targetPx added for per-cell continuation shifts (stamped as data-split-extra) */
   extraPx?: number
 }

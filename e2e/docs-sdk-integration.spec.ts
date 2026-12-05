@@ -9,6 +9,9 @@ import { tmpdir } from 'node:os'
 import { dirname, extname, join, resolve, sep } from 'node:path'
 import JSZip from 'jszip'
 import { createRequire } from 'node:module'
+import { buildDocx } from '../packages/docx-engine/tests/helpers/build-docx'
+import { generateTocFieldXml } from '../packages/docx-engine/src/generate'
+import type { PageCut } from '../apps/docs/src/renderer/pagination-cuts'
 import type { PdfiumModule } from '../packages/pdf2docx/src'
 import type { DocsEditorHandle } from '../apps/docs/src/renderer/embedded'
 import type { DocsFileMenuAction } from '../apps/docs/src/renderer/sdk/file-menu'
@@ -120,8 +123,7 @@ test('the real Qt public SDK preserves DOCX resources and identical printed cont
   expect(decorated).toEqual(clean)
 })
 
-test('a browser host owns pathless storage while native inspection and advisory annotations keep their semantics', async () => {
-  test.setTimeout(120_000)
+async function startSdkFixture() {
   const root = resolve(__dirname, '../apps/docs/out/embedded')
   const server = createServer(async (request, response) => {
     const path = new URL(request.url ?? '/', 'http://localhost').pathname
@@ -201,6 +203,586 @@ test('a browser host owns pathless storage while native inspection and advisory 
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('No browser fixture port')
+  return { server, address }
+}
+
+test('resizing a centered cell preserves the paper and both running margins', async () => {
+  const paragraph = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`
+  // The narrower section has its own paper origin and running margins.
+  const cover =
+    '<w:p><w:pPr><w:sectPr><w:pgSz w:w="15840" w:h="8640"/><w:pgMar w:top="1008" w:bottom="1008" w:left="1008" w:right="1008"/></w:sectPr></w:pPr><w:r><w:t>Cover</w:t></w:r></w:p>'
+  const bytes = await buildDocx({
+    headerXml: paragraph('Running header'),
+    footerXml: paragraph('Running footer'),
+    sectPrXml:
+      '<w:sectPr><w:pgSz w:w="11520" w:h="8640"/><w:pgMar w:top="1008" w:bottom="1008" w:left="1008" w:right="1008" w:header="480" w:footer="480"/></w:sectPr>',
+    bodyXml: `${cover}<w:tbl><w:tblPr><w:tblW w:type="dxa" w:w="4896"/><w:jc w:val="center"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="4896"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:type="dxa" w:w="4896"/></w:tcPr>${Array.from({ length: 38 }, (_, i) => paragraph('Measured line ' + i)).join('')}</w:tc></w:tr></w:tbl>`,
+  })
+  const { server, address } = await startSdkFixture()
+  let host: SdkTestHost | undefined
+  try {
+    host = await launchSdkTestHost()
+    const page = await host.newPage({ viewport: { width: 1280, height: 900 } })
+    await page.goto(`http://127.0.0.1:${address.port}/?empty`)
+    await page.waitForFunction(() => (window as unknown as FixtureWindow).sdkReady)
+    expect(
+      await page.evaluate((data) => {
+        const { editor, fixture } = window as unknown as FixtureWindow
+        fixture.saved = data
+        return editor.documents.open()
+      }, Array.from(bytes)),
+    ).toBe(true)
+    const cell = page.locator('.ProseMirror[contenteditable=true] table.doc-table td').first()
+    const band = cell.locator('.page-gap-paper').first()
+    await expect(band.locator('.page-gap-hf')).toHaveCount(2)
+    await page.evaluate(() => document.fonts.ready)
+    await cell.locator('p').first().scrollIntoViewIfNeeded()
+    const rect = await cell.boundingBox()
+    if (!rect) throw new Error('No cell border')
+    const geometry = () =>
+      band.evaluate((el) => {
+        const paper = el.closest('.doc-page')!.getBoundingClientRect()
+        const r = el.getBoundingClientRect()
+        return [
+          r.left - paper.left,
+          r.right - paper.right,
+          ...Array.from(
+            el.querySelectorAll('.page-gap-hf'),
+            (strip) => strip.getBoundingClientRect().left - paper.left,
+          ),
+        ]
+      })
+    await expect(page.locator('.page-wrap.paper-mixed')).toBeVisible()
+    const before = await geometry()
+    expect(before[2] - before[0]).toBeGreaterThan(30)
+    const assertAligned = async () => {
+      const now = await geometry()
+      for (const [i, x] of now.entries()) expect(Math.abs(x - before[i])).toBeLessThan(1)
+    }
+    const x = rect.x + rect.width - 1
+    const y = rect.y + 8
+    await page.mouse.move(x, y)
+    await assertAligned()
+    await page.mouse.down()
+    await page.mouse.move(x - 48, y, { steps: 4 })
+    await assertAligned()
+    // Also check frames after the table node is recreated on mouseup. A
+    // later pagination pass can otherwise hide an initially misplaced strip.
+    const release = await cell.evaluateHandle((td, expected) => {
+      const pm = td.closest('.ProseMirror')!
+      const error = new Promise<number>((done) => {
+        window.addEventListener(
+          'mouseup',
+          () => {
+            let worst = 0
+            let frames = 0
+            const sample = () => {
+              const strips = pm
+                .querySelector('table.doc-table .page-gap-paper')
+                ?.querySelectorAll('.page-gap-hf')
+              if (strips?.length !== expected.length) return done(Infinity)
+              const pageLeft = pm.getBoundingClientRect().left
+              for (const [i, strip] of Array.from(strips).entries()) {
+                worst = Math.max(
+                  worst,
+                  Math.abs(strip.getBoundingClientRect().left - pageLeft - expected[i]),
+                )
+              }
+              if (++frames === 12) done(worst)
+              else requestAnimationFrame(sample)
+            }
+            requestAnimationFrame(sample)
+          },
+          { once: true, capture: true },
+        )
+      })
+      return { error }
+    }, before.slice(2))
+    await page.mouse.up()
+    expect(await release.evaluate((result) => result.error)).toBeLessThan(1)
+    await release.dispose()
+    await assertAligned()
+    expect((await cell.boundingBox())!.width).toBeLessThan(rect.width - 32)
+  } finally {
+    await host?.close()
+    await new Promise<void>((done, reject) =>
+      server.close((error) => (error ? reject(error) : done())),
+    )
+  }
+})
+
+test('column resizing reflows merged text while the cross-page gutter and running margins stay on paper', async () => {
+  const p = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`
+  const cell = (body: string, merge = '') =>
+    `<w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/>${merge}</w:tcPr>${body}</w:tc>`
+  const lines = Array.from({ length: 20 }, (_, i) => p('Continued line ' + i)).join('')
+  // The wide cover gives the narrower table section an independent physical sheet per page.
+  const cover =
+    '<w:p><w:pPr><w:sectPr><w:pgSz w:w="14400" w:h="7200"/></w:sectPr></w:pPr><w:r><w:t>Cover</w:t></w:r></w:p>'
+  const bytes = await buildDocx({
+    headerXml: p('Running header'),
+    footerXml: p('Running footer'),
+    sectPrXml:
+      '<w:sectPr><w:pgSz w:w="9000" w:h="7200"/><w:pgMar w:top="900" w:bottom="900" w:left="900" w:right="900" w:header="400" w:footer="400"/></w:sectPr>',
+    bodyXml:
+      cover +
+      '<w:tbl><w:tblPr><w:tblW w:w="6400" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="3200"/><w:gridCol w:w="3200"/></w:tblGrid>' +
+      `<w:tr>${cell(p('Wrapped words '.repeat(12)), '<w:vMerge w:val="restart"/>')}${cell(p('First'))}</w:tr>` +
+      `<w:tr>${cell('<w:p/>', '<w:vMerge/>')}${cell(p('Second'))}</w:tr>` +
+      `<w:tr>${cell(lines)}${cell(lines)}</w:tr></w:tbl>`,
+  })
+  const { server, address } = await startSdkFixture()
+  let host: SdkTestHost | undefined
+  try {
+    host = await launchSdkTestHost()
+    const page = await host.newPage({ viewport: { width: 1280, height: 900 } })
+    await page.goto(`http://127.0.0.1:${address.port}/?empty`)
+    await page.waitForFunction(() => (window as unknown as FixtureWindow).sdkReady)
+    expect(
+      await page.evaluate((data) => {
+        const { editor, fixture } = window as unknown as FixtureWindow
+        fixture.saved = data
+        return editor.documents.open()
+      }, Array.from(bytes)),
+    ).toBe(true)
+    const table = page.locator('.ProseMirror[contenteditable=true] table.doc-table')
+    const merged = table.locator('td[rowspan="2"]')
+    const header = table.locator('.page-gap-split-row [data-hf-kind="header"]').first()
+    await header.waitFor()
+    const sheetIndex = Number(await header.getAttribute('data-hf-page-idx'))
+    const runningHeader = page.locator(
+      `.ProseMirror .page-gap-hf[data-hf-kind="header"][data-hf-page-idx="${sheetIndex}"]`,
+    )
+    await page.evaluate(() => document.fonts.ready)
+    await merged.evaluate((cell) => cell.scrollIntoView({ block: 'center' }))
+    const geometry = () =>
+      runningHeader.evaluate((h, index) => {
+        const sheets = h.closest('.page-wrap')!.querySelectorAll('.page-sheet')
+        const next = sheets[index].getBoundingClientRect()
+        const prev = sheets[index - 1].getBoundingClientRect()
+        const band = h.closest('.page-gap-paper')!
+        const footer = band.querySelector('[data-hf-kind="footer"]')!
+        const scroll = h.closest('.editor-scroll')!.scrollTop
+        const paper = band.getBoundingClientRect()
+        // A stationary painted band can still cover the old line break. Read
+        // actual text ranges in both cells of the row that spans the seam.
+        const fragments = Array.from(band.closest('tr')!.cells, (td) => {
+          const lines = Array.from(td.querySelectorAll(':scope > p'), (p) => {
+            const range = document.createRange()
+            range.selectNodeContents(p)
+            return range.getBoundingClientRect()
+          })
+          return {
+            above: lines.filter((line) => line.bottom <= paper.top + 1).length,
+            below: lines.filter((line) => line.top >= paper.bottom - 1).length,
+          }
+        })
+        return {
+          fragments,
+          sheet: next.top + scroll,
+          gap: paper.top - prev.bottom,
+          footer: footer.getBoundingClientRect().bottom - prev.bottom,
+          header: h.getBoundingClientRect().top - next.top,
+        }
+      }, sheetIndex)
+    const measureCell = () =>
+      merged.evaluate((td) => {
+        const rect = td.getBoundingClientRect()
+        return {
+          x: rect.right - 1,
+          y: rect.top + 9,
+          width: rect.width,
+          textHeight: td.querySelector('p')!.getBoundingClientRect().height,
+        }
+      })
+    const cell = await measureCell()
+    // The fixture specifies a 900-twip body margin and 400-twip running
+    // margins at 100% zoom. Check the physical placement before pinning it.
+    await expect.poll(geometry).toMatchObject({
+      gap: expect.closeTo(-900 / 15, 0),
+      header: expect.closeTo(400 / 15, 0),
+      footer: expect.closeTo(-400 / 15, 0),
+    })
+    const before = await geometry()
+    const aligned = async () => {
+      const now = await geometry()
+      for (const key of ['sheet', 'gap', 'footer', 'header'] as const)
+        expect(Math.abs(now[key] - before[key]), key).toBeLessThan(2)
+      expect(now.fragments).toHaveLength(2)
+      for (const { above, below } of now.fragments) {
+        expect(above).toBeGreaterThan(0)
+        expect(below).toBeGreaterThan(0)
+        expect(above + below, 'all lines clear the paper band').toBe(20)
+      }
+      return now.fragments[0].above
+    }
+    for (const cancel of [true, false]) {
+      const { x, y } = await measureCell()
+      await page.mouse.move(x - 9, y)
+      await page.mouse.move(x, y)
+      await page.mouse.down()
+      await page.mouse.move(x - 60, y, { steps: 4 })
+      const resized = await measureCell()
+      expect(resized.width).toBeLessThan(cell.width - 50)
+      expect(resized.textHeight).toBeGreaterThan(cell.textHeight + 10)
+      expect(await aligned()).toBeLessThan(before.fragments[0].above)
+      if (cancel) await page.keyboard.press('Escape')
+      await page.mouse.up()
+      await aligned()
+      if (!cancel) {
+        expect((await measureCell()).width).toBeCloseTo(resized.width, 0)
+        await merged.locator('p').click()
+        await page.keyboard.press('ControlOrMeta+z')
+      }
+      await expect
+        .poll(async () => Math.abs((await measureCell()).width - cell.width))
+        .toBeLessThan(1)
+      await expect(aligned).toPass({ timeout: 5_000 })
+      if (!cancel) {
+        await page.keyboard.press('ControlOrMeta+Shift+z')
+        await expect.poll(async () => (await measureCell()).width).toBeCloseTo(resized.width, 0)
+        await expect(aligned).toPass({ timeout: 5_000 })
+      }
+    }
+  } finally {
+    await host?.close()
+    await new Promise<void>((done, reject) =>
+      server.close((error) => (error ? reject(error) : done())),
+    )
+  }
+})
+
+test('refreshing a page-leading TOC field keeps every paper band in the same layout pass', async () => {
+  const title = 'Chapter'
+  const entries = Array.from({ length: 30 }, () => ({ level: 1, text: title, pageNo: 99 }))
+  const bytes = await buildDocx({
+    sectPrXml:
+      '<w:sectPr><w:pgSz w:w="10800" w:h="6000"/><w:pgMar w:top="720" w:bottom="720" w:left="720" w:right="720"/></w:sectPr>',
+    bodyXml:
+      '<w:p><w:r><w:t>Edit here</w:t></w:r></w:p>' +
+      generateTocFieldXml(entries).join('') +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:pageBreakBefore/></w:pPr><w:r><w:t>${title}</w:t></w:r></w:p>`,
+  })
+  const { server, address } = await startSdkFixture()
+  let host: SdkTestHost | undefined
+  try {
+    host = await launchSdkTestHost()
+    const page = await host.newPage()
+    await page.goto(`http://127.0.0.1:${address.port}/?empty`)
+    await page.waitForFunction(() => (window as unknown as FixtureWindow).sdkReady)
+    expect(
+      await page.evaluate((data) => {
+        const w = window as unknown as FixtureWindow
+        w.fixture.saved = data
+        return w.editor.documents.open()
+      }, Array.from(bytes)),
+    ).toBe(true)
+    const pm = page.locator('.editor-scroll .ProseMirror[contenteditable=true]')
+    await expect(
+      pm.locator('.page-gap + .doc-toc-line, .page-gap + * .doc-toc-line').first(),
+    ).toBeAttached()
+    await pm.getByText('Edit here', { exact: true }).click()
+    await page.keyboard.press(process.platform === 'darwin' ? 'Alt+Meta+g' : 'Control+g')
+    const goTo = page.locator('.find-panel')
+    await goTo.locator('.find-goto-input').fill('2')
+    const monitor = await pm.evaluateHandle((root) => {
+      const w = window as Window & { __pageDebug: { pageCuts: PageCut[] } }
+      const samples: { planned: number; mounted: number; endsOnPaper: boolean }[] = []
+      let previous = w.__pageDebug
+      const observer = new MutationObserver(() => {
+        if (previous === w.__pageDebug || root.querySelector('.doc-toc-page')?.textContent === '99')
+          return
+        previous = w.__pageDebug
+        const cuts = previous.pageCuts
+        const gaps = Array.from(root.querySelectorAll('.page-gap:not(.page-gap-carry)'))
+        const last = gaps.at(-1)
+        const heading = root.lastElementChild
+        samples.push({
+          planned: cuts.length - 1,
+          mounted: gaps.length,
+          endsOnPaper:
+            cuts.slice(1).every((c) => c.gap?.flowTopPx !== undefined) &&
+            !!last &&
+            !!heading &&
+            heading.getBoundingClientRect().top >= last.getBoundingClientRect().bottom - 1,
+        })
+      })
+      observer.observe(root, { subtree: true, attributes: true, childList: true })
+      return {
+        finish: () => {
+          observer.disconnect()
+          return samples
+        },
+      }
+    })
+    await pm.getByText('Edit here', { exact: true }).click()
+    await page.keyboard.press('End')
+    await page.keyboard.press('Enter')
+    const firstPage = pm.locator('.doc-toc-page').first()
+    await expect(firstPage).not.toHaveText('99')
+    const samples = await monitor.evaluate((m) => m.finish())
+    expect(samples.length).toBeGreaterThan(0)
+    for (const pass of samples) {
+      expect(pass.mounted).toBe(pass.planned)
+      expect(pass.endsOnPaper).toBe(true)
+    }
+    await goTo.locator('.find-action-primary').click()
+    await expect(goTo.locator('.find-hint-miss')).toHaveCount(0)
+    await expect(pm.locator('.page-gap + .ProseMirror-selectednode')).toHaveCount(1)
+    const saved = await page.evaluate(async () => {
+      const w = window as unknown as FixtureWindow
+      if (!(await w.editor.documents.save())) throw Error('Save failed')
+      return w.fixture.saved
+    })
+    const archive = await JSZip.loadAsync(Uint8Array.from(saved))
+    const xml = await archive.file('word/document.xml')!.async('string')
+    expect(xml).not.toMatch(/<w:t[^>]*>99<\/w:t>/)
+    expect(xml).toContain(`>${await firstPage.textContent()}</w:t>`)
+  } finally {
+    await host?.close()
+    await new Promise<void>((done, reject) =>
+      server.close((error) => (error ? reject(error) : done())),
+    )
+  }
+})
+
+test('a small drag on a continued row changes its document height by the mouse delta', async () => {
+  const paragraph = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`
+  const cell = (text: string) =>
+    `<w:tc><w:tcPr><w:tcW w:type="dxa" w:w="3200"/></w:tcPr>${text}</w:tc>`
+  const lines = Array.from({ length: 26 }, (_, i) => paragraph('Line ' + i)).join('')
+  const bytes = await buildDocx({
+    headerXml: paragraph('Header'),
+    footerXml: paragraph('Footer'),
+    sectPrXml:
+      '<w:sectPr><w:pgSz w:w="9000" w:h="7200"/><w:pgMar w:top="900" w:bottom="900" w:left="900" w:right="900" w:header="400" w:footer="400"/></w:sectPr>',
+    bodyXml: `<w:tbl><w:tblPr><w:tblW w:type="dxa" w:w="6400"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="3200"/><w:gridCol w:w="3200"/></w:tblGrid><w:tr>${cell(lines)}${cell(lines)}</w:tr><w:tr>${cell(paragraph('After'))}${cell(paragraph('End'))}</w:tr></w:tbl>`,
+  })
+  const { server, address } = await startSdkFixture()
+  let host: SdkTestHost | undefined
+  try {
+    host = await launchSdkTestHost()
+    const page = await host.newPage({ viewport: { width: 1280, height: 900 } })
+    await page.goto(`http://127.0.0.1:${address.port}/?empty`)
+    await page.waitForFunction(() => (window as unknown as FixtureWindow).sdkReady)
+    expect(
+      await page.evaluate((data) => {
+        const { editor, fixture } = window as unknown as FixtureWindow
+        fixture.saved = data
+        return editor.documents.open()
+      }, Array.from(bytes)),
+    ).toBe(true)
+    const table = page.locator('.ProseMirror[contenteditable=true] table.doc-table').first()
+    const row = table.locator('tr:not(.page-gap,.page-repeat-header)').first()
+    const pm = table.locator('xpath=ancestor::*[contains(@class,"ProseMirror")][1]')
+    const band = row.locator('.page-gap-split-row').first()
+    await band.scrollIntoViewIfNeeded()
+    const paper = await band.evaluate((el) => {
+      const rect = el.getBoundingClientRect()
+      const cell = el.closest('tr')!.cells[0].getBoundingClientRect()
+      return { x: cell.right - 1, above: rect.top - 6, middle: rect.top + rect.height / 2 }
+    })
+    await page.mouse.move(paper.x, paper.above)
+    await expect(pm).toHaveClass(/\bresize-cursor\b/)
+    await page.mouse.move(paper.x, paper.middle)
+    await expect(pm).not.toHaveClass(/\bresize-cursor\b/)
+    await table.getByText('After', { exact: true }).scrollIntoViewIfNeeded()
+    const before = await row.evaluate((el) => {
+      const tr = el as HTMLTableRowElement
+      const box = tr.getBoundingClientRect()
+      const first = tr.cells[0].getBoundingClientRect()
+      const bands = Array.from(
+        tr.querySelectorAll('.page-gap-split-row'),
+        (band) => band.getBoundingClientRect().height,
+      )
+      const scale = first.width / tr.cells[0].offsetWidth
+      return {
+        x: first.left + first.width / 2,
+        y: box.bottom - 1,
+        bottom: box.bottom,
+        scale,
+        body:
+          (box.height - bands.reduce((a, b) => a + b, 0)) / scale -
+          Number(tr.dataset.splitExtra || 0),
+      }
+    })
+    await page.mouse.move(before.x, before.y)
+    await expect(row).toHaveClass(/table-border-row/)
+    await page.mouse.down()
+    await page.mouse.move(before.x, before.y + 8, { steps: 4 })
+    const moved = () => row.evaluate((tr) => tr.getBoundingClientRect().bottom)
+    expect(Math.abs((await moved()) - before.bottom - 8)).toBeLessThan(1.5)
+    await page.mouse.up()
+    await expect(page.locator('.ProseMirror .doc-row-resizing')).toHaveCount(0)
+    // A new minimum can move a fragment to the next page. Compare its settled
+    // layout with a fresh import instead of requiring the old screen position.
+    const heightOnPage = () => row.evaluate((el) => el.getBoundingClientRect().height)
+    const settled = await heightOnPage()
+    const saved = await page.evaluate(async () => {
+      const { editor, fixture } = window as unknown as FixtureWindow
+      if (!(await editor.documents.save())) throw new Error('Save failed')
+      return fixture.saved
+    })
+    const archive = await JSZip.loadAsync(Uint8Array.from(saved))
+    const xml = await archive.file('word/document.xml')!.async('string')
+    const height = await page.evaluate((doc) => {
+      const attrs = new DOMParser()
+        .parseFromString(doc, 'application/xml')
+        .getElementsByTagNameNS('*', 'trHeight')[0]
+      return Number(attrs?.getAttributeNS(attrs.namespaceURI, 'val'))
+    }, xml)
+    // w:trHeight uses twentieths of a point and must exclude physical page margins.
+    expect(height).toBeGreaterThan(0)
+    expect(Math.abs(height / 15 - before.body - 8 / before.scale)).toBeLessThan(5)
+    expect(
+      await page.evaluate(() => (window as unknown as FixtureWindow).editor.documents.open()),
+    ).toBe(true)
+    await expect.poll(async () => Math.abs((await heightOnPage()) - settled)).toBeLessThan(1.5)
+
+    const first = table.getByText('After', { exact: true }).locator('xpath=ancestor::td[1]')
+    await first.scrollIntoViewIfNeeded()
+    const edges = () =>
+      first.evaluate((cell) => {
+        const rect = cell.getBoundingClientRect()
+        return {
+          left: rect.left,
+          right: rect.right,
+          y: rect.top + rect.height / 2,
+          tableRight: cell.closest('table')!.getBoundingClientRect().right,
+        }
+      })
+    const hoverColumn = async () => {
+      const e = await edges()
+      await page.mouse.move(e.right - 12, e.y)
+      await page.mouse.move(e.right - 1, e.y)
+      await expect(pm).toHaveClass(/\bresize-cursor\b/)
+    }
+    await hoverColumn()
+    await page.mouse.wheel(0, -110)
+    await expect(pm).not.toHaveClass(/\bresize-cursor\b/)
+    await first.scrollIntoViewIfNeeded()
+    await hoverColumn()
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+    await expect(pm).not.toHaveClass(/\bresize-cursor\b/)
+    await expect(pm.locator('.column-resize-handle')).toHaveCount(0)
+
+    const edge = await edges()
+    await page.mouse.move(edge.left + 1, edge.y)
+    await expect(table).toHaveClass(/table-border-start/)
+    // The margin-comment layer synchronizes its page scrollers after save.
+    await first.evaluate((cell) => {
+      const viewport = cell.ownerDocument.body.appendChild(document.createElement('div'))
+      viewport.className = 'comment-page'
+      viewport.dispatchEvent(new Event('scroll'))
+      viewport.remove()
+    })
+    await expect(table).toHaveClass(/table-border-start/)
+    // Restoring the scroll offset still queues a native scroll event.
+    await first.evaluate(async (cell) => {
+      const scroll = cell.closest('.editor-scroll')!
+      const top = scroll.scrollTop
+      scroll.scrollTop = top > 0 ? top - 10 : 10
+      scroll.scrollTop = top
+      await new Promise<void>((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => done())),
+      )
+    })
+    await expect(table).toHaveClass(/table-border-start/)
+    await page.mouse.down()
+    await page.mouse.move(edge.left + 7, edge.y, { steps: 3 })
+    const assertLeftResize = async () => {
+      const now = await edges()
+      expect(Math.abs(now.left - edge.left - 6)).toBeLessThan(1.5)
+      expect(Math.abs(now.tableRight - edge.tableRight)).toBeLessThan(1.5)
+    }
+    await assertLeftResize()
+    await page.mouse.up()
+    await assertLeftResize()
+  } finally {
+    await host?.close()
+    await new Promise<void>((done, reject) =>
+      server.close((error) => (error ? reject(error) : done())),
+    )
+  }
+})
+
+test('a pathless SDK document paginates large content by default and preserves edits on reopen', async () => {
+  const pageCount = 12
+  // Hidden authored text crosses the lite threshold without adding visible pages.
+  const hidden = `<w:r><w:rPr><w:vanish/></w:rPr><w:t>${'x'.repeat(445_000)}</w:t></w:r>`
+  const bytes = await buildDocx({
+    bodyXml: Array.from(
+      { length: pageCount },
+      (_, i) =>
+        `<w:p>${i ? '<w:pPr><w:pageBreakBefore/></w:pPr>' : ''}<w:r><w:t>Sheet ${i + 1}</w:t></w:r>${i === 0 ? hidden : ''}</w:p>`,
+    ).join(''),
+  })
+  const { server, address } = await startSdkFixture()
+  let browser: SdkTestHost | undefined
+  try {
+    browser = await launchSdkTestHost()
+    const page = await browser.newPage({ viewport: { width: 1280, height: 720 } })
+    await page.goto(`http://127.0.0.1:${address.port}/?empty`)
+    await page.waitForFunction(() => (window as unknown as FixtureWindow).sdkReady)
+    expect(
+      await page.evaluate(async (bytes) => {
+        const { fixture, editor } = window as unknown as FixtureWindow
+        fixture.saved = bytes
+        return editor.documents.open()
+      }, Array.from(bytes)),
+    ).toBe(true)
+    const surface = page.locator('[data-model-viewport][aria-busy="false"]')
+    const bodies = surface.locator('.ProseMirror[contenteditable=true]')
+    await expect(page.locator('.status-page')).toHaveText(`Page 1 of ${pageCount}`)
+    await expect(bodies.first()).toContainText('Sheet 1')
+    expect(await bodies.count()).toBeLessThanOrEqual(3)
+
+    const scrollToEnd = () =>
+      page.locator('.editor-scroll').evaluate((el) => {
+        el.scrollTop = el.scrollHeight
+      })
+    const first = bodies.locator('p').filter({ hasText: /^Sheet 1(?:x|$)/ })
+    await first.click()
+    await page.keyboard.press('Control+End')
+    const last = bodies.getByText(`Sheet ${pageCount}`, { exact: true })
+    await expect(last).toBeInViewport()
+    await expect(
+      bodies.filter({ has: page.getByText(`Sheet ${pageCount}`, { exact: true }) }),
+    ).toBeFocused()
+    await page.keyboard.insertText(' edited')
+    const edited = `Sheet ${pageCount} edited`
+    await expect(bodies.getByText(edited, { exact: true })).toBeVisible()
+    await page.keyboard.press('Control+Home')
+    await expect(first).toBeInViewport()
+    await expect(bodies.filter({ hasText: 'Sheet 1' }).first()).toBeFocused()
+    await page.keyboard.insertText('start ')
+    await expect(bodies.locator('p').filter({ hasText: /^start Sheet 1(?:x|$)/ })).toBeVisible()
+    expect(
+      await page.evaluate(async () => {
+        const { editor, fixture } = window as unknown as FixtureWindow
+        await editor.documents.save()
+        return {
+          path: editor.documents.state()?.path,
+          saves: fixture.saveKinds,
+          opened: await editor.documents.open(),
+        }
+      }),
+    ).toEqual({ path: null, saves: [false], opened: true })
+    await expect(surface).toBeVisible()
+    await scrollToEnd()
+    await expect(bodies.getByText(edited, { exact: true })).toBeVisible()
+    expect(await bodies.count()).toBeLessThanOrEqual(3)
+  } finally {
+    await browser?.close()
+    await new Promise<void>((done, reject) =>
+      server.close((error) => (error ? reject(error) : done())),
+    )
+  }
+})
+
+test('a browser host owns pathless storage while native inspection and advisory annotations keep their semantics', async () => {
+  test.setTimeout(120_000)
+  const { server, address } = await startSdkFixture()
   let browser: SdkTestHost | undefined
   const errors: string[] = []
   try {
@@ -312,9 +894,16 @@ test('a browser host owns pathless storage while native inspection and advisory 
     const instructionInput = page.locator('.ai-ask-pop-input')
     const openSelectionPrompt = async () => {
       await body.click()
-      await body.press('Control+Home')
-      // Select the known fixture text without Electron's native word-navigation command.
-      for (let index = 0; index < 'same'.length; index++) await body.press('Shift+ArrowRight')
+      // Establish the native DOM selection for the prompt and host assertions.
+      await body
+        .locator('p')
+        .first()
+        .evaluate((paragraph) => {
+          const text = document.createTreeWalker(paragraph, NodeFilter.SHOW_TEXT).nextNode()
+          if (!text?.textContent?.startsWith('same '))
+            throw new Error('Missing prompt fixture text')
+          window.getSelection()!.setBaseAndExtent(text, 0, text, 'same'.length)
+        })
       await expect.poll(() => page.evaluate(() => window.getSelection()?.toString())).toBe('same')
       await expect(page.locator('.ai-ask-trigger')).toBeVisible()
       await page.locator('.ai-ask-trigger').click()

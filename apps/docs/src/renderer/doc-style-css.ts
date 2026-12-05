@@ -411,6 +411,7 @@ export function docStyleCss(parsed: ParsedDocFull): string {
   const SB = spaceBeforeProp(additive)
   const autoPt = autoSpacingPt(additive)
   const listGroups = listGroupSelectors(parsed)
+  const styledListItems = { before: [] as string[], after: [] as string[] }
   const liCollapse = (item: string, side: 'before' | 'after', important = ''): void => {
     for (const g of listGroups) {
       rules.push(
@@ -576,8 +577,9 @@ export function docStyleCss(parsed: ParsedDocFull): string {
       base.eastAsia && baseLatin !== base.eastAsia
         ? cssDualFontFamily(baseLatin, base.eastAsia)
         : cssFontFamily(base.eastAsia ?? baseLatin)
-    decls.push(`font-family:${baseFamily}`, ...fontBoxCss(baseFamily))
-    if (base.eastAsia) decls.push(`--doc-east-asian-font:${cssFontFamily(base.eastAsia)}`)
+    const baseFonts = [`font-family:${baseFamily}`, ...fontBoxCss(baseFamily)]
+    if (base.eastAsia) baseFonts.push(`--doc-east-asian-font:${cssFontFamily(base.eastAsia)}`)
+    decls.push(...baseFonts)
     // Mixed declared/inherited-font paragraphs under a typed grid (blockAttrs
     // .doc-grid-strut): Chromium's line box unions the strut's and every inline
     // box's half-leading geometry, so a Latin-primary strut under EA-primary
@@ -666,6 +668,22 @@ export function docStyleCss(parsed: ParsedDocFull): string {
       stripVars.push(`--doc-line-mult:${docMult}`)
     }
     rules.push(`.page-wrap { ${stripVars.join(';')} }`)
+    // A page break can sit inside a styled body run or table. The header/footer
+    // is a separate Word story and starts from the document's own typography.
+    const stripType = [
+      ...baseFonts,
+      ...stripVars,
+      `--doc-grid-strut-tail:${baseFamily}`,
+      `--doc-latin-chain:${docLatinChainCss(baseLatin)}`,
+      `font-weight:${(normal?.bold ?? dd?.bold) ? 600 : 400}`,
+      `font-style:${(normal?.italic ?? dd?.italic) ? 'italic' : 'normal'}`,
+      `letter-spacing:${normal?.charSpacingTwips ? `${normal.charSpacingTwips / 20}pt` : 'normal'}`,
+      `text-transform:${normal?.caps === 'all' ? 'uppercase' : 'none'}`,
+      `font-variant-caps:${normal?.caps === 'small' ? 'small-caps' : 'normal'}`,
+      `line-height:${lh ?? cssGridLineBase()}`,
+    ]
+    if (!docMult) stripType.push('--doc-line-mult:1')
+    rules.push(`.page-hf, .doc-page .page-gap-hf { ${stripType.join(';')} }`)
     const docLeadTop = cssLeadTop(lhSrc?.lineRule, lhSrc?.lineRawTwips, lhSrc?.lineSpacing)
     if (docLeadTop && docLeadTop !== 'initial') decls.push(`--doc-lead-top:${docLeadTop}`)
     const docCap = cssExactLineCap(lhSrc?.lineRule, lhSrc?.lineRawTwips)
@@ -1109,11 +1127,11 @@ export function docStyleCss(parsed: ParsedDocFull): string {
     if (d.spaceAfterAuto || d.spaceBeforeAuto) {
       const sa = `[data-style="${CSS.escape(info.styleId)}"]`
       if (d.spaceAfterAuto) {
-        liCollapse(sa, 'after')
+        styledListItems.after.push(sa)
         rules.push(`${CELL_BLOCK}${sa}${CELL_LAST} { margin-bottom:0 }`)
       }
       if (d.spaceBeforeAuto) {
-        liCollapse(sa, 'before')
+        styledListItems.before.push(sa)
         rules.push(`${docFirstBlockSel(sa)} { ${SB}:0 }`)
         rules.push(`${CELL_BLOCK}${sa}${CELL_FIRST} { ${SB}:0 }`)
       }
@@ -1201,6 +1219,31 @@ export function docStyleCss(parsed: ParsedDocFull): string {
           `${rowClosing(':is(p, .doc-li):not([data-style], .ctx-sp-off)')} { margin-bottom:0 !important }`,
         )
       }
+    }
+  }
+  // Match the list item before inspecting either set of alternatives. Keep
+  // adjacent and across-widget rules separate to preserve their specificity.
+  for (const side of ['before', 'after'] as const) {
+    const items = styledListItems[side]
+    if (items.length === 0) continue
+    if (items.length === 1) {
+      liCollapse(items[0], side)
+      continue
+    }
+    const property = side === 'before' ? SB : 'margin-bottom'
+    for (const widget of [false, true]) {
+      const adjacency = listGroups.map((group) => {
+        const member = `.doc-li${group}`
+        if (side === 'before') {
+          const target = group || '*'
+          return widget ? acrossWidget(member, target) : `${member} + ${target}`
+        }
+        const next = widget ? acrossWidget('', member) : `+ ${member}`
+        return `${group}:has(${next})`
+      })
+      rules.push(
+        `.doc-page .doc-li:is(${adjacency.join(',')}):is(${items.join(',')}) { ${property}:0 }`,
+      )
     }
   }
   // .doc-cs gate: an rtl run reads the Cs size of its chain (w:szCs, paraCsFormat),
