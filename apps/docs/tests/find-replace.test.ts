@@ -16,6 +16,7 @@ import {
 import {
   lineAtOffset,
   lineIndexAtPos,
+  linePosition,
   listGoToItems,
   physicalPagePositions,
   pagePositions,
@@ -419,6 +420,34 @@ describe('go to', () => {
     expect(sectionPositions(editor.view, layout)).toEqual([null, null])
   })
 
+  it('navigates wrapped lines in evicted blocks of the measured revision', () => {
+    const editor = createEditor([para('first'), para('second paragraph'), para('last')])
+    const doc = editor.state.doc
+    const second = doc.child(0).nodeSize
+    const last = second + doc.child(1).nodeSize
+    const layout = layoutOf({
+      blocks: [
+        { top: 0, height: 20, sourcePos: 0 },
+        {
+          top: 20,
+          height: 40,
+          sourcePos: second,
+          paragraphLines: { boundaries: [20], lead: 0, continuationOffsets: [8] },
+        },
+        { top: 60, height: 20, sourcePos: last },
+      ],
+      slices: [],
+      sections: [],
+    })
+    layout.pageStarts = { document: doc, positions: [0, second, last] }
+    expect(linePosition(editor.view, layout, 1)).toBe(0)
+    expect(linePosition(editor.view, layout, 3)).toBe(second + 8)
+    expect(lineIndexAtPos(editor.view, layout, second + 9)).toBe(2)
+    expect(linePosition(editor.view, layout, 4)).toBe(last)
+    editor.view.dispatch(editor.state.tr.insertText('changed', 1))
+    expect(linePosition(editor.view, layout, 3)).toBeNull()
+  })
+
   it('resolves the caret line inside its block, not the block start', () => {
     const boxes = [
       { offsetInBlock: 0, height: 20 },
@@ -451,5 +480,59 @@ describe('go to', () => {
     } as unknown as EditorView
     // caret at css y 217.5 → layout offset 35 → second line of the second block → 3 + 1
     expect(lineIndexAtPos(view, layout, 1)).toBe(4)
+  })
+
+  it('uses native line-box hits for visible blank lines and retained ink for clipped lines', () => {
+    const editor = createEditor([
+      {
+        type: 'docParagraph',
+        content: [
+          { type: 'text', text: 'A' },
+          { type: 'hardBreak' },
+          { type: 'hardBreak' },
+          { type: 'text', text: 'B' },
+        ],
+      },
+      para('next'),
+    ])
+    const { doc } = editor.state
+    const el = editor.view.nodeDOM(0) as HTMLElement
+    el.getBoundingClientRect = () => ({ left: 100, top: 400, height: 60 }) as DOMRect
+    const boxes = [
+      { offsetInBlock: 0, height: 30 },
+      { offsetInBlock: 30, height: 30 },
+    ]
+    const layout = layoutOf({
+      blocks: [
+        {
+          top: 0,
+          height: 80,
+          sourcePos: 0,
+          lineBoxes: boxes,
+          paragraphLines: { lead: 0, boundaries: [30], continuationOffsets: [4] },
+        },
+        { top: 80, height: 20, sourcePos: doc.child(0).nodeSize },
+      ],
+      sections: [],
+      slices: [],
+    })
+    layout.pageStarts = { document: doc, positions: [0] }
+    let visible = true
+    const view = {
+      state: editor.state,
+      dom: editor.view.dom,
+      root: { elementFromPoint: () => (visible ? el : null) },
+      nodeDOM: () => el,
+      posAtCoords(point: { left: number; top: number }) {
+        expect(point).toEqual({ left: 102, top: 433.75 })
+        return { pos: 3, inside: 0 }
+      },
+      coordsAtPos: () => ({ top: 420, bottom: 440 }),
+    } as unknown as EditorView
+    expect(linePosition(view, layout, 2)).toBe(3)
+    expect(lineIndexAtPos(view, layout, 3)).toBe(1)
+    expect(linePosition(view, layout, 3)).toBe(doc.child(0).nodeSize)
+    visible = false
+    expect(linePosition(view, layout, 2)).toBe(4)
   })
 })

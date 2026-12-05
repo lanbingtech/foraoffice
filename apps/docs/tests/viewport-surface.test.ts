@@ -106,6 +106,111 @@ function placed(blocks: ViewportContent['blocks']): ViewportContent {
 }
 
 describe('model-backed editing surface', () => {
+  it('types at the destination column after ArrowDown while the next sheet is still unmounted', () => {
+    const { surface, read, dispatch, requestRange } = fixture()
+    const { state } = read()
+    dispatch(state.tr.setSelection(TextSelection.create(state.doc, 3)))
+    surface.publish({
+      revision: 0,
+      publication: 1,
+      sequence: 1,
+      content: placed([{ from: 0, to: 5, box: box(0, 0) }]),
+    })
+    const view = surface.view!
+    vi.spyOn(view, 'endOfTextblock').mockReturnValue(true)
+    vi.spyOn(view, 'coordsAtPos').mockImplementation((pos) => ({
+      left: (pos - 1) * 20,
+      right: (pos - 1) * 20,
+      top: 100,
+      bottom: 116,
+    }))
+    expect(
+      view.props.handleKeyDown!(view, new KeyboardEvent('keydown', { key: 'ArrowDown' })),
+    ).toBe(true)
+    expect(read().state.selection.head).toBe(8)
+    expect(requestRange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ focus: true, caretX: 40 }),
+    )
+    view.dispatch(view.state.tr.insertText('!'))
+    expect(read().state.doc.child(1).textContent).toBe('DE!F')
+  })
+  it('preserves the shift anchor during focus transfer and restores the sheet the caret left', () => {
+    const { surface, read, dispatch } = fixture()
+    const { state } = read()
+    dispatch(state.tr.setSelection(TextSelection.create(state.doc, 4)))
+    surface.publish({
+      revision: 0,
+      publication: 1,
+      sequence: 1,
+      content: placed([{ from: 0, to: 5, box: box(0, 0) }]),
+    })
+    const view = surface.view!
+    view.focus()
+    const press = () =>
+      view.props.handleKeyDown!(
+        view,
+        new KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true }),
+      )
+    expect(press()).toBe(true)
+    expect(view.state.doc.textContent).toBe('DEF')
+    const native = document.getSelection()!
+    const modify = vi.fn(() => native.extend(view.dom.querySelector('p')!.firstChild!, 1))
+    Object.defineProperty(native, 'modify', { configurable: true, value: modify })
+    try {
+      expect(press()).toBe(true)
+      expect(modify).toHaveBeenCalledWith('extend', 'right', 'character')
+    } finally {
+      Reflect.deleteProperty(native, 'modify')
+    }
+    expect(read().state.selection.toJSON()).toEqual({ type: 'text', anchor: 4, head: 7 })
+    view.dom.blur()
+    expect(view.state.doc.textContent).toBe('abc')
+    expect(read().state.selection.toJSON()).toEqual({ type: 'text', anchor: 4, head: 7 })
+  })
+  it.each([
+    { key: 'ArrowRight', first: 0, start: 4, next: 6, inside: 2, head: 7 },
+    { key: 'ArrowLeft', first: 5, start: 6, next: 4, inside: 3, head: 3 },
+  ])(
+    'moves across an unmounted paragraph with $key and extends from the original anchor',
+    ({ key, first, start, next, inside, head }) => {
+      const { surface, read, dispatch, requestRange } = fixture()
+      const { state } = read()
+      const publish = (from: number, sequence: number) =>
+        surface.publish({
+          publication: 1,
+          revision: 0,
+          sequence,
+          content: placed([{ from, to: from + 5, box: box(0, 0) }]),
+        })
+      const press = (shiftKey: boolean) => {
+        const view = surface.view!
+        return view.props.handleKeyDown!(view, new KeyboardEvent('keydown', { key, shiftKey }))
+      }
+      dispatch(state.tr.setSelection(TextSelection.create(state.doc, start)))
+      publish(first, 1)
+      expect(press(false)).toBe(true)
+      expect(read().state.selection.toJSON()).toEqual({ type: 'text', anchor: next, head: next })
+      expect(requestRange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ reason: 'selection', focus: true }),
+      )
+
+      dispatch(read().state.tr.setSelection(TextSelection.create(state.doc, start)))
+      publish(first, 2)
+      expect(press(true)).toBe(true)
+      expect(read().state.selection.toJSON()).toEqual({ type: 'text', anchor: start, head: next })
+      publish(first === 0 ? 5 : 0, 3)
+      const view = surface.view!
+      expect(press(true)).toBe(false)
+      // Chromium's next native Shift+arrow moves inside the new page. Its DOM
+      // selection has a clipped anchor, while the document anchor is on the old page.
+      view.dispatch(
+        view.state.tr.setSelection(
+          TextSelection.create(view.state.doc, view.state.selection.anchor, inside),
+        ),
+      )
+      expect(read().state.selection.toJSON()).toEqual({ type: 'text', anchor: start, head })
+    },
+  )
   it.each(['before mouseup', 'after mouseup'])(
     'commits a plain click when the old drag sync runs %s',
     (timing) => {

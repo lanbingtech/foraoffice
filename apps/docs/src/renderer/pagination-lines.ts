@@ -769,12 +769,17 @@ export function measureParagraphLines(
   el: HTMLElement,
   zoom: number,
   lead = lineLeadPx(el),
+  offsetOf?: (anchor: LineAnchor) => number,
 ): ParagraphLineSample {
   const lines = domLineRects(el, zoom)
   const sole = lines.length === 1 ? lines[0] : undefined
   return {
     lead,
     boundaries: lineBreakBoundaries(lines),
+    ...(offsetOf &&
+      lines.length > 1 && {
+        continuationOffsets: lines.slice(1).map((line) => offsetOf(lineRectAnchor(line, zoom))),
+      }),
     ...(sole && {
       soleLine: { top: sole.offset, bottom: sole.bottom, replaced: replacedSoleLine(el) },
     }),

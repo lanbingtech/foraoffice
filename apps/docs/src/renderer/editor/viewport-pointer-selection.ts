@@ -1,10 +1,12 @@
+import type { ResolvedPos } from '@tiptap/pm/model'
 import { TextSelection, type EditorState } from '@tiptap/pm/state'
+import { CellSelection, cellAround, inSameTable, tableEditingKey } from '@tiptap/pm/tables'
 import type { AuthoredDocument } from './authored-document'
 import { sourceCompositionKey } from './source-composition'
 import type { ViewportSurface } from './viewport-surface'
 
-/** A DOM text selection is confined to its contenteditable. Continue a mouse
- * drag in model coordinates once it reaches a second editable page. */
+/** A native drag is confined to its contenteditable. Resolve both endpoints
+ * in the owner's document so a table split across pages remains one table. */
 export function installViewportPointerSelection(
   canvas: HTMLElement,
   owner: Pick<AuthoredDocument, 'read' | 'dispatch'>,
@@ -18,14 +20,44 @@ export function installViewportPointerSelection(
         start: ViewportSurface
         document: EditorState['doc']
         anchor: number
+        anchorCell: ResolvedPos | null
+        selectingCells: boolean
         crossed: boolean
       }
     | undefined
   const cancel = () => {
+    const selectingCells = drag?.selectingCells
     drag = undefined
+    if (selectingCells) {
+      const { state } = owner.read()
+      if (tableEditingKey.getState(state) != null)
+        owner.dispatch(state.tr.setMeta(tableEditingKey, -1))
+    }
   }
   const hit = (surface: ViewportSurface, event: MouseEvent) =>
-    surface.sourcePositionAt({ left: event.clientX, top: event.clientY })
+    surface.hitTest({ left: event.clientX, top: event.clientY })
+  // Use the enclosing node first, just as prosemirror-tables does for hits
+  // on padding and the boundary between two adjacent cells.
+  const cellAt = (document: EditorState['doc'], point: { inside: number; pos: number }) =>
+    (point.inside >= 0 && cellAround(document.resolve(point.inside))) ||
+    cellAround(document.resolve(point.pos))
+  function selectCells(state: EditorState, head: ResolvedPos) {
+    if (!drag?.anchorCell) return
+    const anchor = drag.anchorCell
+    const starting = !drag.selectingCells
+    drag.selectingCells = true
+    const selected = state.selection
+    if (
+      !starting &&
+      selected instanceof CellSelection &&
+      selected.$anchorCell.pos === anchor.pos &&
+      selected.$headCell.pos === head.pos
+    )
+      return
+    const tr = state.tr.setSelection(new CellSelection(anchor, head)).setMeta('pointer', true)
+    if (starting) tr.setMeta(tableEditingKey, anchor.pos)
+    owner.dispatch(tr)
+  }
   canvas.addEventListener(
     'mousedown',
     (event) => {
@@ -51,17 +83,40 @@ export function installViewportPointerSelection(
         event.target.closest('[contenteditable]') !== view.dom
       )
         return
-      const pos = hit(start, event)
+      const point = hit(start, event)
       if (
-        pos === undefined ||
-        (!event.shiftKey && state.selection.from <= pos && pos < state.selection.to)
+        !point ||
+        (!event.shiftKey &&
+          !(state.selection instanceof CellSelection) &&
+          state.selection.from <= point.pos &&
+          point.pos < state.selection.to)
       )
         return
+      const cell = event.target.closest('td,th') ? cellAt(state.doc, point) : null
+      const anchorCell =
+        event.shiftKey && cell
+          ? state.selection instanceof CellSelection
+            ? state.selection.$anchorCell
+            : cellAround(state.selection.$anchor)
+          : cell
       drag = {
         start,
         document: state.doc,
-        anchor: event.shiftKey ? state.selection.anchor : pos,
+        anchor: event.shiftKey ? state.selection.anchor : point.pos,
+        anchorCell,
+        selectingCells: false,
         crossed: false,
+      }
+      if (
+        event.shiftKey &&
+        anchorCell &&
+        cell &&
+        inSameTable(anchorCell, cell) &&
+        (cell.pos !== anchorCell.pos || state.selection instanceof CellSelection)
+      ) {
+        event.preventDefault()
+        selectCells(state, cell)
+        view.focus()
       }
     },
     events,
@@ -71,19 +126,34 @@ export function installViewportPointerSelection(
     const { state } = owner.read()
     if (state.doc !== drag.document || sourceCompositionKey.getState(state)) return cancel()
     const el = doc.elementFromPoint(event.clientX, event.clientY)
-    const surface = el && surfaceAt(el)
+    if (!el) return
+    const surface = surfaceAt(el)
     if (
       !surface?.view?.editable ||
       surface.view.composing ||
-      el?.closest('[contenteditable]') !== surface.view.dom ||
-      (!drag.crossed && surface === drag.start)
+      el.closest('[contenteditable]') !== surface.view.dom
     )
       return
-    const head = hit(surface, event)
-    if (head === undefined) return
+    if (!drag.anchorCell && !drag.crossed && surface === drag.start) return
+    const point = hit(surface, event)
+    if (!point) return
+    if (drag.anchorCell) {
+      const cell = el.closest('td,th') ? cellAt(state.doc, point) : null
+      if (cell?.pos !== drag.anchorCell.pos || drag.selectingCells) {
+        event.preventDefault()
+        if (cell && inSameTable(drag.anchorCell, cell)) selectCells(state, cell)
+        else if (!drag.selectingCells) selectCells(state, drag.anchorCell)
+        if (!surface.view.hasFocus()) surface.view.focus()
+        return
+      }
+    }
+    if (!drag.crossed && surface === drag.start) return
     drag.crossed = true
     event.preventDefault()
-    const selection = TextSelection.between(state.doc.resolve(drag.anchor), state.doc.resolve(head))
+    const selection = TextSelection.between(
+      state.doc.resolve(drag.anchor),
+      state.doc.resolve(point.pos),
+    )
     if (!selection.eq(state.selection))
       owner.dispatch(state.tr.setSelection(selection).setMeta('pointer', true))
     if (!surface.view.hasFocus()) surface.view.focus()
@@ -107,5 +177,6 @@ export function installViewportPointerSelection(
   )
   doc.addEventListener('dragstart', cancel, events)
   doc.addEventListener('pointercancel', cancel, events)
+  lifetime.addEventListener('abort', cancel, { once: true })
   doc.defaultView?.addEventListener('blur', cancel, { signal: lifetime })
 }

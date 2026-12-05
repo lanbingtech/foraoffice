@@ -4,6 +4,7 @@ import type { Editor } from '@tiptap/core'
 import { TextSelection, type Transaction } from '@tiptap/pm/state'
 import { useI18n, type StringKey } from '../i18n/locale'
 import { searchPluginKey } from '../editor/extensions'
+import { mountedDocumentPresentation } from '../editor/document-presentation'
 import {
   HIGHLIGHT_CAP,
   RESULTS_LIST_CAP,
@@ -105,6 +106,11 @@ function jumpTo(editor: Editor, pos: number): void {
   const { state, view } = editor
   const clamped = Math.max(0, Math.min(pos, state.doc.content.size))
   const sel = TextSelection.near(state.doc.resolve(clamped), 1)
+  const body = mountedDocumentPresentation(editor)
+  if (body?.select) {
+    body.select(sel, true)
+    return
+  }
   view.dispatch(state.tr.setSelection(sel).scrollIntoView())
   const { node } = view.domAtPos(sel.from)
   const el = node instanceof HTMLElement ? node : node.parentElement

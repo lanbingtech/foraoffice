@@ -1,9 +1,15 @@
 # Docs SDK versioning and delivery
 
-The Docs SDK is a private development package, currently version `0.1.5`, built
+The Docs SDK is a private development package, currently version `0.1.6`, built
 from the Docs workspace version. It can be copied, packed and installed locally;
 this project does not promise a published registry package or signed desktop
 installers merely because the corresponding build commands exist.
+
+## 0.1.6
+
+In large documents, dragging across a page break selects table cells for merging.
+Arrow keys move or extend the text selection across pages. Go To Line can place
+the caret on a line outside the current editing window.
 
 ## 0.1.5
 

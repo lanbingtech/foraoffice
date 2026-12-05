@@ -13,6 +13,7 @@ interface PositionedBlock extends ViewportModelBlock {
 
 export interface ViewportContent {
   canvas: LayoutBox
+  clip?: LayoutBox
   blocks: PositionedBlock[]
   decorations?: ViewportDecorations
   model?: {

@@ -18,6 +18,8 @@ export interface LineBox {
 export interface ParagraphLineSample {
   boundaries: number[]
   lead: number
+  /** PM offsets from the block start for the second and later visual lines. */
+  continuationOffsets?: number[]
   soleLine?: { top: number; bottom: number; replaced: boolean }
 }
 export interface BlockBox {

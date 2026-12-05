@@ -1,5 +1,6 @@
 import { Fragment, type Node as PmNode } from '@tiptap/pm/model'
 import { EditorState, Plugin } from '@tiptap/pm/state'
+import { tableEditingKey } from '@tiptap/pm/tables'
 import { Mapping, StepMap } from '@tiptap/pm/transform'
 import { DecorationSet, EditorView, type Decoration, type EditorProps } from '@tiptap/pm/view'
 import { paginationGapsKey, rowFillKey, rowFillPlugin } from './pagination-gaps'
@@ -68,9 +69,12 @@ export function createModelMeasureWindow(
   // editor. Row-fill and float-shift decorations describe real flow geometry.
   const gaps = paginationGapsKey.get(source)
   const sourceRows = rowFillKey.get(source)
+  // Cell highlights follow the live selection, including changes that leave
+  // this measured document revision and its page geometry intact.
+  const tableSelection = tableEditingKey.get(source)
   const projectRows = indexDecorations(sourceRows?.props ?? {}, source)
   const presentation = source.plugins
-    .filter((plugin) => plugin !== gaps && plugin !== sourceRows)
+    .filter((plugin) => plugin !== gaps && plugin !== sourceRows && plugin !== tableSelection)
     .map((plugin) => plugin.props)
   const prepareDecorations: Array<
     (doc: PmNode, from: number, to: number, mapping: Mapping) => void

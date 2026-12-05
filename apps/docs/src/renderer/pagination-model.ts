@@ -347,8 +347,18 @@ export async function measureModelFlow(
           record.sourceKind === 'body' &&
           record.lineSampleKind !== 'atomic' &&
           !block.el!.querySelector('tr')
-        )
-          record.paragraphLines = measureParagraphLines(block.el!, 1)
+        ) {
+          const { node, pos } = nodes.get(block.el!)!
+          record.paragraphLines = measureParagraphLines(
+            block.el!,
+            1,
+            undefined,
+            node.isTextblock
+              ? (anchor) =>
+                  window.view.posAtDOM(anchor.node, anchor.charOffset, -1) + window.sourceFrom - pos
+              : undefined,
+          )
+        }
         record.height -= record.footnoteExtraPx ?? 0
         blocks.push(record)
       }

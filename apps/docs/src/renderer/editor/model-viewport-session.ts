@@ -273,7 +273,16 @@ export function startModelViewport(options: ModelViewportOptions) {
   let dispatching: number | undefined
   let active: number | undefined
   let sequence = 0
-  let navigation: { document: EditorState['doc']; position: number; focus?: boolean } | undefined
+  let navigation:
+    | {
+        document: EditorState['doc']
+        position: number
+        focus?: boolean
+        caretX?: number
+        selection: EditorState['selection']
+        extend?: boolean
+      }
+    | undefined
   let navigationSequence = 0
   function navigate(request: ViewportRangeRequest) {
     const source = owner.read()
@@ -283,6 +292,9 @@ export function startModelViewport(options: ModelViewportOptions) {
         document: source.state.doc,
         position: request.target?.from ?? request.selection.head,
         focus: request.focus,
+        caretX: request.caretX,
+        selection: request.selection,
+        extend: request.extend,
       }
       navigationSequence++
     }
@@ -383,6 +395,7 @@ export function startModelViewport(options: ModelViewportOptions) {
         const request = navigation
         if (request && owner.read().state.doc !== request.document) navigation = undefined
         let focusPage: number | undefined
+        let lineY: number | undefined
         if (request && navigation === request && request.document === current.layout.document) {
           const serial = navigationSequence
           const target = await current.locate(request.position, active)
@@ -395,6 +408,7 @@ export function startModelViewport(options: ModelViewportOptions) {
             continue
           if (target || !current.partial) navigation = undefined
           if (target) {
+            lineY = target.y
             if (request.focus && canvas.contains(host.ownerDocument.activeElement))
               focusPage = target.index
             const scale = canvas.offsetWidth
@@ -516,7 +530,7 @@ export function startModelViewport(options: ModelViewportOptions) {
             revision,
             publication,
             sequence: ++sequence,
-            content: body.content,
+            content: { ...body.content, clip },
           })
           if (status === 'needs-range')
             throw new Error(`Page ${i + 1} cannot map its content to the document`)
@@ -531,7 +545,29 @@ export function startModelViewport(options: ModelViewportOptions) {
           (host.ownerDocument.activeElement === host.ownerDocument.body ||
             canvas.contains(host.ownerDocument.activeElement))
         ) {
-          mounts.get(focusPage)?.surface.view?.focus()
+          const destination = mounts.get(focusPage)?.surface
+          destination?.view?.focus()
+          if (
+            request?.caretX !== undefined &&
+            lineY !== undefined &&
+            request.selection.eq(owner.read().state.selection)
+          ) {
+            const point = {
+              left: request.caretX,
+              top: canvas.getBoundingClientRect().top + lineY * scale,
+            }
+            const position = destination?.hitTest(point)?.pos
+            if (position !== undefined && position !== request.position) {
+              const { state } = owner.read()
+              const head = state.doc.resolve(position)
+              if (head.sameParent(state.selection.$head))
+                owner.dispatch(
+                  state.tr.setSelection(
+                    TextSelection.between(request.extend ? state.selection.$anchor : head, head),
+                  ),
+                )
+            }
+          }
         }
       } while (pending)
     } catch (error) {
@@ -554,6 +590,7 @@ export function startModelViewport(options: ModelViewportOptions) {
     if (accepted)
       for (const [index, mount] of mounts) {
         if (index !== dispatching) mount.surface.reconcile(accepted)
+        mount.repeat?.surface.reconcile(accepted)
       }
     const snapshot = owner.read()
     if (disposed || (revision === snapshot.revision && controller)) return
