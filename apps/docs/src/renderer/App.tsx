@@ -478,7 +478,7 @@ import { applyCase, nextCaseMode, selectionText } from './editor/case-transform'
 import { stepHangingIndent, stepParagraphIndent } from './editor/indent'
 import { PasswordDialog } from './components/PasswordDialog'
 import { ProtectDialog, type ProtectDialogResult } from './components/ProtectDialog'
-import { t, useI18n } from './i18n/locale'
+import { t, useI18n, type LocalizedStatus } from './i18n/locale'
 import {
   getActiveSubEditor,
   setActiveSubEditor,
@@ -857,7 +857,7 @@ export function App({
     | null
   >(null)
   // subscribe to language switches for re-render; strings all go through module-level t, so memoized callbacks never capture stale closures
-  const { lang } = useI18n()
+  const { lang, t: translateStatus } = useI18n()
   const [doc, setDoc] = useState<DocState | null>(null)
   /** a phased open is still streaming the document tail: editor stays read-only */
   const [docLoading, setDocLoading] = useState(false)
@@ -903,7 +903,12 @@ export function App({
   const [ribbonTabRequest, setRibbonTabRequest] = useState<{ tab: string; nonce: number } | null>(
     null,
   )
-  const [status, setStatus] = useState('')
+  // Keep translated notices live. Raw host messages still display verbatim.
+  const [statusValue, setStatus] = useReducer(
+    (_previous: string | LocalizedStatus, message: string | LocalizedStatus) => message,
+    '',
+  )
+  const status = typeof statusValue === 'function' ? statusValue(translateStatus) : statusValue
   const [zoom, setZoom] = useState(100)
   const scrollContainerRef = useRef<HTMLElement>(null)
   /** bumps after every pagination pass: the canvas' page gaps are in place */
@@ -1022,7 +1027,7 @@ export function App({
     hfEditorRef.current?.exit()
     setTitlePg(on)
     setTitlePgDirty(true)
-    setStatus(on ? t('appTitlePgOn') : t('appTitlePgOff'))
+    setStatus((t) => (on ? t('appTitlePgOn') : t('appTitlePgOff')))
   }
   const [showMarks, setShowMarks] = useState(false)
   const [showRuler, setShowRuler] = useState(false)
@@ -1324,7 +1329,7 @@ export function App({
         ? submit(kind, instruction, operation)
         : Promise.reject(new Error('The document runtime is not ready'))
       void result.catch((error: unknown) =>
-        setStatus(
+        setStatus((t) =>
           t('appExternalAgentFailed', {
             error: error instanceof Error ? error.message : String(error),
           }),
@@ -2634,6 +2639,7 @@ export function App({
     setPreviewExportState,
     setShowPrintDialog,
     setStatus,
+    setLocalizedStatus: setStatus,
     setRecent,
     setShowAi: (value) => {
       if (nativeAgentEnabled) setShowAi(value)
@@ -2869,7 +2875,7 @@ export function App({
       .catch((error: unknown) => {
         if (bootHandledRef.current) return
         bootHandledRef.current = true
-        if (getDocsDocumentHost()) setStatus(t('appOpenFailed', { error: String(error) }))
+        if (getDocsDocumentHost()) setStatus((t) => t('appOpenFailed', { error: String(error) }))
         if (!getDocsDocumentHost()) void resetFile().catch(() => {})
       })
       .finally(() => setBootComplete(true))
@@ -2877,7 +2883,7 @@ export function App({
   }, [commitOpenedFile, editor, loadFile, resetFile])
 
   const documentActionFailed = useCallback((error: unknown, creating = false) => {
-    setStatus(
+    setStatus((t) =>
       creating
         ? t('appNewFailed', { error: String(error) })
         : t('appOpenFailed', { error: String(error) }),
@@ -2986,7 +2992,7 @@ export function App({
       dirtyRef.current = true
       changed = true
     }
-    if (changed) setStatus(t('appProtectUpdated'))
+    if (changed) setStatus((t) => t('appProtectUpdated'))
   }
 
   /** modify-password prompt (write-protected document): verify, or fall back to read-only */
@@ -3019,7 +3025,7 @@ export function App({
       return
     }
     setMergeSource(result.source)
-    setStatus(
+    setStatus((t) =>
       t('appMergeSourceLoaded', {
         name: result.source.name,
         n: result.source.records.length,
@@ -3044,7 +3050,7 @@ export function App({
           })),
         })
         if (written.ok) {
-          setStatus(t('appMergeWritten', { n: written.count ?? files.length }))
+          setStatus((t) => t('appMergeWritten', { n: written.count ?? files.length }))
         }
         return written
       } catch (err) {
@@ -3189,9 +3195,9 @@ export function App({
       }
       if (doc.filePath) {
         pendingSectionSaveRef.current = true
-        setStatus(t('appSectionBreakInserted', { type: labels[type] }))
+        setStatus((t) => t('appSectionBreakInserted', { type: labels[type] }))
       } else {
-        setStatus(t('appSectionBreakPending'))
+        setStatus((t) => t('appSectionBreakPending'))
       }
       return pendingBreakId
     },
@@ -3367,7 +3373,7 @@ export function App({
         })
         .unsetMark('instrField')
         .run()
-      setStatus(t('appFieldInserted', { instr }))
+      setStatus((t) => t('appFieldInserted', { instr }))
     },
     [editor, fieldValue],
   )
@@ -3378,11 +3384,11 @@ export function App({
     const { state, view } = editor
     const { tr, count } = refreshFieldValues(state, fieldValue)
     if (!count) {
-      setStatus(t('appNoFieldsToUpdate'))
+      setStatus((t) => t('appNoFieldsToUpdate'))
       return
     }
     view.dispatch(tr)
-    setStatus(t('appFieldsUpdated', { n: count }))
+    setStatus((t) => t('appFieldsUpdated', { n: count }))
   }, [editor, fieldValue])
 
   // editorRef: lets the handlePaste closure (the useEditor config exists before the instance) reach the instance
@@ -3487,7 +3493,7 @@ export function App({
       setPgNumDirtySections((d) => (d.includes(idx) ? d : [...d, idx]))
     }
     setPgNumModal(null)
-    setStatus(t('appPgNumFormatSet'))
+    setStatus((t) => t('appPgNumFormatSet'))
   }, [pgNumModal, sections, activeSection])
 
   const exportPdf = useCallback(
@@ -3548,7 +3554,7 @@ export function App({
       // preview dismissed while the export was parked: settle as canceled
       pendingMixedExportRef.current = false
       pending.resolve(false)
-      setStatus(t('appExportPdfCanceled'))
+      setStatus((t) => t('appExportPdfCanceled'))
       return
     }
     // Large output bodies can still be waiting for their fonts or images.
@@ -3568,7 +3574,7 @@ export function App({
     printAutoOpenedPreviewRef.current = false
     setShowPrintDialog(false)
     setShowPagePreview(false)
-    setStatus(t(pending ? 'appExportPdfFailed' : 'appPrintFailed', { error: String(error) }))
+    setStatus((t) => t(pending ? 'appExportPdfFailed' : 'appPrintFailed', { error: String(error) }))
   }
 
   const closePrintDialog = useCallback(() => {
@@ -4587,7 +4593,7 @@ export function App({
       },
       onUnavailable: showNativeBody,
       onError: (error) => {
-        setStatus(t('appOpenFailed', { error: String(error) }))
+        setStatus((t) => t('appOpenFailed', { error: String(error) }))
         showNativeBody()
       },
     }
@@ -7879,7 +7885,7 @@ export function App({
     hfEditorRef.current?.exit()
     setEvenOddHf(on)
     setEvenOddHfDirty(true)
-    setStatus(on ? t('appEvenOddOn') : t('appEvenOddOff'))
+    setStatus((t) => (on ? t('appEvenOddOn') : t('appEvenOddOff')))
   }
   const onHfAction = (action: HfAction) => {
     const cur = hfEditing
@@ -8881,7 +8887,7 @@ export function App({
     onWatermark: (next: Watermark | null) => {
       applyWatermark(next)
       const text = typeof next === 'string' ? next : next && 'text' in next ? next.text : null
-      setStatus(
+      setStatus((t) =>
         next
           ? t('appWatermarkSet', { text: text ?? t('ribbonWatermarkPicture') })
           : t('appWatermarkRemoved'),
@@ -8890,12 +8896,12 @@ export function App({
     onThemeFonts: (fonts: ThemeFonts) => {
       setThemeFonts(fonts)
       setThemeFontsDirty(true)
-      setStatus(t('appThemeFontsChanged'))
+      setStatus((t) => t('appThemeFontsChanged'))
     },
     onThemeColors: (colors: ThemeColors) => {
       setThemeColors(colors)
       setThemeColorsDirty(true)
-      setStatus(t('appThemeColorsApplied', { name: colors.name ?? '' }))
+      setStatus((t) => t('appThemeColorsApplied', { name: colors.name ?? '' }))
     },
     onInkTool: setInkTool,
     onInkPresets: setInkPresets,
@@ -8905,7 +8911,7 @@ export function App({
     onAddSource: (source: SourceInfo) => {
       setSources((prev) => [...prev, source])
       setSourcesDirty(true)
-      setStatus(t('appSourceAdded', { title: source.title }))
+      setStatus((t) => t('appSourceAdded', { title: source.title }))
     },
     headingPages,
     onZoom: setZoom,

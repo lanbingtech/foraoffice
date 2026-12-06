@@ -143,7 +143,7 @@ test('Go To line 1 places the caret at the start of the paged document', async (
   await withSdkDocument(await documentWithPageBreaks(), async (page) => {
     const end = await textPoint(page, 'Before break')
     await page.mouse.click(end.x, end.y)
-    await page.keyboard.press('Control+g')
+    await page.keyboard.press(process.platform === 'darwin' ? 'Alt+Meta+g' : 'Control+g')
     const panel = page.locator('.find-panel')
     await panel.locator('select').first().selectOption('line')
     await panel.locator('.find-goto-input').fill('1')

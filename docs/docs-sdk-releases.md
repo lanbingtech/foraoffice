@@ -58,6 +58,11 @@ use that surface.
 
 ## Compatibility policy
 
+Unreleased additive Qt UI language switching: `DocsQtOptions.language` still
+sets the starting locale. `DocsQtEditor::setLanguage` updates the current
+widget and renderer on the GUI thread without reopening the document, and
+rejects unsupported IDs without changing the locale.
+
 Unreleased additive file-backed host support: hosted identities may include an
 actual absolute `path` and `fileHash`. New/open preserve these fields, document
 state exposes them, and runtime context separates live buffer content and dirty
