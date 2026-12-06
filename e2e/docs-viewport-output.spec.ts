@@ -778,7 +778,30 @@ for (const authored of [true, false]) {
         if (dirty && !authored) {
           const cell = viewport.locator('.doc-nested-table td[contenteditable=true]').first()
           await cell.focus()
-          await page.keyboard.press('End')
+          // Place the caret explicitly. End scrolls on macOS without moving this cell's caret.
+          await cell.evaluate((element) => {
+            const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+              if (node.textContent !== 'Cell value') continue
+              const end = node.textContent.length
+              document.getSelection()!.setBaseAndExtent(node, end, node, end)
+              document.dispatchEvent(new Event('selectionchange'))
+              return
+            }
+            throw new Error('Missing nested cell fixture text')
+          })
+          await expect
+            .poll(() =>
+              cell.evaluate((element) => {
+                const selected = element.ownerDocument.getSelection()
+                return (
+                  selected?.isCollapsed &&
+                  selected.anchorNode?.textContent === 'Cell value' &&
+                  selected.anchorOffset === 'Cell value'.length
+                )
+              }),
+            )
+            .toBe(true)
           await page.keyboard.insertText(' buffered')
           await expect(cell).toContainText('Cell value buffered')
           expect(
