@@ -28,6 +28,7 @@ import {
 } from './toc-refresh'
 import { locateModelViewportTarget } from './model-viewport-navigation'
 import { installViewportPointerSelection } from './viewport-pointer-selection'
+import { afterInitialViewportPaint } from './viewport-first-paint'
 import {
   modelViewportPages,
   readModelViewportPage,
@@ -46,6 +47,7 @@ type Publication = {
   layout: Layout
   pages: ModelViewportPage[]
   signal: AbortSignal
+  onPresented?: () => void
   readPage(index: number): ReturnType<typeof readModelViewportPage>
   locate(position: number, active?: number): ReturnType<typeof locateModelViewportTarget>
   localBoundary?(edge: 'start' | 'end'): number | null
@@ -277,6 +279,7 @@ export function startModelViewport(options: ModelViewportOptions) {
   let disposed = false
   let controller: AbortController | undefined
   let painting = false
+  let initialPresented = false
   let pending = false
   let scheduled = 0
   let result: Publication | undefined
@@ -417,11 +420,13 @@ export function startModelViewport(options: ModelViewportOptions) {
   async function paint() {
     if (painting || disposed || !result) return
     painting = true
+    let attempted: Publication | undefined
     try {
       do {
         pending = false
         const current: Publication | undefined = result
         if (!current || current.signal.aborted) break
+        attempted = current
         const request = navigation
         if (request && owner.read().state.doc !== request.document) navigation = undefined
         let focusPage: number | undefined
@@ -611,7 +616,15 @@ export function startModelViewport(options: ModelViewportOptions) {
         options.onError(error)
     } finally {
       painting = false
-      if (pending) schedule()
+      if (attempted?.onPresented) {
+        const done = attempted.onPresented
+        attempted.onPresented = undefined
+        done()
+      }
+      if (pending) {
+        if (result?.onPresented) void paint()
+        else schedule()
+      }
     }
   }
   function schedule() {
@@ -656,7 +669,7 @@ export function startModelViewport(options: ModelViewportOptions) {
         if (!pages.length || (partial && result && pages.length < result.pages.length)) return
         const last = pages[pages.length - 1]
         publication++
-        result = {
+        const published: Publication = {
           partial,
           layout,
           pages,
@@ -671,6 +684,7 @@ export function startModelViewport(options: ModelViewportOptions) {
               ? remote.locate(snapshot.revision, remotePublication, position, active)
               : locateModelViewportTarget(reader!, layout, pages, position, active),
         }
+        result = published
         canvas.style.width = `${Math.max(...pages.map((p) => p.left + p.width))}px`
         canvas.style.height = `${last.top + last.height}px`
         if (partial) options.onPrefix?.(pages)
@@ -678,6 +692,7 @@ export function startModelViewport(options: ModelViewportOptions) {
           options.onLayout(layout, pages)
         }
         schedule()
+        return published
       }
       if (remote && options.isolated) {
         const data = options.isolated.source(snapshot.state)
@@ -693,6 +708,17 @@ export function startModelViewport(options: ModelViewportOptions) {
         return
       }
       const source = options.source(snapshot.state, measure!.host, signal)
+      const publishPrefix = async (layout: Layout) => {
+        const published = publish({ ...layout, document: source.doc }, true)
+        if (!published || initialPresented) return
+        await afterInitialViewportPaint(win, signal, (mounted) => {
+          published.onPresented = mounted
+          // Start the visible presentation even in a host that throttles
+          // animation callbacks. The frame gate handles yielding afterwards.
+          void paint()
+        })
+        initialPresented = true
+      }
       try {
         if ((!result || result.partial) && source.doc.childCount > 64) {
           let end = 0
@@ -702,7 +728,7 @@ export function startModelViewport(options: ModelViewportOptions) {
             { ...source, doc: prefix },
             { ...settings, endnotes: [] },
           )
-          publish({ ...initial, document: source.doc }, true)
+          await publishPrefix(initial)
         }
         const width = scroller.clientWidth
         const height = scroller.clientHeight
@@ -733,7 +759,7 @@ export function startModelViewport(options: ModelViewportOptions) {
               if (!signal.aborted && run === generation) seed = next
             },
           },
-          !result || result.partial ? (layout) => publish(layout, true) : undefined,
+          !result || result.partial ? publishPrefix : undefined,
         )
         publish(complete, false)
         if (result && result.layout === complete) {
