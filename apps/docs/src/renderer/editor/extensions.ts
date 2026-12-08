@@ -2,6 +2,7 @@
 import { displayedCanvasScale } from '../canvas-scale'
 import { getOptionalDocsHost } from '../host/docs-host'
 import { ScriptFonts } from './script-fonts'
+import { blockLocalTypography, type TypographyState } from './window-typography'
 import { BalancedSpacingExtension } from './balanced-spacing'
 import {
   asciiFamilyResolver,
@@ -1842,40 +1843,32 @@ function pushLineFactorDecos(
 export const LineFactorExtension = Extension.create({
   name: 'lineFactorLive',
   addProseMirrorPlugins() {
-    const key = new PluginKey<DecorationSet>('lineFactorLive')
+    const key = new PluginKey<TypographyState>('lineFactorLive')
     const editor = this.editor
     // one lookup per style per pass: the style table only changes with the document
     const getStorage = () => editor?.storage?.listNumbering as ListNumberingStorage | undefined
     const eaOf: EaFamilyOf = eaFamilyResolver(getStorage)
     const asciiOf = asciiFamilyResolver(getStorage)
     return [
-      new Plugin<DecorationSet>({
+      blockLocalTypography(
         key,
-        state: {
-          init: (_config, state) => lineFactorDecos(state.doc, eaOf, asciiOf),
-          apply: (tr, old) => {
-            if (tr.getMeta(key)) return lineFactorDecos(tr.doc, eaOf, asciiOf)
-            if (!tr.docChanged) return old
-            // inserting pad widgets next to an active IME composition aborts it;
-            // keep the old set mapped and refresh on compositionend
-            if (editor?.view?.composing) return old.map(tr.mapping, tr.doc)
-            return updateLineFactorDecos(old, tr, eaOf, asciiOf)
+        (doc) => lineFactorDecos(doc, eaOf, asciiOf),
+        (tr, old) =>
+          // Inserting pad widgets next to an active IME composition aborts it.
+          // Keep the old set mapped and refresh on compositionend.
+          editor?.view?.composing
+            ? old.map(tr.mapping, tr.doc)
+            : updateLineFactorDecos(old, tr, eaOf, asciiOf),
+        (tr) => tr.getMeta(key) === true,
+        {
+          compositionend: (view) => {
+            window.setTimeout(() => {
+              if (!view.isDestroyed) view.dispatch(view.state.tr.setMeta(key, true))
+            })
+            return false
           },
         },
-        props: {
-          decorations(state) {
-            return key.getState(state)
-          },
-          handleDOMEvents: {
-            compositionend: (view) => {
-              window.setTimeout(() => {
-                if (!view.isDestroyed) view.dispatch(view.state.tr.setMeta(key, true))
-              })
-              return false
-            },
-          },
-        },
-      }),
+      ),
     ]
   },
 })

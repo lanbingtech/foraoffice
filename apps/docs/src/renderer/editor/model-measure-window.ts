@@ -4,6 +4,7 @@ import { tableEditingKey } from '@tiptap/pm/tables'
 import { Mapping, StepMap } from '@tiptap/pm/transform'
 import { DecorationSet, EditorView, type Decoration, type EditorProps } from '@tiptap/pm/view'
 import { paginationGapsKey, rowFillKey, rowFillPlugin } from './pagination-gaps'
+import { windowTypography } from './window-typography'
 
 type PresentationProps = Pick<EditorProps, 'attributes' | 'nodeViews' | 'markViews' | 'decorations'>
 
@@ -54,7 +55,8 @@ export interface MountedModelWindow {
 /** One immutable model revision, one mounted range of complete top-level
  * blocks. The host supplies the document's presentation CSS and content width.
  * Supply Tiptap's node/mark view factories in props. Source plugin decorations
- * and root attributes are evaluated against their full document state once.
+ * spanning blocks are evaluated against the full state once. Block-local
+ * typography is evaluated only for the range being mounted.
  * Widget providers must produce independent DOM for each view. */
 export function createModelMeasureWindow(
   host: HTMLElement,
@@ -75,7 +77,7 @@ export function createModelMeasureWindow(
   const projectRows = indexDecorations(sourceRows?.props ?? {}, source)
   const presentation = source.plugins
     .filter((plugin) => plugin !== gaps && plugin !== sourceRows && plugin !== tableSelection)
-    .map((plugin) => plugin.props)
+    .map((plugin) => ({ props: plugin.props, build: windowTypography(plugin) }))
   const prepareDecorations: Array<
     (doc: PmNode, from: number, to: number, mapping: Mapping) => void
   > = []
@@ -83,10 +85,10 @@ export function createModelMeasureWindow(
   // presentation in this immutable revision. Static props and plugin identities
   // can be shared by every range of the revision.
   const plugins: Plugin[] = []
-  for (const provider of [props, ...presentation]) {
+  for (const { props: provider, build } of [{ props, build: undefined }, ...presentation]) {
     const attributes =
       typeof provider.attributes === 'function' ? provider.attributes(source) : provider.attributes
-    const project = indexDecorations(provider, source)
+    const project = build ?? indexDecorations(provider, source)
     if (!attributes && !provider.nodeViews && !provider.markViews && !project) continue
     const viewProps: PresentationProps = {
       attributes,

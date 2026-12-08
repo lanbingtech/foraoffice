@@ -1,10 +1,15 @@
 import { Editor } from '@tiptap/core'
-import { EditorState, Plugin } from '@tiptap/pm/state'
+import { EditorState, Plugin, PluginKey } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { describe, expect, it, vi } from 'vitest'
+import { AuthoredDocument, AuthoredEditor } from '../src/renderer/editor/authored-document'
 import { editorExtensions } from '../src/renderer/editor/extensions'
 import { createModelMeasureWindow } from '../src/renderer/editor/model-measure-window'
 import { setPageGaps } from '../src/renderer/editor/pagination-gaps'
+import {
+  blockLocalTypography,
+  type TypographyState,
+} from '../src/renderer/editor/window-typography'
 import {
   commitTypographyWidth,
   observeTypographyWidth,
@@ -111,6 +116,71 @@ describe('model measurement window', () => {
       owner.destroy()
     }
     expect(host.children).toHaveLength(0)
+  })
+
+  it('computes typography only for the mounted blocks and resolves the full native view on demand', () => {
+    const owner = new Editor({ element: null, extensions: editorExtensions })
+    const { schema } = owner
+    const blocks = Array.from({ length: 130 }, (_, i) =>
+      schema.nodes.docParagraph.create(null, schema.text(`正文 ${i}`)),
+    )
+    const doc = schema.topNodeType.create(null, blocks)
+    const build = vi.fn((body: typeof doc) => {
+      const spans: Decoration[] = []
+      body.forEach((node, pos) =>
+        spans.push(Decoration.inline(pos + 1, pos + 3, { class: 'test-font' })),
+      )
+      return DecorationSet.create(body, spans)
+    })
+    const key = new PluginKey<TypographyState>()
+    const plugin = blockLocalTypography(key, build, (tr) => build(tr.doc))
+    const source = EditorState.create({ doc, plugins: [plugin] })
+    const window = createModelMeasureWindow(document.createElement('div'), source)
+    try {
+      expect(build).not.toHaveBeenCalled()
+      const first = window.render(0, 1)
+      expect(first.view.dom.querySelector('.test-font')?.textContent).toBe('正文')
+      expect(build.mock.calls.map(([body]) => body.childCount)).toEqual([1])
+      const last = window.render(129, 130)
+      expect(last.view.dom.textContent).toBe('正文 129')
+      expect(last.view.dom.querySelector('.test-font')?.textContent).toBe('正文')
+      expect(build.mock.calls.map(([body]) => body.childCount)).toEqual([1, 1])
+      expect(key.getState(source)?.whole().find()).toHaveLength(130)
+      expect(key.getState(source)?.whole().find()).toHaveLength(130)
+      expect(build.mock.calls.map(([body]) => body.childCount)).toEqual([1, 1, 130])
+    } finally {
+      window.destroy()
+      owner.destroy()
+    }
+  })
+
+  it('uses the same real typography on a far edited block and on native handoff', () => {
+    const editor = new AuthoredEditor(editorExtensions)
+    const { schema } = editor
+    const para = (text: string) =>
+      schema.nodes.docParagraph.create({ lineRule: 'auto', lineRawTwips: 330 }, schema.text(text))
+    const blocks = Array.from({ length: 70 }, (_, i) => para(`Block ${i} 字体`))
+    const owner = new AuthoredDocument(editor, schema.topNodeType.create(null, blocks), () => {})
+    const { state } = owner.read()
+    const end = state.doc.content.size - 1
+    editor.view.dispatch(state.tr.insertText(' 漢字 ｶﾅ', end))
+    const model = owner.read().state
+    const measurement = createModelMeasureWindow(document.createElement('div'), model)
+    try {
+      const { view } = measurement.render(69, 70)
+      const local = view.dom.querySelector('p')!
+      expect(local.textContent).toBe('Block 69 字体 漢字 ｶﾅ')
+      expect(
+        [...local.querySelectorAll('.doc-east-asian-font')].map((span) => span.textContent),
+      ).toEqual(['字体', '漢字', 'ｶﾅ'])
+      editor.mountNative(document.createElement('div'))
+      const native = editor.view.dom.querySelector('p:last-child')!
+      expect(native.innerHTML).toBe(local.innerHTML)
+      expect(native.getAttribute('style')).toBe(local.getAttribute('style'))
+    } finally {
+      measurement.destroy()
+      owner.destroy()
+    }
   })
 
   it('maps source decorations and side-sensitive boundary widgets without running owner plugin views', () => {
