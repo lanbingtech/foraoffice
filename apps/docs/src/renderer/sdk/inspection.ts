@@ -1,6 +1,7 @@
 import type { Editor } from '@tiptap/core'
 import type { Transaction } from '@tiptap/pm/state'
 import { TextSelection } from '@tiptap/pm/state'
+import { mountedDocumentPresentation } from '../editor/document-presentation'
 import {
   applyFindReplacement,
   compileFind,
@@ -129,6 +130,11 @@ export function createDocsInspection(current: DocsCurrentEditor): DocsInspection
     locate(reference, options) {
       const live = validate(reference)
       const selection = TextSelection.create(live.state.doc, reference.from, reference.to)
+      const presentation = mountedDocumentPresentation(live)
+      if (presentation?.revealSelection) {
+        presentation.revealSelection(selection, options?.focus === true)
+        return
+      }
       live.view.dispatch(
         live.state.tr.setSelection(selection).scrollIntoView().setMeta('addToHistory', false),
       )

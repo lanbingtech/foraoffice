@@ -10,6 +10,7 @@ export interface DocumentPresentation {
   hitTest?(point: { left: number; top: number }): ReturnType<EditorView['posAtCoords']>
   scrollTo?(from: number, to: number): void
   select?(selection: Selection, centerCaret: boolean): void
+  revealSelection?(selection: Selection, focus: boolean): void
   focus(): void
 }
 

@@ -1725,57 +1725,68 @@ export function App({
     holder: HTMLElement
     scrollTop: number
     focus: boolean
+    reveal: boolean
     selection: EditorState['selection']
   } | null>(null)
   const deferredNativeScroll = useRef<{
     owner: AuthoredDocument
-    top: number
+    destination: { kind: 'selection' } | { kind: 'offset'; top: number }
     selection: EditorState['selection']
   } | null>(null)
   const pendingNative = useRef<(() => void) | undefined>(undefined)
   useEffect(() => () => pendingNative.current?.(), [openedOwner])
-  const showNativeBody = useCallback(() => {
-    const body = modelOwner
-    const host = modelHost.current
-    if (
-      !body ||
-      liveOwner.current !== body ||
-      !host ||
-      body.editor.isDestroyed ||
-      body.editor.nativeMounted
-    )
-      return
-    if (sourceCompositionKey.getState(body.read().state)) {
-      if (!pendingNative.current) {
-        const afterInput = () => {
-          if (sourceCompositionKey.getState(body.read().state)) return
-          pendingNative.current?.()
-          queueMicrotask(showNativeBody)
+  const showNativeBody = useCallback(
+    (reveal?: EditorState['selection']) => {
+      const body = modelOwner
+      const host = modelHost.current
+      if (
+        !body ||
+        liveOwner.current !== body ||
+        !host ||
+        body.editor.isDestroyed ||
+        body.editor.nativeMounted
+      )
+        return
+      if (sourceCompositionKey.getState(body.read().state)) {
+        if (!pendingNative.current) {
+          const afterInput = () => {
+            if (sourceCompositionKey.getState(body.read().state)) return
+            pendingNative.current?.()
+            queueMicrotask(() => showNativeBody(reveal))
+          }
+          body.editor.on('transaction', afterInput)
+          pendingNative.current = () => {
+            body.editor.off('transaction', afterInput)
+            pendingNative.current = undefined
+          }
         }
-        body.editor.on('transaction', afterInput)
-        pendingNative.current = () => {
-          body.editor.off('transaction', afterInput)
-          pendingNative.current = undefined
-        }
+        return
       }
-      return
-    }
-    const holder = document.createElement('div')
-    const scrollTop = scrollContainerRef.current?.scrollTop ?? 0
-    const focus = host.contains(document.activeElement)
-    host.append(holder)
-    try {
-      body.editor.mountNative(holder)
-    } catch (error) {
-      holder.remove()
-      throw error
-    }
-    nativeHandoff.current = { holder, scrollTop, focus, selection: body.editor.state.selection }
-    modelSession.current?.destroy()
-    modelSession.current = null
-    setAuthoredBody({ owner: body, native: true })
-    setModelPending(false)
-  }, [modelOwner])
+      const holder = document.createElement('div')
+      const scrollTop = scrollContainerRef.current?.scrollTop ?? 0
+      const focus = host.contains(document.activeElement)
+      host.append(holder)
+      try {
+        body.editor.mountNative(holder)
+      } catch (error) {
+        holder.remove()
+        throw error
+      }
+      const selection = body.editor.state.selection
+      nativeHandoff.current = {
+        holder,
+        scrollTop,
+        focus,
+        reveal: !!reveal && reveal.$head.doc === selection.$head.doc && reveal.eq(selection),
+        selection,
+      }
+      modelSession.current?.destroy()
+      modelSession.current = null
+      setAuthoredBody({ owner: body, native: true })
+      setModelPending(false)
+    },
+    [modelOwner],
+  )
   useLayoutEffect(() => {
     const handoff = nativeHandoff.current
     if (!handoff) return
@@ -1785,11 +1796,13 @@ export function App({
     if (handoff.focus) openedOwner?.editor.view.focus()
     const scroll = scrollContainerRef.current
     if (scroll && openedOwner?.editor.state.selection.eq(handoff.selection)) {
-      scroll.scrollTop = handoff.scrollTop
-      if (Math.abs(scroll.scrollTop - handoff.scrollTop) > 1)
+      if (!handoff.reveal) scroll.scrollTop = handoff.scrollTop
+      if (handoff.reveal || Math.abs(scroll.scrollTop - handoff.scrollTop) > 1)
         deferredNativeScroll.current = {
           owner: openedOwner,
-          top: handoff.scrollTop,
+          destination: handoff.reveal
+            ? { kind: 'selection' }
+            : { kind: 'offset', top: handoff.scrollTop },
           selection: handoff.selection,
         }
     }
@@ -1803,13 +1816,25 @@ export function App({
     }
     if (
       pending.owner !== openedOwner ||
+      openedOwner.editor.state.doc !== pending.selection.$head.doc ||
       !openedOwner.editor.state.selection.eq(pending.selection)
     ) {
       discard()
       return
     }
-    if (pageLayoutRef.current) {
-      scroll.scrollTop = pending.top
+    if (pending.destination.kind === 'selection') {
+      // Page gaps change the position of the native caret. Reveal it now and
+      // once more after the native paginator publishes its own coordinates.
+      const caret = openedOwner.editor.view.coordsAtPos(pending.selection.head, 1)
+      const pane = scroll.getBoundingClientRect()
+      if (caret.top < pane.top || caret.bottom > pane.bottom)
+        scroll.scrollTop += (caret.top + caret.bottom - pane.top - pane.bottom) / 2
+      if (pageLayoutRef.current && !pageLayoutRef.current.pageStarts) {
+        discard()
+        return
+      }
+    } else if (pageLayoutRef.current) {
+      scroll.scrollTop = pending.destination.top
       discard()
       return
     }
@@ -4591,7 +4616,7 @@ export function App({
         setModelPending(false)
         setLayoutRev((value) => value + 1)
       },
-      onUnavailable: showNativeBody,
+      onUnavailable: (_page, _reason, reveal) => showNativeBody(reveal),
       onError: (error) => {
         setStatus((t) => t('appOpenFailed', { error: String(error) }))
         showNativeBody()

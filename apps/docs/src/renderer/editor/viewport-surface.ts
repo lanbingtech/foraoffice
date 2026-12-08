@@ -56,6 +56,8 @@ export interface ViewportRangeRequest {
   selection: Selection
   /** A keyboard move must continue accepting input at its destination. */
   focus?: boolean
+  /** Repeat an explicit reveal in native coordinates if this page cannot be painted. */
+  revealOnFallback?: boolean
   /** Client x to retain on the destination line after a vertical arrow. */
   caretX?: number
   extend?: boolean
@@ -1284,6 +1286,28 @@ export function createViewportSurface(
       return position
     },
   }
+  function submitSelection(selection: Selection, align?: 'caret' | 'node', focus?: boolean) {
+    const source = options.readSource()
+    if (selection.$from.doc !== source.state.doc) return
+    const mounted = current
+    if (focus) view?.focus()
+    const transaction = source.state.tr.setSelection(selection)
+    if (!align) transaction.setMeta('addToHistory', false)
+    options.dispatch(transaction)
+    const updated = options.readSource()
+    if (disposed) return
+    if (mounted && view && activeMap()) showConfirmed(mounted, updated, view.state.tr)
+    options.requestRange({
+      reason: 'navigation',
+      revision: updated.revision,
+      selection: updated.state.selection,
+      target: align
+        ? { from: updated.state.selection.from, to: updated.state.selection.to, align }
+        : undefined,
+      focus,
+      revealOnFallback: !align,
+    })
+  }
   const presentation: DocumentPresentation = {
     get dom() {
       return view?.dom ?? root
@@ -1305,23 +1329,10 @@ export function createViewportSurface(
       })
     },
     select(selection, centerCaret) {
-      const source = options.readSource()
-      if (selection.$from.doc !== source.state.doc) return
-      const mounted = current
-      options.dispatch(source.state.tr.setSelection(selection))
-      const updated = options.readSource()
-      if (disposed) return
-      if (mounted && view && activeMap()) showConfirmed(mounted, updated, view.state.tr)
-      options.requestRange({
-        reason: 'navigation',
-        revision: updated.revision,
-        selection: updated.state.selection,
-        target: {
-          from: updated.state.selection.from,
-          to: updated.state.selection.to,
-          align: centerCaret ? 'caret' : 'node',
-        },
-      })
+      submitSelection(selection, centerCaret ? 'caret' : 'node')
+    },
+    revealSelection(selection, focus) {
+      submitSelection(selection, undefined, focus)
     },
   }
   let releasePresentation: (() => void) | undefined

@@ -111,7 +111,7 @@ export interface ModelViewportOptions {
   ): DocumentFragment
   onPrefix?(pages: ModelViewportPage[]): void
   onLayout(layout: Layout, pages: ModelViewportPage[]): void
-  onUnavailable?(page: number, reason: string): void
+  onUnavailable?(page: number, reason: string, reveal?: EditorState['selection']): void
   onError(error: unknown): void
 }
 
@@ -278,6 +278,7 @@ export function startModelViewport(options: ModelViewportOptions) {
         document: EditorState['doc']
         position: number
         focus?: boolean
+        revealOnFallback?: boolean
         caretX?: number
         selection: EditorState['selection']
         extend?: boolean
@@ -292,6 +293,7 @@ export function startModelViewport(options: ModelViewportOptions) {
         document: source.state.doc,
         position: request.target?.from ?? request.selection.head,
         focus: request.focus,
+        revealOnFallback: request.revealOnFallback,
         caretX: request.caretX,
         selection: request.selection,
         extend: request.extend,
@@ -396,8 +398,9 @@ export function startModelViewport(options: ModelViewportOptions) {
         if (request && owner.read().state.doc !== request.document) navigation = undefined
         let focusPage: number | undefined
         let lineY: number | undefined
+        let fallbackReveal: EditorState['selection'] | undefined
+        const serial = navigationSequence
         if (request && navigation === request && request.document === current.layout.document) {
-          const serial = navigationSequence
           const target = await current.locate(request.position, active)
           if (
             disposed ||
@@ -408,6 +411,7 @@ export function startModelViewport(options: ModelViewportOptions) {
             continue
           if (target || !current.partial) navigation = undefined
           if (target) {
+            if (request.revealOnFallback) fallbackReveal = request.selection
             lineY = target.y
             if (request.focus && canvas.contains(host.ownerDocument.activeElement))
               focusPage = target.index
@@ -482,7 +486,11 @@ export function startModelViewport(options: ModelViewportOptions) {
             break
           if ('unavailable' in body) {
             if (options.onUnavailable) {
-              options.onUnavailable(i, body.unavailable)
+              options.onUnavailable(
+                i,
+                body.unavailable,
+                serial === navigationSequence ? fallbackReveal : undefined,
+              )
               return
             }
             mount.body.hidden = true
