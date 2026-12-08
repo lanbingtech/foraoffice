@@ -10,9 +10,17 @@ import {
 const schema = new Schema({
   nodes: {
     doc: { content: '(docParagraph | docTable)+' },
-    docTable: { content: 'docTableRow+' },
-    docTableRow: { content: 'docTableCell+' },
-    docTableCell: { content: 'docParagraph+', attrs: { rowspan: { default: 1 } } },
+    docTable: {
+      content: 'docTableRow+',
+      tableRole: 'table',
+      attrs: { widthPx: { default: null } },
+    },
+    docTableRow: { content: 'docTableCell+', tableRole: 'row' },
+    docTableCell: {
+      content: 'docParagraph+',
+      tableRole: 'cell',
+      attrs: { rowspan: { default: 1 }, colwidth: { default: null } },
+    },
     docParagraph: { content: 'inline*' },
     docInlineImage: {
       inline: true,
@@ -63,6 +71,35 @@ function pictureDocument() {
 }
 
 describe('editable document viewport', () => {
+  it('resizes a visible grid without replacing the authoritative selection', () => {
+    const table = schema.node('docTable', null, [
+      schema.node('docTableRow', null, schema.node('docTableCell', null, paragraph('cell'))),
+    ])
+    const lead = paragraph('outside')
+    const source = schema.node('doc', null, [lead, table])
+    const viewport = createViewportEditing(source, [
+      { from: lead.nodeSize, to: source.content.size },
+    ])!
+    const local = EditorState.create({ doc: viewport.doc })
+    const authoritative = EditorState.create({ doc: source })
+    const resize = local.tr.setNodeAttribute(0, 'widthPx', 80).setNodeAttribute(2, 'colwidth', [80])
+    for (const selection of [
+      TextSelection.create(source, 1),
+      TextSelection.create(source, 1, source.content.size - 4),
+      new AllSelection(source),
+    ]) {
+      const selected = authoritative.apply(authoritative.tr.setSelection(selection))
+      const committed = projectViewportTransaction(viewport, selected, resize)!
+      expect(committed.selection.eq(selection)).toBe(true)
+      expect(committed.doc.lastChild?.attrs.widthPx).toBe(80)
+      expect(committed.doc.lastChild?.firstChild?.firstChild?.attrs.colwidth).toEqual([80])
+      expect(committed.doc.firstChild).toBe(lead)
+    }
+    const all = authoritative.apply(authoritative.tr.setSelection(new AllSelection(source)))
+    expect(projectViewportTransaction(viewport, all, local.tr.setNodeAttribute(2, 'rowspan', 2)))
+      .toBeUndefined()
+  })
+
   it('maps a merged-cell text continuation without changing its table siblings', () => {
     const cell = schema.node('docTableCell', { rowspan: 2 }, [
       paragraph('before middle after'),

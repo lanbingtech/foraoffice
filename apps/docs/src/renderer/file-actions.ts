@@ -178,6 +178,8 @@ export interface FileActionContext {
   /** Publish a replacement or saved baseline and its authored stores before lifecycle completion. */
   commitDocumentState?(operation: () => void): void
   documentForSave?(state: EditorState): Promise<ProseMirrorNode>
+  /** Run archive encoding ahead of deferrable work in the same renderer. */
+  withForegroundOutput?<T>(operation: () => Promise<T>): Promise<T>
   captureOutputBody?(signal: AbortSignal, state?: EditorState): Promise<CapturedOutputBody>
   editor: Editor | null
   doc: DocState | null
@@ -1192,43 +1194,45 @@ export async function buildDocBytes(
       links: ctx.hfLinks,
     },
   )
-  const bytes = await saveDocx(doc.parsed, saveBlocks, {
-    pageCount: ctx.pageCount,
-    newPictures: Object.keys(plan.newPictures).length > 0 ? plan.newPictures : undefined,
-    trailingSectPrChange: plan.trailingSectPrChange,
-    section: ctx.sectionDirty && ctx.section ? ctx.section : undefined,
-    sectionStartType: ctx.trailingStartType ?? undefined,
-    pgNumType: ctx.pgNumEdit ?? undefined,
-    ...hfOptions,
-    numbering: ctx.numberingDirty
-      ? pruneUnreferencedNumbering(ctx.pendingNumbering, pmJson)
-      : undefined,
-    defaultFonts: ctx.defaultFonts,
-    styleUpserts:
-      Object.keys(ctx.styleUpserts).length > 0 ? Object.values(ctx.styleUpserts) : undefined,
-    pageColor: ctx.pageColorDirty ? ctx.pageColor : undefined,
-    titlePg: ctx.titlePgDirty ? ctx.titlePg : undefined,
-    evenAndOddHeaders: ctx.evenOddHfDirty ? ctx.evenOddHf : undefined,
-    mirrorMargins: ctx.mirrorMarginsDirty ? ctx.mirrorMargins : undefined,
-    trackRevisions: ctx.trackRevisionsDirty ? ctx.trackChanges : undefined,
-    partXml: Object.keys(partXml).length > 0 ? partXml : undefined,
-    partBinary: Object.keys(partBinary).length > 0 ? partBinary : undefined,
-    comments: ctx.commentsDirty ? ctx.comments : undefined,
-    protection: ctx.protectionDirty ? ctx.protection : undefined,
-    writeProtection: ctx.writeProtectionDirty ? ctx.writeProtection : undefined,
-    removePersonalInfo: ctx.removePersonalInfoDirty ? ctx.removePersonalInfo : undefined,
-    inks,
-    watermark: ctx.watermarkDirty
-      ? (ctx.watermarkPicture ??
-        (ctx.watermark ? { text: ctx.watermark, ...(ctx.watermarkStyle ?? {}) } : null))
-      : undefined,
-    footnotes: ctx.notesDirty ? ctx.footnotes : undefined,
-    endnotes: ctx.notesDirty ? ctx.endnotes : undefined,
-    sources: ctx.sourcesDirty ? ctx.sources : undefined,
-    zoteroDocumentData: ctx.zoteroDocumentDataDirty ? ctx.zoteroDocumentData : undefined,
-    themeFonts: ctx.themeFontsDirty && ctx.themeFonts ? ctx.themeFonts : undefined,
-    themeColors: ctx.themeColorsDirty && ctx.themeColors ? ctx.themeColors : undefined,
-  })
+  const encode = () =>
+    saveDocx(doc.parsed, saveBlocks, {
+      pageCount: ctx.pageCount,
+      newPictures: Object.keys(plan.newPictures).length > 0 ? plan.newPictures : undefined,
+      trailingSectPrChange: plan.trailingSectPrChange,
+      section: ctx.sectionDirty && ctx.section ? ctx.section : undefined,
+      sectionStartType: ctx.trailingStartType ?? undefined,
+      pgNumType: ctx.pgNumEdit ?? undefined,
+      ...hfOptions,
+      numbering: ctx.numberingDirty
+        ? pruneUnreferencedNumbering(ctx.pendingNumbering, pmJson)
+        : undefined,
+      defaultFonts: ctx.defaultFonts,
+      styleUpserts:
+        Object.keys(ctx.styleUpserts).length > 0 ? Object.values(ctx.styleUpserts) : undefined,
+      pageColor: ctx.pageColorDirty ? ctx.pageColor : undefined,
+      titlePg: ctx.titlePgDirty ? ctx.titlePg : undefined,
+      evenAndOddHeaders: ctx.evenOddHfDirty ? ctx.evenOddHf : undefined,
+      mirrorMargins: ctx.mirrorMarginsDirty ? ctx.mirrorMargins : undefined,
+      trackRevisions: ctx.trackRevisionsDirty ? ctx.trackChanges : undefined,
+      partXml: Object.keys(partXml).length > 0 ? partXml : undefined,
+      partBinary: Object.keys(partBinary).length > 0 ? partBinary : undefined,
+      comments: ctx.commentsDirty ? ctx.comments : undefined,
+      protection: ctx.protectionDirty ? ctx.protection : undefined,
+      writeProtection: ctx.writeProtectionDirty ? ctx.writeProtection : undefined,
+      removePersonalInfo: ctx.removePersonalInfoDirty ? ctx.removePersonalInfo : undefined,
+      inks,
+      watermark: ctx.watermarkDirty
+        ? (ctx.watermarkPicture ??
+          (ctx.watermark ? { text: ctx.watermark, ...(ctx.watermarkStyle ?? {}) } : null))
+        : undefined,
+      footnotes: ctx.notesDirty ? ctx.footnotes : undefined,
+      endnotes: ctx.notesDirty ? ctx.endnotes : undefined,
+      sources: ctx.sourcesDirty ? ctx.sources : undefined,
+      zoteroDocumentData: ctx.zoteroDocumentDataDirty ? ctx.zoteroDocumentData : undefined,
+      themeFonts: ctx.themeFontsDirty && ctx.themeFonts ? ctx.themeFonts : undefined,
+      themeColors: ctx.themeColorsDirty && ctx.themeColors ? ctx.themeColors : undefined,
+    })
+  const bytes = await (ctx.withForegroundOutput?.(encode) ?? encode())
   if (docGeneration !== generation || hasActiveDocumentDraft(editor)) return null
   return bytes
 }

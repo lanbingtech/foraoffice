@@ -67,7 +67,12 @@ import { bodyWindowHeight } from '../pagination-slices'
 export { bodyWindowHeight } from '../pagination-slices'
 import type { PlanOf } from '../pagination-plan'
 import { MAX_FOLLOW_UP_PASSES } from '../pagination-loop'
-import { applyModelRowFills, modelRowFills } from '../pagination-model-tables'
+import {
+  applyModelRowFills,
+  modelRowFills,
+  sameOutputRowGeometry,
+  type ModelRowFills,
+} from '../pagination-model-tables'
 import type { PageLayout } from '../editor/goto'
 import { hfVariantHeightsPx, sectionHfHeights } from '../hf-heights'
 import { pageMargins } from '../page-margins'
@@ -1072,6 +1077,15 @@ function neutralizeOutputPaper(pm: HTMLElement, settings: OutputPaperSettings) {
   }
 }
 
+const appliedOutputFills = new WeakMap<
+  EditorView,
+  {
+    document: EditorView['state']['doc']
+    fills: ModelRowFills
+    cuts: PageCut[]
+  }
+>()
+
 function measureOutputPaper(
   view: EditorView,
   settings: OutputPaperSettings,
@@ -1224,11 +1238,24 @@ function measureOutputPaper(
   }
   // A fresh edit can reach Print before the viewport has solved its split
   // table rows. Apply their heights to this output view and measure again.
-  const fills = splitOut.rowFills && modelRowFills(blocks, splitOut.rowFills)
+  let fills = splitOut.rowFills && modelRowFills(blocks, splitOut.rowFills)
   if (fills) {
     const before = view.state
-    applyModelRowFills({ view, sourceFrom: 0, sourceTo: before.doc.content.size }, fills)
-    if (view.state !== before) return undefined
+    const applied = appliedOutputFills.get(view)
+    if (
+      applied?.document === before.doc &&
+      sameOutputRowGeometry(applied, { fills, cuts: computed })
+    ) {
+      // These cuts are from the actual mounted rows, not the proposed subpixel adjustment.
+      fills = applied.fills
+    } else {
+      applyModelRowFills({ view, sourceFrom: 0, sourceTo: before.doc.content.size }, fills)
+      if (view.state !== before) {
+        appliedOutputFills.set(view, { document: before.doc, fills, cuts: computed })
+        return undefined
+      }
+    }
+    appliedOutputFills.delete(view)
   }
   if (!computed.length) throw new Error('Pagination preview produced no pages')
   // Render fields from the final cuts used to print these very same blocks.

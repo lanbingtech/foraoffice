@@ -1823,8 +1823,6 @@ export function App({
       return
     }
     if (pending.destination.kind === 'selection') {
-      // Page gaps change the position of the native caret. Reveal it now and
-      // once more after the native paginator publishes its own coordinates.
       const caret = openedOwner.editor.view.coordsAtPos(pending.selection.head, 1)
       const pane = scroll.getBoundingClientRect()
       if (caret.top < pane.top || caret.bottom > pane.bottom)
@@ -1838,12 +1836,30 @@ export function App({
       discard()
       return
     }
-    // The raw native body can be much shorter until its page gaps are ready.
-    // An intervening user navigation supersedes restoration of the old offset.
+    // A user-driven scroll supersedes either pending intent. A keyboard caret
+    // move, however, replaces an explicit reveal with its new model selection.
+    const trackCaret = () => {
+      if (deferredNativeScroll.current !== pending) return
+      const current = openedOwner.editor.state.selection
+      if (current.$head.doc === pending.selection.$head.doc) pending.selection = current
+      else discard()
+    }
+    const interrupt = (event: Event) => {
+      if (
+        pending.destination.kind === 'selection' &&
+        event instanceof KeyboardEvent &&
+        /^(Arrow|Home$|End$|PageUp$|PageDown$)/.test(event.key)
+      )
+        return
+      discard()
+    }
+    if (pending.destination.kind === 'selection')
+      openedOwner.editor.on('selectionUpdate', trackCaret)
     const events = ['wheel', 'pointerdown', 'touchstart', 'keydown'] as const
-    for (const event of events) scroll.addEventListener(event, discard, { passive: true })
+    for (const event of events) scroll.addEventListener(event, interrupt, { passive: true })
     return () => {
-      for (const event of events) scroll.removeEventListener(event, discard)
+      openedOwner.editor.off('selectionUpdate', trackCaret)
+      for (const event of events) scroll.removeEventListener(event, interrupt)
     }
   }, [openedOwner, modelOwner, layoutRev])
   useEffect(() => {
@@ -2589,6 +2605,9 @@ export function App({
   fileCtxRef.current = {
     documentForSave: modelOwner
       ? async (state) => (await modelSession.current?.documentForSave(state)) ?? state.doc
+      : undefined,
+    withForegroundOutput: modelOwner
+      ? (operation) => modelSession.current?.runForegroundOutput(operation) ?? operation()
       : undefined,
     getCommittedDocument: () => fileCtxRef.current.doc,
     getHtmlFlow: () => htmlFlow.current,

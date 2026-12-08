@@ -5,6 +5,7 @@ import {
   colWrapRequestsOf,
   fillColWraps,
   prepareLineSampling,
+  retainNativeTableLines,
   measureParagraphLines,
   lineSplitPasses,
   sameWraps,
@@ -360,6 +361,18 @@ export async function measureModelFlow(
           )
         }
         record.height -= record.footnoteExtraPx ?? 0
+        if (
+          record.sourceKind === 'table' &&
+          !record.measureSpan &&
+          !record.floatTable &&
+          block.el!.matches('table')
+        )
+          record.tableLines = retainNativeTableLines(
+            record,
+            block.el!,
+            record.height,
+            source.metaOf,
+          )
         blocks.push(record)
       }
       first = end

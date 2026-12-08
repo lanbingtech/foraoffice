@@ -397,3 +397,84 @@ it('projects an owned row seam, repeat header and fragment styles from one nativ
   )
   expect(host.childElementCount).toBe(0)
 })
+
+it('keeps a measured-out section marker in the model without treating it as unsupported paint', async () => {
+  const schema = new Schema({
+    nodes: {
+      doc: { content: '(paragraph | docProtected)+' },
+      paragraph: { content: 'text*', toDOM: () => ['p', 0] },
+      docProtected: {
+        atom: true,
+        attrs: { label: { default: 'Section break paragraph' } },
+        toDOM: () => ['div', ['span', 'section']],
+      },
+      text: {},
+    },
+  })
+  const paragraph = schema.node('paragraph', null, schema.text('a'))
+  const create = async (label: string) => {
+    const marker = schema.node('docProtected', { label })
+    const doc = schema.node('doc', null, [paragraph, marker, paragraph])
+    const source: ModelFlowSource = {
+      doc,
+      marginTopPx: 0,
+      signal: new AbortController().signal,
+      window: createModelMeasureWindow(document.createElement('div'), EditorState.create({ doc })),
+      async prepare({ view }) {
+        view.dom.getBoundingClientRect = () => new DOMRect(0, 0, 400, 80)
+        for (const child of view.dom.children)
+          child.getBoundingClientRect = () =>
+            new DOMRect(10, 0, 380, child.tagName === 'P' ? 20 : 0)
+      },
+    }
+    const section: SectionSettings = {
+      pageWidth: 6000,
+      pageHeight: 1800,
+      marginTop: 150,
+      marginRight: 150,
+      marginBottom: 150,
+      marginLeft: 150,
+      columns: 1,
+      pageBorder: false,
+      orientation: 'portrait',
+    }
+    const geoms = [{ contentHeight: 100, forceBreak: false }]
+    const hfHeights = [{ headerPx: 0, footerPx: 0 }]
+    const settings = {
+      sections: [],
+      geoms,
+      hfHeights,
+      endnotes: [],
+      noteSeparatorHeight: 0,
+      bottomOverhang: 0,
+      cuts: {},
+    }
+    const blocks = [0, paragraph.nodeSize + marker.nodeSize].map((sourcePos, i) => ({
+      sourcePos,
+      sourceKind: 'body' as const,
+      top: i * 20,
+      height: 20,
+      domHeight: 20,
+      widthPx: 380,
+    }))
+    const slices = [{ start: 0, end: 40, section: 0 }]
+    const cuts = buildPageCuts(blocks, slices, geoms, hfHeights)
+    const layout = { document: doc, blocks, slices, cuts, rowFills: new Map(), out: {}, floats: [] }
+    return readModelViewportPage(
+      source,
+      layout,
+      modelViewportPages(layout, settings, section)[0],
+      false,
+    )
+  }
+  await expect(create('Section break paragraph')).resolves.toMatchObject({
+    content: {
+      blocks: [
+        { from: 0 },
+        { from: paragraph.nodeSize, hidden: true },
+        { from: paragraph.nodeSize + 1 },
+      ],
+    },
+  })
+  await expect(create('Unsupported drawing')).resolves.toHaveProperty('unavailable')
+})

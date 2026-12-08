@@ -1,8 +1,15 @@
 import type { ResolvedPos } from '@tiptap/pm/model'
 import { TextSelection, type EditorState } from '@tiptap/pm/state'
-import { CellSelection, cellAround, inSameTable, tableEditingKey } from '@tiptap/pm/tables'
+import {
+  CellSelection,
+  cellAround,
+  columnResizingPluginKey,
+  inSameTable,
+  tableEditingKey,
+} from '@tiptap/pm/tables'
 import type { AuthoredDocument } from './authored-document'
 import { sourceCompositionKey } from './source-composition'
+import { leadingCellAt } from './table-border-hover'
 import type { ViewportSurface } from './viewport-surface'
 
 /** A native drag is confined to its contenteditable. Resolve both endpoints
@@ -81,6 +88,15 @@ export function installViewportPointerSelection(
         view.composing ||
         sourceCompositionKey.getState(state) ||
         event.target.closest('[contenteditable]') !== view.dom
+      )
+        return
+      // A physical border drag belongs to the grid controller, never to the
+      // cross-page content-selection controller.
+      const resize = columnResizingPluginKey.getState(view.state)
+      if (
+        !event.shiftKey &&
+        resize &&
+        (resize.activeHandle >= 0 || leadingCellAt(view, event) !== undefined)
       )
         return
       const point = hit(start, event)

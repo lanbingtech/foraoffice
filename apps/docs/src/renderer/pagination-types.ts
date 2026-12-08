@@ -22,8 +22,15 @@ export interface ParagraphLineSample {
   continuationOffsets?: number[]
   soleLine?: { top: number; bottom: number; replaced: boolean }
 }
+/** Capacity-independent native table geometry retained from a measured window. */
+export interface TableLineSample {
+  textHeight: number
+  lead: number
+  rows: readonly TableRowBox[]
+}
 export interface BlockBox {
   paragraphLines?: ParagraphLineSample
+  tableLines?: TableLineSample
   top: number
   height: number
   /** A source block survives release of its measurement window. Virtual endnote

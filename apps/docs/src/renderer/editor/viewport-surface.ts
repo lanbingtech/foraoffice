@@ -15,9 +15,18 @@ import {
   type Transaction,
 } from '@tiptap/pm/state'
 import { Mapping, StepMap } from '@tiptap/pm/transform'
-import { CellSelection, tableEditingKey } from '@tiptap/pm/tables'
+import {
+  CellSelection,
+  columnResizing,
+  columnResizingPluginKey,
+  tableEditingKey,
+} from '@tiptap/pm/tables'
 import { Decoration, DecorationSet, EditorView, type EditorProps } from '@tiptap/pm/view'
 import { sourceCompositionKey } from './source-composition'
+import { tableGridBorderPx } from './extensions'
+import { tableBorderHover } from './table-border-hover'
+import { tableColumnDrag } from './table-column-drag'
+import { authoredPageBreakMove } from './page-gap-nav'
 import {
   arrowAcrossWindow,
   arrowDirection,
@@ -30,6 +39,7 @@ import { projectViewportDecorations } from './viewport-decorations'
 import {
   clippedTextSelection,
   createViewportEditing,
+  isViewportTableResize,
   projectViewportFollowUps,
   projectViewportTransaction,
   type EditingViewport,
@@ -350,6 +360,15 @@ export function createViewportSurface(
   mount: HTMLElement,
   options: ViewportSurfaceOptions,
 ): ViewportSurface {
+  const resizePlugins = Object.values(options.readSource().state.schema.nodes).some(
+    (type) => type.spec.tableRole === 'table',
+  )
+    ? [
+        tableBorderHover(),
+        tableColumnDrag(tableGridBorderPx),
+        columnResizing({ View: null, cellMinWidth: 40, lastColumnResizable: true }),
+      ]
+    : []
   const window = mount.ownerDocument.defaultView!
   const root = mount.ownerDocument.createElement('div')
   root.style.cssText = 'position:relative;isolation:isolate;margin-inline:auto'
@@ -370,6 +389,7 @@ export function createViewportSurface(
         geometry: DecorationSet
         parked: boolean
         naturalFlow?: boolean
+        naturalOffset?: number
         source: EditorState
         stamp: Pick<ViewportPacket, 'revision' | 'publication'>
       }
@@ -432,7 +452,7 @@ export function createViewportSurface(
   }
 
   const attributes = () => {
-    const { content, parked, naturalFlow } = current!
+    const { content, parked, naturalFlow, naturalOffset } = current!
     const box = content.blocks.find((b) => !b.hidden)?.box
     const padding =
       naturalFlow && box
@@ -440,7 +460,13 @@ export function createViewportSurface(
         : ''
     return canvasAttributes(
       content,
-      [parked ? 'caret-color:transparent !important' : '', padding].filter(Boolean).join(';'),
+      [
+        parked ? 'caret-color:transparent !important' : '',
+        padding,
+        naturalOffset ? `translate:0 ${naturalOffset}px !important` : '',
+      ]
+        .filter(Boolean)
+        .join(';'),
     )
   }
 
@@ -469,6 +495,7 @@ export function createViewportSurface(
     const editing = confirmedEditing(mounted.editing, visible, confirmed.state.doc)
     let geometry = mounted.geometry.map(visible.mapping, editing.doc)
     let naturalFlow = mounted.naturalFlow
+    let anchor: { y: number; min: number; max: number; scale: number } | undefined
     if (
       visible.docChanged &&
       !naturalFlow &&
@@ -478,6 +505,17 @@ export function createViewportSurface(
       // bounded document in ordinary flow until its page geometry arrives.
       if (mounted.content.blocks.some((b) => b.pictures || b.paragraph || b.tableCellText))
         return false
+      const { clip, canvas } = mounted.content
+      if (clip && !mounted.parked && view.hasFocus() && !view.composing) {
+        const root = view.dom.getBoundingClientRect()
+        const scale = canvas.width ? root.width / canvas.width : 0
+        if (scale > 0) {
+          const y = view.coordsAtPos(view.state.selection.head).top
+          const min = root.top + (clip.top - canvas.top) * scale
+          const max = min + clip.height * scale
+          if (y >= min && y < max) anchor = { y, min, max, scale }
+        }
+      }
       geometry = geometry.remove(
         geometry.find().filter((d) => d.spec.viewportBlock || d.spec.viewportPicture),
       )
@@ -492,13 +530,29 @@ export function createViewportSurface(
       naturalFlow,
       source: confirmed.state,
     }
-    view.updateState(
-      EditorState.create({
-        doc: editing.doc,
-        selection,
-        storedMarks: selection && !view.composing ? confirmed.state.storedMarks : null,
-      }),
-    )
+    const storedMarks = selection && !view.composing ? confirmed.state.storedMarks : null
+    if (!visible.docChanged && view.state.doc === editing.doc) {
+      // Caret/selection publication must not reset an in-flight native pointer
+      // gesture, whose plugin state belongs to this presentation.
+      const tr = view.state.tr
+      const next = selection ?? Selection.atStart(editing.doc)
+      if (!tr.selection.eq(next)) tr.setSelection(next)
+      tr.setStoredMarks(storedMarks)
+      view.updateState(view.state.apply(tr))
+    } else {
+      view.updateState(
+        EditorState.create({ doc: editing.doc, selection, plugins: resizePlugins, storedMarks }),
+      )
+    }
+    if (anchor && selection) {
+      const caret = view.coordsAtPos(view.state.selection.head)
+      if (caret.top < anchor.min || caret.bottom > anchor.max) {
+        // The old page still defines the edit clip while a split/join is being
+        // paginated. Keep the provisional natural-flow caret inside that clip.
+        current.naturalOffset = (anchor.y - caret.top) / anchor.scale
+        view.setProps({})
+      }
+    }
     return true
   }
 
@@ -537,7 +591,12 @@ export function createViewportSurface(
           parked: false,
         }
         view.updateState(
-          EditorState.create({ doc: editing.doc, selection, storedMarks: state.storedMarks }),
+          EditorState.create({
+            doc: editing.doc,
+            selection,
+            plugins: resizePlugins,
+            storedMarks: state.storedMarks,
+          }),
         )
         if (caretX !== undefined && selection instanceof TextSelection) {
           const position = editing.toSource(caretOnLine(view, caretX))
@@ -586,6 +645,7 @@ export function createViewportSurface(
     }
     if (
       transaction.docChanged &&
+      !isViewportTableResize(transaction) &&
       (source.state.selection instanceof AllSelection ||
         clippedTextSelection(source.state.selection, mounted.editing)) &&
       mounted.editing.sourceRange.to - mounted.editing.sourceRange.from !==
@@ -612,13 +672,23 @@ export function createViewportSurface(
   const dispatchTransaction = (transaction: Transaction) => {
     const mounted = current
     if (!mounted || !view) return
+    if (!transaction.docChanged && transaction.getMeta(columnResizingPluginKey)) {
+      // Pointer hover/drag state is presentation-local. Only final column edits
+      // pass through the document transaction projection below.
+      view.updateState(view.state.apply(transaction))
+      return
+    }
     const source = options.readSource()
     if (transaction.docChanged && !editable()) return
     if (retired(mounted.stamp) && !view.composing && transaction.getMeta('composition') == null) {
       return request('layout', source)
     }
     if (source.state.doc !== mounted.editing.source) return request('source', source, transaction)
-    if (mounted.parked && (transaction.docChanged || !transaction.selectionSet))
+    if (
+      mounted.parked &&
+      (transaction.docChanged || !transaction.selectionSet) &&
+      !isViewportTableResize(transaction)
+    )
       return request('selection', source, transaction)
     const projected = projectViewportTransaction(
       mounted.editing,
@@ -987,13 +1057,26 @@ export function createViewportSurface(
       const owner = options.ownerEditor
       if (!editable() || !current || current.parked || current.editing.source !== source.state.doc)
         return false
+      const arrow = arrowDirection(event)
+      if (
+        !event.altKey &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        (arrow === 'left' || arrow === 'right')
+      ) {
+        const next = authoredPageBreakMove(
+          source.state.selection,
+          logicalDirection(editor, arrow),
+          event.shiftKey,
+        )
+        if (next) return moveSelection(next)
+      }
       // The normal Tiptap shortcuts operate on the authoritative selection.
       const handled =
         owner &&
         source.state.plugins.some(
           (plugin) => !!plugin.props.handleKeyDown?.call(plugin, owner.view, event),
         )
-      const arrow = arrowDirection(event)
       if (handled) {
         const updated = options.readSource()
         if (arrow && !updated.state.selection.eq(source.state.selection))
@@ -1152,6 +1235,7 @@ export function createViewportSurface(
     const state = EditorState.create({
       doc: editing.doc,
       selection,
+      plugins: resizePlugins,
       storedMarks: selection ? source.state.storedMarks : null,
     })
     discardDepartedPrefix(editing, source)

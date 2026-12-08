@@ -16,6 +16,7 @@ import {
   ReplaceAroundStep,
   ReplaceStep,
   StepMap,
+  type Mappable,
   type Step,
 } from '@tiptap/pm/transform'
 
@@ -235,6 +236,39 @@ function preservesClippedParagraph(step: ReplaceStep | ReplaceAroundStep, doc: P
   return inline
 }
 
+/** A window translates coordinates, it does not insert or delete tokens.
+ * StepMap.offset marks local position zero as deletedAfter, dropping attribute
+ * edits at the very first represented node. */
+function translatePositions(offset: number): Mappable {
+  return {
+    map: (position) => position + offset,
+    mapResult: (position) => StepMap.empty.mapResult(position + offset),
+  }
+}
+
+const tableGridAttributes = new Set([
+  'tblAutoFit', 'tblAutoFitEdited', 'widthPx', 'widthPct', 'colWidthsPct',
+  'tblFloatXTwips', 'tblFloatXSpec', 'tblFloatXEdited', 'indentTwips',
+  'authoredIndentTwips', 'tblAlign',
+])
+
+/** Resize handles edit a visible table without moving the document caret. */
+export function isViewportTableResize(transaction: Transaction): boolean {
+  return (
+    !transaction.selectionSet &&
+    !transaction.storedMarksSet &&
+    transaction.docChanged &&
+    transaction.steps.every((step, index) => {
+      if (!(step instanceof AttrStep)) return false
+      const node = transaction.docs[index].nodeAt(step.pos)
+      const role = node?.type.spec.tableRole
+      return role === 'table'
+        ? tableGridAttributes.has(step.attr)
+        : (role === 'cell' || role === 'header_cell') && step.attr === 'colwidth'
+    })
+  )
+}
+
 /** Replay supported steps only against the exact source revision the window
  * represents. The caller owns dispatch, history, and publishing the next window. */
 export function projectViewportTransaction(
@@ -247,7 +281,8 @@ export function projectViewportTransaction(
   if (!local.docChanged && !local.selectionSet && !local.storedMarksSet) return
 
   const selectedAll = authoritative.selection instanceof AllSelection
-  const clipped = clippedTextSelection(authoritative.selection, viewport)
+  const tableResize = isViewportTableResize(local)
+  const clipped = tableResize ? undefined : clippedTextSelection(authoritative.selection, viewport)
   if (local.docChanged && clipped) {
     const step = local.steps[0]
     if (
@@ -265,8 +300,8 @@ export function projectViewportTransaction(
     )
   }
   const locallySelectedAll = initialSelection instanceof AllSelection
-  if (local.docChanged && selectedAll !== locallySelectedAll) return
-  if (local.docChanged && selectedAll) {
+  if (local.docChanged && !tableResize && selectedAll !== locallySelectedAll) return
+  if (local.docChanged && !tableResize && selectedAll) {
     const step = local.steps[0]
     // The visible AllSelection represents the owner's entire document. A
     // whole-window replacement must use the same scope, even off screen.
@@ -288,7 +323,7 @@ export function projectViewportTransaction(
   const localStart = viewport.localRange.from
   const clippedEnd = viewport.doc.content.size - viewport.localRange.to
   const offset = viewport.sourceRange.from - localStart
-  const mapping = new Mapping([StepMap.offset(offset)])
+  const mapping = translatePositions(offset)
   const result = authoritative.tr.setTime(local.time)
   for (let index = 0; index < local.steps.length; index++) {
     const step = local.steps[index]
@@ -317,6 +352,11 @@ export function projectViewportTransaction(
     !representedContent(viewport, result.doc, representedFrom, representedTo)?.eq(local.doc.content)
   )
     return
+
+  if (tableResize) {
+    if (authoritative.storedMarks) result.setStoredMarks(authoritative.storedMarks)
+    return finishViewportTransaction(result, local)
+  }
 
   const selection = local.selection
   if (
@@ -351,7 +391,7 @@ export function projectViewportFollowUps(
   const from = viewport.sourceRange.from
   const offset = from - viewport.localRange.from
   const clippedEnd = viewport.doc.content.size - viewport.localRange.to
-  const mapping = new Mapping([StepMap.offset(-offset)])
+  const mapping = translatePositions(-offset)
   const result = state.tr
   for (const step of submitted.steps) result.step(step)
   for (const followUp of followUps) {

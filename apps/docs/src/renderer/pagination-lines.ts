@@ -33,6 +33,7 @@ import type {
   SectionGeom,
   SliceOutputs,
   TableRowBox,
+  TableLineSample,
   LineBox,
 } from './pagination-types'
 
@@ -638,7 +639,11 @@ export function prepareLineSampling(
       )
     },
     fillRetained() {
-      const retained = candidates((b) => b.paragraphLines && b, undefined, true)
+      const retained = candidates(
+        (b) => (b.paragraphLines || matchingTableLines(b)) && b,
+        undefined,
+        true,
+      )
       return fillMeasuredLineBoxes(blocks, retained, 1)
     },
     fill(zoomFactor: number, metaOf?: BlockMetaOf, indexes?: ReadonlySet<number>) {
@@ -663,6 +668,82 @@ export function fillLineBoxes(
   return prepareLineSampling(blocks, geoms, slices, requested).fill(zoomFactor, metaOf)
 }
 
+function textHeightOf(block: BlockBox) {
+  return (
+    block.height -
+    (block.spaceAfterPx ?? 0) -
+    (block.spaceBeforePx ?? 0) -
+    (block.footnoteExtraPx ?? 0)
+  )
+}
+
+function matchingTableLines(block: BlockBox) {
+  const retained = block.tableLines
+  return retained && Math.abs(textHeightOf(block) - retained.textHeight) < 0.01
+    ? retained
+    : undefined
+}
+
+function tableLineRows(
+  block: BlockBox,
+  el: HTMLElement,
+  textHeight: number,
+  zoomFactor: number,
+  metaOf?: BlockMetaOf,
+  signature?: string,
+) {
+  const entry = signature === undefined ? undefined : lineSampleCache.get(el)
+  const cached = entry?.sig === signature ? entry?.rows : undefined
+  const rows = cached ? cached.map((row) => ({ ...row })) : domTableRows(el, textHeight, zoomFactor)
+  if (!cached && signature !== undefined)
+    lineSampleCache.set(el, { sig: signature, rows: rows.map((row) => ({ ...row })) })
+  if (block.rowPlan) {
+    // model-side keep policy (pagination-plan.ts): the tr attributes and
+    // the table XML are not consulted; vMergeContinue stays unapplied until
+    // a shadow counterpart exists
+    rows.forEach((r, i) => {
+      const rp = block.rowPlan![i]
+      if (!rp) return
+      r.isHeader = rp.isHeader
+      r.cantSplit = rp.cantSplit
+      if (rp.keepNext) r.keepNext = true
+      if (rp.minHPt !== undefined) r.minHPx = (rp.minHPt * 96) / 72
+    })
+  } else overlayLiveRowFlags(el, rows)
+  if (!rows.length) return rows
+  const flags =
+    block.rowPlan || block.docxIndex === undefined
+      ? undefined
+      : metaOf?.(block.docxIndex)?.tableRowFlags
+  if (flags)
+    rows.forEach((r, i) => {
+      // Editable native tables publish an explicit live value on each tr;
+      // it must beat the source XML so turning repetition off takes effect
+      // before the document is saved and reopened.
+      if (r.isHeader === undefined && flags[i]?.isHeader) r.isHeader = true
+      if (r.cantSplit === undefined && flags[i]?.cantSplit) r.cantSplit = true
+      if (flags[i]?.keepNext) r.keepNext = true
+      if (flags[i]?.minHPx) r.minHPx = flags[i].minHPx
+    })
+  const bands = block.docxIndex !== undefined ? metaOf?.(block.docxIndex)?.footnoteBands : undefined
+  if (bands) applyRowNotes(el, rows, bands)
+  return rows
+}
+
+/** Reading rows while the bounded DOM is already present avoids mounting a second view. */
+export function retainNativeTableLines(
+  block: BlockBox,
+  el: HTMLElement,
+  textHeight: number,
+  metaOf?: BlockMetaOf,
+): TableLineSample {
+  return {
+    textHeight,
+    lead: lineLeadPx(el),
+    rows: tableLineRows(block, el, textHeight, 1, metaOf),
+  }
+}
+
 function fillMeasuredLineBoxes(
   blocks: readonly BlockBox[],
   candidates: Iterable<LineSampleCandidate>,
@@ -674,9 +755,10 @@ function fillMeasuredLineBoxes(
     const block = blocks[index]
     const el = block.el
     const retained = block.paragraphLines
-    if (!retained && !el) continue
+    const table = matchingTableLines(block)
+    if (!retained && !table && !el) continue
     if (block.lineLeadPx === undefined) {
-      block.lineLeadPx = retained?.lead ?? lineLeadPx(el!)
+      block.lineLeadPx = retained?.lead ?? table?.lead ?? lineLeadPx(el!)
       if (block.lineLeadPx > 0.5) changed = true
     }
     // a protected image block is atomic like a shape: the tiny lead line its
@@ -688,53 +770,17 @@ function fillMeasuredLineBoxes(
     // line boxes tile only the text area (block height includes the merged-in
     // space-after, any folded-in leading space-before, and the footnote
     // reservation, none of which lines may cover)
-    const textH =
-      block.height -
-      (block.spaceAfterPx ?? 0) -
-      (block.spaceBeforePx ?? 0) -
-      (block.footnoteExtraPx ?? 0)
+    const textH = textHeightOf(block)
     const sig = retained || !el ? '' : lineSampleSig(el, textH)
     const cached = el && !retained ? lineSampleCache.get(el) : undefined
     const hit = cached?.sig === sig ? cached : null
 
-    if (!retained && el?.querySelector('tr')) {
-      // flags mutate the rows, so cached rows are cloned per use
-      const rows = hit?.rows ? hit.rows.map((r) => ({ ...r })) : domTableRows(el, textH, zoomFactor)
-      if (!hit?.rows) lineSampleCache.set(el, { sig, rows: rows.map((r) => ({ ...r })) })
-      if (block.rowPlan) {
-        // model-side keep policy (pagination-plan.ts): the tr attributes and
-        // the table XML are not consulted; vMergeContinue stays unapplied until
-        // a shadow counterpart exists
-        rows.forEach((r, i) => {
-          const rp = block.rowPlan![i]
-          if (!rp) return
-          r.isHeader = rp.isHeader
-          r.cantSplit = rp.cantSplit
-          if (rp.keepNext) r.keepNext = true
-          if (rp.minHPt !== undefined) r.minHPx = (rp.minHPt * 96) / 72
-        })
-      } else overlayLiveRowFlags(el, rows)
-      if (rows.length > 0) {
-        const flags =
-          block.rowPlan || block.docxIndex === undefined
-            ? undefined
-            : metaOf?.(block.docxIndex)?.tableRowFlags
-        if (flags)
-          rows.forEach((r, i) => {
-            // Editable native tables publish an explicit live value on each tr;
-            // it must beat the source XML so turning repetition off takes effect
-            // before the document is saved and reopened.
-            if (r.isHeader === undefined && flags[i]?.isHeader) r.isHeader = true
-            if (r.cantSplit === undefined && flags[i]?.cantSplit) r.cantSplit = true
-            if (flags[i]?.keepNext) r.keepNext = true
-            if (flags[i]?.minHPx) r.minHPx = flags[i].minHPx
-          })
-        // every row keeps with the next and the last row's keepNext binds the
-        // table to the following paragraph: the table moves as one unit (Word)
-        if (rows.every((r) => r.keepNext)) block.keepNext = true
-        const bands =
-          block.docxIndex !== undefined ? metaOf?.(block.docxIndex)?.footnoteBands : undefined
-        if (bands) applyRowNotes(el, rows, bands)
+    if (table || (!retained && el?.querySelector('tr'))) {
+      const rows = table
+        ? table.rows.map((row) => ({ ...row }))
+        : tableLineRows(block, el!, textH, zoomFactor, metaOf, sig)
+      if (rows.length) {
+        if (rows.every((row) => row.keepNext)) block.keepNext = true
         block.tableRows = rows
         changed = true
       }

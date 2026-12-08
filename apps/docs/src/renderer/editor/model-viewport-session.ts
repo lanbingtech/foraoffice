@@ -268,6 +268,9 @@ export function startModelViewport(options: ModelViewportOptions) {
       { signal: lifetime.signal },
     )
   let editTimer = 0
+  let foregroundOutputs = 0
+  let outputIdle: Promise<void> | undefined
+  let finishOutput: (() => void) | undefined
   let completeLayout: (() => Promise<void>) | undefined
   let publication = 0
   let generation = 0
@@ -631,6 +634,12 @@ export function startModelViewport(options: ModelViewportOptions) {
     revision = snapshot.revision
     const run = ++generation
     controller?.abort()
+    if (foregroundOutputs !== 0) {
+      win.clearTimeout(editTimer)
+      controller = undefined
+      completeLayout = undefined
+      return
+    }
     const nextController = new AbortController()
     controller = nextController
     const { signal } = nextController
@@ -706,15 +715,14 @@ export function startModelViewport(options: ModelViewportOptions) {
           previousLocal.dpr === win.devicePixelRatio &&
           previousLocal.width === width &&
           previousLocal.height === height
-        const previous = compatibleEnvironment ? seed : undefined
-        // Only the solver may decide whether the local edit preserved geometry.
-        const completed =
-          previous?.independentTableFills &&
+        const previous =
+          compatibleEnvironment &&
           previousLocal &&
-          previousLocal.layout.document === previous.document &&
           sameLocalFlowInputs(previousLocal.inputs, source)
-            ? previousLocal.layout
+            ? seed
             : undefined
+        // Only the solver may decide whether the local edit preserved geometry.
+        const completed = previous?.independentTableFills ? previousLocal?.layout : undefined
         const complete = await paginateModelDocument(
           source,
           settings,
@@ -791,12 +799,38 @@ export function startModelViewport(options: ModelViewportOptions) {
   return {
     refresh,
     reconfigure,
+    async runForegroundOutput<T>(operation: () => Promise<T>): Promise<T> {
+      if (disposed || remote) return operation()
+      if (foregroundOutputs++ === 0) {
+        outputIdle = new Promise((resolve) => {
+          finishOutput = resolve
+        })
+        if (!completedOutputLayout(result, owner.read().state.doc)) {
+          win.clearTimeout(editTimer)
+          controller?.abort()
+          controller = undefined
+          completeLayout = undefined
+          generation++
+        }
+      }
+      try {
+        return await operation()
+      } finally {
+        if (--foregroundOutputs === 0) {
+          finishOutput?.()
+          outputIdle = undefined
+          finishOutput = undefined
+          refresh()
+        }
+      }
+    },
     async documentForSave(state: EditorState) {
       const doc = state.doc
       if (!doc.content.content.some((node) => node.attrs.fieldDisplay?.kind === 'tocLine'))
         return doc
       let current: typeof completeLayout
       do {
+        if (outputIdle) await outputIdle
         if (disposed || owner.read().state.doc !== doc || !completeLayout) return doc
         current = completeLayout
         win.clearTimeout(editTimer)

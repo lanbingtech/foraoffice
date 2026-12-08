@@ -5,6 +5,7 @@ import { outerTableRows, rowSplitRulePage, rowSplitRuleStyle } from '../paginati
 import type { ModelFlowSource } from '../pagination-model'
 import type { ModelPageSettings, paginateModelDocument } from '../pagination-model-layout'
 import type { BlockBox } from '../pagination-types'
+import { isSkippedProtected } from '../pagination-plan'
 import {
   effectiveBottomPx,
   effectiveTopPx,
@@ -344,7 +345,7 @@ export async function readModelViewportPage(
           return
         }
       }
-      if (!b && rect.height === 0 && !el.firstChild) {
+      if (!b && rect.height === 0 && (!el.firstChild || isSkippedProtected(node))) {
         blocks.push({
           from,
           to: from + node.nodeSize,

@@ -2970,7 +2970,7 @@ function spacingBorderPx(node: PmNode, cols: number): number[] {
   return cellSpacingBorderPx(cols, (node.attrs.borders as TableBordersAttr | null) ?? undefined)
 }
 
-function tableGridBorderPx(node: PmNode): number {
+export function tableGridBorderPx(node: PmNode): number {
   return node.attrs.cellSpacingTwips
     ? spacingBorderPx(node, tableColCount(node)).reduce((sum, w) => sum + w, 0)
     : outerBorderPx(node.attrs.borders as TableBordersAttr | null, tableEdgeBorders(node))

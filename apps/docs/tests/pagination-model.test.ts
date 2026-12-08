@@ -12,7 +12,7 @@ import {
 import { sliceWithLineSplit } from '../src/renderer/pagination-lines'
 import { measureBlocks } from '../src/renderer/pagination-measure'
 import {
-  remeasureModelParagraph,
+  remeasureModelEdit,
   sameLocalFlowInputs,
   type ModelLayoutSeed,
 } from '../src/renderer/pagination-model-edit'
@@ -183,9 +183,9 @@ describe('model-backed pagination', () => {
       }
       const full = await measureModelFlow(revised)
       windows.length = 0
-      expect(
-        (await remeasureModelParagraph(revised, { document: source.doc, flow }))?.flow,
-      ).toEqual(full)
+      expect((await remeasureModelEdit(revised, { document: source.doc, flow }))?.flow).toEqual(
+        full,
+      )
       expect(windows).toEqual([5])
       expect(host.childElementCount).toBe(0)
       windows.length = 0
@@ -206,9 +206,7 @@ describe('model-backed pagination', () => {
         out: { ...cold.out, fillMs: expect.any(Number), sliceRunMs: expect.any(Number) },
       })
       const structural = { ...revised, doc: EditorState.create({ doc: changed }).tr.split(17).doc }
-      expect(
-        await remeasureModelParagraph(structural, { document: source.doc, flow }),
-      ).toBeUndefined()
+      expect(await remeasureModelEdit(structural, { document: source.doc, flow })).toBeUndefined()
     },
   )
 

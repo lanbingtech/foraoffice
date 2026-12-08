@@ -65,6 +65,46 @@ export function sameLocalFlowInputs(previous: LocalFlowInputs, current: LocalFlo
   return true
 }
 
+const tableGridFields = new Set([
+  'colWidthsPct',
+  'widthPx',
+  'widthPct',
+  'tblAutoFit',
+  'tblAutoFitEdited',
+])
+const cellGridFields = new Set(['colwidth'])
+function sameAttrsApartFrom(left: PmNode, right: PmNode, fields: ReadonlySet<string>) {
+  return Object.keys(left.attrs).every(
+    (name) => fields.has(name) || sameLayoutValue(left.attrs[name], right.attrs[name]),
+  )
+}
+
+/** Column sizing changes one whole native table, not its rows, spans or cell content. */
+export function onlyTableGridChanged(before: PmNode, after: PmNode) {
+  if (
+    before.type !== after.type ||
+    before.type.spec.tableRole !== 'table' ||
+    before.childCount !== after.childCount ||
+    !sameAttrsApartFrom(before, after, tableGridFields)
+  )
+    return false
+  return before.content.content.every((row, index) => {
+    const next = after.child(index)
+    return (
+      row.sameMarkup(next) &&
+      row.childCount === next.childCount &&
+      row.content.content.every((cell, i) => {
+        const updated = next.child(i)
+        return (
+          cell.type === updated.type &&
+          sameAttrsApartFrom(cell, updated, cellGridFields) &&
+          cell.content.eq(updated.content)
+        )
+      })
+    )
+  })
+}
+
 function textOnly(node: PmNode) {
   let plain = true
   node.forEach((child) => {
@@ -86,10 +126,10 @@ function independent(block: BlockBox) {
 
 const near = (a: number, b: number) => Math.abs(a - b) < 0.015
 
-/** Remeasure one edited paragraph with two complete neighboring blocks per
- * side. The outer neighbors supply natural margins for the inner witnesses.
- * An unchanged post-edit witness must move by exactly the paragraph's delta. */
-export async function remeasureModelParagraph(source: ModelFlowSource, seed: ModelLayoutSeed) {
+/** Remeasure one changed block with two complete neighboring blocks per side.
+ * The inner witnesses must still agree after translating by the edit's height
+ * delta. Only a matching text edit may reuse the already-solved page cuts. */
+export async function remeasureModelEdit(source: ModelFlowSource, seed: ModelLayoutSeed) {
   const { doc } = source
   const old = seed.document
   if (doc.childCount !== old.childCount || source.hasVertical || source.rowFills?.size) return
@@ -98,15 +138,14 @@ export async function remeasureModelParagraph(source: ModelFlowSource, seed: Mod
   const index = old.resolve(start).index(0)
   const before = old.maybeChild(index)
   const after = doc.maybeChild(index)
-  if (
-    !before ||
-    !after ||
-    !['docParagraph', 'paragraph'].includes(before.type.name) ||
-    !before.sameMarkup(after) ||
-    !textOnly(before) ||
-    !textOnly(after)
-  )
-    return
+  if (!before || !after) return
+  const paragraph =
+    ['docParagraph', 'paragraph', 'docHeading', 'heading'].includes(before.type.name) &&
+    before.sameMarkup(after) &&
+    textOnly(before) &&
+    textOnly(after)
+  const tableGrid = !paragraph && onlyTableGridChanged(before, after)
+  if (!paragraph && !tableGrid) return
   const pos = old.resolve(start).posAtIndex(index, 0)
   const tail = old.content.findDiffEnd(doc.content)
   if (!tail || tail.a > pos + before.nodeSize || tail.b > pos + after.nodeSize) return
@@ -144,11 +183,13 @@ export async function remeasureModelParagraph(source: ModelFlowSource, seed: Mod
   const original = prevWindow[local]
   const edited = measured[local]
   if (
-    !edited.paragraphLines ||
     edited.sourcePos !== pos ||
     original.sourcePos !== pos ||
-    original.sourceKind !== 'body' ||
-    edited.widthPx !== original.widthPx
+    (paragraph &&
+      (!edited.paragraphLines ||
+        original.sourceKind !== 'body' ||
+        edited.widthPx !== original.widthPx)) ||
+    (tableGrid && (!edited.tableLines || original.sourceKind !== 'table'))
   )
     return
   const dy = edited.domHeight! - original.domHeight!
@@ -208,6 +249,7 @@ export async function remeasureModelParagraph(source: ModelFlowSource, seed: Mod
   // Solver inputs use block-local ink, including a lone line's top, bottom and
   // replaced-element status. Changed run markup can also affect decorations.
   const matching =
+    paragraph &&
     dy === 0 &&
     before.childCount === after.childCount &&
     before.content.content.every((run, i) => run.sameMarkup(after.child(i))) &&

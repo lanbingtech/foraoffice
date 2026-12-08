@@ -8,7 +8,7 @@ import {
   type MeasuredModelFlow,
   type ModelFlowSource,
 } from './pagination-model'
-import { remeasureModelParagraph, type ModelLayoutSeed } from './pagination-model-edit'
+import { remeasureModelEdit, type ModelLayoutSeed } from './pagination-model-edit'
 import {
   changedRowFillTables,
   modelRowFills,
@@ -48,7 +48,7 @@ export async function paginateModelDocument(
 ) {
   const canRetain = reuse && !source.rowFills?.size
   const edit =
-    canRetain && reuse.previous ? await remeasureModelParagraph(source, reuse.previous) : undefined
+    canRetain && reuse.previous ? await remeasureModelEdit(source, reuse.previous) : undefined
   if (
     edit?.matching &&
     reuse?.previous?.independentTableFills &&
@@ -157,6 +157,9 @@ async function settleModelFlow(
     }
     const nextFills = modelRowFills(blocks, out.rowFills ?? [])
     const changed = changedRowFillTables(previousFills, nextFills)
+    // A provisional prefix must not remeasure the same tables that the full
+    // solver is about to measure. Publish only a prefix already valid as measured.
+    if (partial && changed.length) return
     source = { ...source, rowFills: nextFills }
     const next = changed.length
       ? await remeasureModelRowFillTables(source, flow, changed, previousFills)

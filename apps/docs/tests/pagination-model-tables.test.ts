@@ -1,16 +1,30 @@
 import { Schema } from '@tiptap/pm/model'
 import { EditorState } from '@tiptap/pm/state'
 import { EditorView } from '@tiptap/pm/view'
-import { expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it } from 'vitest'
 import { createModelMeasureWindow } from '../src/renderer/editor/model-measure-window'
 import { rowFillPlugin, setRowFills } from '../src/renderer/editor/pagination-gaps'
+import type { PageCut } from '../src/renderer/pagination-cuts'
 import type { ModelFlowSource } from '../src/renderer/pagination-model'
 import {
   applyModelRowFills,
   changedRowFillTables,
   modelRowFills,
   remeasureModelRowFillTables,
+  sameOutputRowGeometry,
 } from '../src/renderer/pagination-model-tables'
+
+const realRangeRects = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects')
+beforeEach(() => {
+  Object.defineProperty(Range.prototype, 'getClientRects', {
+    configurable: true,
+    value: () => [],
+  })
+})
+afterEach(() => {
+  if (realRangeRects) Object.defineProperty(Range.prototype, 'getClientRects', realRangeRects)
+  else Reflect.deleteProperty(Range.prototype, 'getClientRects')
+})
 
 it('keeps row fill identity across table movement and detects removals', () => {
   const table = { top: 100, height: 20, sourcePos: 34, tableRows: [{ height: 20 }] }
@@ -140,6 +154,7 @@ it('remeasures a filled table once, shifts later geometry, and releases the view
   expect(mounts).toBe(1)
   expect(result?.blocks[1]).toMatchObject({ height: 35, domHeight: 30, spaceAfterPx: 5 })
   expect(result?.blocks[1].tableRows).toBeUndefined()
+  expect(result?.blocks[1].tableLines?.textHeight).toBe(30)
   expect(before.blocks[1].tableRows).toHaveLength(2)
   expect(result?.blocks[2].top).toBe(45)
   expect(result?.totalHeight).toBe(65)
@@ -158,4 +173,28 @@ it('remeasures a filled table once, shifts later geometry, and releases the view
   }
   expect(await remeasureModelRowFillTables(source, nonlocal, [pos])).toBeNull()
   expect(mounts).toBe(2)
+})
+
+it('accepts full-DOM pixel noise only with identical source rows and physical page cuts', () => {
+  const cut = {
+    section: 0,
+    blank: false,
+    pageNo: 2,
+    lead: { kind: 'cell', block: 9, row: 2, lineOffset: 34.125 },
+    usedPx: 715,
+    physUsedPx: 715,
+    floats: [],
+  } as unknown as PageCut
+  const make = (targetPx: number, at = cut, row = 2) => ({
+    cuts: [at],
+    fills: new Map([[9, [{ targetPx, row, extraPx: 12 }]]]),
+  })
+  const original = make(100)
+  expect(sameOutputRowGeometry(original, make(100.125))).toBe(true)
+  expect(sameOutputRowGeometry(original, make(100.5))).toBe(false)
+  expect(sameOutputRowGeometry(original, make(100, cut, 3))).toBe(false)
+  expect(
+    sameOutputRowGeometry(original, make(100, { ...cut, lead: { ...cut.lead, block: 10 } })),
+  ).toBe(false)
+  expect(sameOutputRowGeometry(original, make(100, { ...cut, physUsedPx: 714.5 }))).toBe(false)
 })

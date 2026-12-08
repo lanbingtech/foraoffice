@@ -5,8 +5,9 @@ import {
   rowFillSignature,
   type RowFillTarget,
 } from './editor/pagination-gaps'
+import type { PageCut } from './pagination-cuts'
 import { BlockIndex } from './pagination-index'
-import { outerTableRows } from './pagination-lines'
+import { outerTableRows, retainNativeTableLines } from './pagination-lines'
 import { noteRefOffsets } from './pagination-measure'
 import type { measureModelFlow, ModelFlowSource } from './pagination-model'
 import type { BlockBox, RowFillPatch } from './pagination-types'
@@ -47,6 +48,54 @@ export function changedRowFillTables(previous: ModelRowFills, next: ModelRowFill
       changed.push(pos)
   }
   return changed
+}
+
+/** A full DOM's global coordinates quantize more coarsely than bounded window
+ * coordinates. Only accept subpixel noise with the same row and cut topology. */
+export function sameOutputRowGeometry(
+  previous: { fills: ModelRowFills; cuts: readonly PageCut[] },
+  current: { fills: ModelRowFills; cuts: readonly PageCut[] },
+) {
+  const tolerance = 0.25 // less than the solver's 0.5 CSS-pixel row seam tolerance
+  const near = (a: number, b: number) => Math.abs(a - b) <= tolerance
+  if (previous.fills.size !== current.fills.size || previous.cuts.length !== current.cuts.length)
+    return false
+  for (const [pos, rows] of previous.fills) {
+    const next = current.fills.get(pos)
+    if (
+      !next ||
+      next.length !== rows.length ||
+      rows.some(
+        (row, i) =>
+          row.row !== next[i].row ||
+          !near(row.targetPx, next[i].targetPx) ||
+          !near(row.extraPx ?? 0, next[i].extraPx ?? 0) ||
+          !near(row.outsideRowPx ?? 0, next[i].outsideRowPx ?? 0),
+      )
+    )
+      return false
+  }
+  return previous.cuts.every((cut, i) => {
+    const next = current.cuts[i]
+    return (
+      !cut.regions &&
+      !next.regions &&
+      !cut.floats.length &&
+      !next.floats.length &&
+      cut.section === next.section &&
+      cut.blank === next.blank &&
+      cut.pageNo === next.pageNo &&
+      cut.lead.kind === next.lead.kind &&
+      cut.lead.block === next.lead.block &&
+      cut.lead.row === next.lead.row &&
+      (cut.lead.lineOffset === undefined) === (next.lead.lineOffset === undefined) &&
+      near(cut.lead.lineOffset ?? 0, next.lead.lineOffset ?? 0) &&
+      near(cut.usedPx, next.usedPx) &&
+      near(cut.physUsedPx, next.physUsedPx) &&
+      (cut.repeatHeader === undefined) === (next.repeatHeader === undefined) &&
+      near(cut.repeatHeader?.height ?? 0, next.repeatHeader?.height ?? 0)
+    )
+  })
 }
 
 function windowRowTargets(window: MountedModelWindow, tables: ModelRowFills): RowFillTarget[] {
@@ -137,6 +186,12 @@ export async function remeasureModelRowFillTables(
         if (offsets.length !== table.noteBands.length) return null
         updated.noteBands = table.noteBands.map((band, i) => ({ ...band, offset: offsets[i] }))
       }
+      const textHeight =
+        updated.height -
+        (updated.spaceAfterPx ?? 0) -
+        (updated.spaceBeforePx ?? 0) -
+        (updated.footnoteExtraPx ?? 0)
+      updated.tableLines = retainNativeTableLines(updated, el, textHeight, source.metaOf)
       updates.set(pos, updated)
     }
   } finally {
