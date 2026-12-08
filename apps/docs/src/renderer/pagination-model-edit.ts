@@ -33,6 +33,38 @@ export function sameLayoutValue(a: unknown, b: unknown): boolean {
   )
 }
 
+export type LocalFlowInputs = Pick<
+  ModelFlowSource,
+  'doc' | 'plans' | 'metaOf' | 'hasVertical' | 'marginTopPx'
+>
+
+/** Positions rebase after a text edit. Contextual spacing, breaks and metadata must not. */
+export function sameLocalFlowInputs(previous: LocalFlowInputs, current: LocalFlowInputs) {
+  if (
+    previous.doc.childCount !== current.doc.childCount ||
+    previous.hasVertical !== current.hasVertical ||
+    previous.marginTopPx !== current.marginTopPx ||
+    !previous.plans ||
+    !current.plans ||
+    previous.plans.size !== current.plans.size
+  )
+    return false
+  const facts = (source: LocalFlowInputs, node: PmNode) => {
+    const plan = source.plans?.get(node)
+    if (!plan) return undefined
+    const { pos: _pos, node: _node, ...geometry } = plan
+    const meta = plan.docxIndex === undefined ? undefined : source.metaOf?.(plan.docxIndex)
+    return [geometry, meta]
+  }
+  for (let i = 0; i < current.doc.childCount; i++) {
+    if (
+      !sameLayoutValue(facts(previous, previous.doc.child(i)), facts(current, current.doc.child(i)))
+    )
+      return false
+  }
+  return true
+}
+
 function textOnly(node: PmNode) {
   let plain = true
   node.forEach((child) => {

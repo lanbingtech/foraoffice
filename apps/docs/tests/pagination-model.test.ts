@@ -13,8 +13,10 @@ import { sliceWithLineSplit } from '../src/renderer/pagination-lines'
 import { measureBlocks } from '../src/renderer/pagination-measure'
 import {
   remeasureModelParagraph,
+  sameLocalFlowInputs,
   type ModelLayoutSeed,
 } from '../src/renderer/pagination-model-edit'
+import { buildBlockPlan } from '../src/renderer/pagination-plan'
 import { paginateModelDocument } from '../src/renderer/pagination-model-layout'
 
 const originalRects = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects')
@@ -466,4 +468,28 @@ describe('model-backed pagination', () => {
     await expect(measureModelFlow(source)).rejects.toMatchObject({ name: 'AbortError' })
     expect(host.childElementCount).toBe(0)
   })
+})
+
+it('reuses compatible local-flow plans after position shifts, but not after pagination inputs change', () => {
+  const { source } = setup(5)
+  const doc = EditorState.create({ doc: source.doc }).tr.insertText('x', 2).doc
+  const props = {
+    paraEffective: () => undefined,
+    additiveSpacing: false,
+    autoSpacingPt: 0,
+    showDeleted: false,
+  }
+  const plansFor = (model: typeof doc) => {
+    const plans = buildBlockPlan(model, props)
+    for (const [node, plan] of plans) plans.set(node, { ...plan, docxIndex: 12 })
+    return plans
+  }
+  const before = { ...source, plans: plansFor(source.doc), metaOf: () => ({ keepNext: true }) }
+  const after = { ...before, doc, plans: plansFor(doc) }
+  expect(sameLocalFlowInputs(before, after)).toBe(true)
+  expect(sameLocalFlowInputs(before, { ...after, marginTopPx: 1 })).toBe(false)
+  expect(sameLocalFlowInputs(before, { ...after, metaOf: () => ({ keepNext: false }) })).toBe(false)
+  const plan = after.plans.get(doc.lastChild!)!
+  after.plans.set(doc.lastChild!, { ...plan, pageBreakBefore: true })
+  expect(sameLocalFlowInputs(before, after)).toBe(false)
 })

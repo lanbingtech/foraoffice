@@ -9,7 +9,11 @@ import { alignJoinedParagraphs } from '../pagination-measure'
 import { paginationGapsKey, setPageGaps } from './pagination-gaps'
 import { connectModelLayout, layoutAppearance } from '../model-layout-client'
 import type { ModelLayoutEnvironment } from '../model-layout-environment'
-import type { ModelLayoutSeed } from '../pagination-model-edit'
+import {
+  sameLocalFlowInputs,
+  type LocalFlowInputs,
+  type ModelLayoutSeed,
+} from '../pagination-model-edit'
 import type { ModelFlowSource } from '../pagination-model'
 import { mapPlanElements, type PlanOf } from '../pagination-plan'
 import type { ModelRowFills } from '../pagination-model-tables'
@@ -242,6 +246,27 @@ export function startModelViewport(options: ModelViewportOptions) {
   host.append(canvas)
   let revision = -1
   let seed: ModelLayoutSeed | undefined
+  let previousLocal:
+    | {
+        layout: Layout
+        inputs: LocalFlowInputs
+        settings: ModelPageSettings
+        fontEpoch: number
+        dpr: number
+        width: number
+        height: number
+      }
+    | undefined
+  const fonts = host.ownerDocument.fonts
+  let fontEpoch = 0
+  for (const event of ['loading', 'loadingdone', 'loadingerror'])
+    fonts.addEventListener(
+      event,
+      () => {
+        fontEpoch++
+      },
+      { signal: lifetime.signal },
+    )
   let editTimer = 0
   let completeLayout: (() => Promise<void>) | undefined
   let publication = 0
@@ -670,11 +695,32 @@ export function startModelViewport(options: ModelViewportOptions) {
           )
           publish({ ...initial, document: source.doc }, true)
         }
+        const width = scroller.clientWidth
+        const height = scroller.clientHeight
+        const compatibleEnvironment =
+          previousLocal &&
+          previousLocal.layout.document === seed?.document &&
+          previousLocal.settings === settings &&
+          previousLocal.fontEpoch === fontEpoch &&
+          fonts.status === 'loaded' &&
+          previousLocal.dpr === win.devicePixelRatio &&
+          previousLocal.width === width &&
+          previousLocal.height === height
+        const previous = compatibleEnvironment ? seed : undefined
+        // Only the solver may decide whether the local edit preserved geometry.
+        const completed =
+          previous?.independentTableFills &&
+          previousLocal &&
+          previousLocal.layout.document === previous.document &&
+          sameLocalFlowInputs(previousLocal.inputs, source)
+            ? previousLocal.layout
+            : undefined
         const complete = await paginateModelDocument(
           source,
           settings,
           {
-            previous: seed,
+            previous,
+            completed,
             remember: (next) => {
               if (!signal.aborted && run === generation) seed = next
             },
@@ -682,12 +728,23 @@ export function startModelViewport(options: ModelViewportOptions) {
           !result || result.partial ? (layout) => publish(layout, true) : undefined,
         )
         publish(complete, false)
-        if (result && result.layout === complete)
+        if (result && result.layout === complete) {
+          const { doc, plans, metaOf, hasVertical, marginTopPx } = source
+          previousLocal = {
+            layout: complete,
+            inputs: { doc, plans, metaOf, hasVertical, marginTopPx },
+            settings,
+            fontEpoch,
+            dpr: win.devicePixelRatio,
+            width,
+            height,
+          }
           result.localBoundary = (edge) =>
             (edge === 'end' && complete.cuts.at(-1)?.lead.kind === 'tail') ||
             (edge === 'start' && complete.cuts[0]?.blank)
               ? null
               : readHostedTextBoundary(source, edge)
+        }
       } finally {
         source.window.destroy()
       }
@@ -714,6 +771,7 @@ export function startModelViewport(options: ModelViewportOptions) {
     measure = remote ? undefined : measurementHost(host, scroller)
     foreground = remote ? undefined : measurementHost(host, scroller)
     seed = undefined
+    previousLocal = undefined
     controller = undefined
     revision = -1
     refresh()
