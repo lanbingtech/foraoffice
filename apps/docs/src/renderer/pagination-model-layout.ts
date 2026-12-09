@@ -14,6 +14,7 @@ import {
   modelRowFills,
   remeasureModelRowFillTables,
   type ModelRowFills,
+  type RowFillLayout,
 } from './pagination-model-tables'
 import { assignSections } from './pagination-sections'
 import type { PageNoteItem, SectionGeom, SectionHfHeights, SliceOutputs } from './pagination-types'
@@ -102,9 +103,27 @@ export async function paginateModelDocument(
   // Keep those mutable fields out of the unsliced seed for the next revision.
   const flow = canRetain ? { ...natural, blocks: natural.blocks.map((b) => ({ ...b })) } : natural
   let independentTableFills = true
-  const layout = await settleModelFlow(source, settings, flow, false, () => {
-    independentTableFills = false
-  })
+  // The caller already matched page geometry, typography, plans and metadata.
+  // A grid-only edit keeps source positions, so an unchanged measurement window
+  // may use the corresponding table's geometry from the completed revision.
+  const previousRowLayout =
+    edit?.tableGrid &&
+    edit.sizeDelta === 0 &&
+    reuse?.previous?.independentTableFills &&
+    reuse.completed?.document === reuse.previous.document &&
+    !settings.geoms.some((geom) => geom.colWidths)
+      ? reuse.completed
+      : undefined
+  const layout = await settleModelFlow(
+    source,
+    settings,
+    flow,
+    false,
+    () => {
+      independentTableFills = false
+    },
+    previousRowLayout,
+  )
   if (!layout) throw new Error('Page table row heights did not converge')
   if (canRetain)
     reuse.remember({
@@ -124,6 +143,7 @@ async function settleModelFlow(
   flow: MeasuredModelFlow,
   partial: boolean,
   onFullRemeasure?: () => void,
+  previousRowLayout?: RowFillLayout,
 ) {
   let previousFills: ModelRowFills = source.rowFills ?? new Map()
   if (settings.sections.length) assignSections(flow.blocks, settings.sections)
@@ -162,7 +182,7 @@ async function settleModelFlow(
     if (partial && changed.length) return
     source = { ...source, rowFills: nextFills }
     const next = changed.length
-      ? await remeasureModelRowFillTables(source, flow, changed, previousFills)
+      ? await remeasureModelRowFillTables(source, flow, changed, previousFills, previousRowLayout)
       : flow
     source.signal.throwIfAborted()
     if (next === flow) {

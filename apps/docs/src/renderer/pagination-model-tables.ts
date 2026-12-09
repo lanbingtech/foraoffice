@@ -1,3 +1,4 @@
+import type { Node as PmNode } from '@tiptap/pm/model'
 import type { MountedModelWindow } from './editor/model-measure-window'
 import {
   rowFillDecorations,
@@ -127,6 +128,68 @@ export function applyModelRowFills(window: MountedModelWindow, tables: ModelRowF
 
 type Geometry = Awaited<ReturnType<typeof measureModelFlow>>
 
+export interface RowFillLayout {
+  document: PmNode
+  blocks: readonly BlockBox[]
+  rowFills: ModelRowFills
+}
+
+function sameMeasuredFills(a?: readonly ModelRowFill[], b?: readonly ModelRowFill[]): boolean {
+  if (a === b) return true
+  return (
+    !!a &&
+    !!b &&
+    a.length === b.length &&
+    a.every((row, i) => {
+      const other = b[i]
+      return (
+        row.row === other.row &&
+        row.targetPx === other.targetPx &&
+        row.extraPx === other.extraPx &&
+        row.outsideRowPx === other.outsideRowPx
+      )
+    })
+  )
+}
+
+function sameRowFillWindow(
+  source: ModelFlowSource,
+  layout: RowFillLayout,
+  first: number,
+  end: number,
+): boolean {
+  let pos = source.doc.resolve(0).posAtIndex(first, 0)
+  for (let index = first; index < end; index++) {
+    const node = source.doc.child(index)
+    // The measurement view contains both immediate neighbors. Their nodes
+    // and exact decorations must agree, not just the edited table's row key.
+    if (
+      layout.document.nodeAt(pos) !== node ||
+      !sameMeasuredFills(source.rowFills?.get(pos), layout.rowFills.get(pos))
+    )
+      return false
+    pos += node.nodeSize
+  }
+  return true
+}
+
+function tableWithMeasuredHeight(table: BlockBox, domHeight: number): BlockBox {
+  const updated = { ...table, height: table.height + (domHeight - table.domHeight!), domHeight }
+  // The solver must re-evaluate the row geometry at the new page capacity.
+  delete updated.tableRows
+  delete updated.lineLeadPx
+  return updated
+}
+
+function tableLineHeight(table: BlockBox): number {
+  return (
+    table.height -
+    (table.spaceAfterPx ?? 0) -
+    (table.spaceBeforePx ?? 0) -
+    (table.footnoteExtraPx ?? 0)
+  )
+}
+
 /** Re-read changed native tables. In normal block flow a row height delta
  * translates following blocks without changing their internal layout. A table
  * sharing float/join geometry needs the ordinary bounded measurement pass. */
@@ -135,6 +198,7 @@ export async function remeasureModelRowFillTables(
   previous: Geometry,
   changedPositions: readonly number[],
   previousFills?: ModelRowFills,
+  previousLayout?: RowFillLayout,
 ): Promise<Geometry | null> {
   source.signal.throwIfAborted()
   if (!changedPositions.length) return previous
@@ -154,6 +218,13 @@ export async function remeasureModelRowFillTables(
   source.doc.forEach((_node, pos, i) => {
     if (changed.has(pos)) ordinals.set(pos, i)
   })
+  const savedTables = new Map(
+    previousLayout?.blocks.flatMap((block) =>
+      block.sourcePos !== undefined && changed.has(block.sourcePos)
+        ? [[block.sourcePos, block] as const]
+        : [],
+    ),
+  )
   const updates = new Map<number, BlockBox>()
   try {
     for (const table of targets) {
@@ -161,10 +232,27 @@ export async function remeasureModelRowFillTables(
       const pos = table.sourcePos!
       const index = ordinals.get(pos)
       if (index === undefined) throw new Error('Table does not belong to the measured document')
-      const window = source.window.render(
-        Math.max(0, index - 1),
-        Math.min(source.doc.childCount, index + 2),
-      )
+      const first = Math.max(0, index - 1)
+      const end = Math.min(source.doc.childCount, index + 2)
+      const saved = savedTables.get(pos)
+      if (
+        previousLayout &&
+        saved?.tableLines &&
+        saved.domHeight !== undefined &&
+        saved.fixedWidthPx === table.fixedWidthPx &&
+        !saved.noteBands &&
+        !table.noteBands &&
+        sameRowFillWindow(source, previousLayout, first, end)
+      ) {
+        const updated = tableWithMeasuredHeight(table, saved.domHeight)
+        if (Math.abs(tableLineHeight(updated) - saved.tableLines.textHeight) < 0.01) {
+          // Reuse only local DOM geometry. Flow positions below are translated,
+          // and the pagination solver still recomputes cuts for this revision.
+          updates.set(pos, { ...updated, tableLines: saved.tableLines })
+          continue
+        }
+      }
+      const window = source.window.render(first, end)
       await source.prepare(window, source.rowFills)
       source.signal.throwIfAborted()
       if (
@@ -177,21 +265,18 @@ export async function remeasureModelRowFillTables(
       const { height: domHeight, width } = el.getBoundingClientRect()
       if (table.fixedWidthPx !== undefined && Math.abs(width - table.fixedWidthPx) > 0.01)
         return null
-      const updated = { ...table, height: table.height + (domHeight - table.domHeight!), domHeight }
-      // Cell content and split-extra may change even at unchanged table height.
-      delete updated.tableRows
-      delete updated.lineLeadPx
+      const updated = tableWithMeasuredHeight(table, domHeight)
       if (table.noteBands) {
         const offsets = noteRefOffsets(el, 1)
         if (offsets.length !== table.noteBands.length) return null
         updated.noteBands = table.noteBands.map((band, i) => ({ ...band, offset: offsets[i] }))
       }
-      const textHeight =
-        updated.height -
-        (updated.spaceAfterPx ?? 0) -
-        (updated.spaceBeforePx ?? 0) -
-        (updated.footnoteExtraPx ?? 0)
-      updated.tableLines = retainNativeTableLines(updated, el, textHeight, source.metaOf)
+      updated.tableLines = retainNativeTableLines(
+        updated,
+        el,
+        tableLineHeight(updated),
+        source.metaOf,
+      )
       updates.set(pos, updated)
     }
   } finally {

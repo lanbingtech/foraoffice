@@ -254,5 +254,11 @@ export async function remeasureModelEdit(source: ModelFlowSource, seed: ModelLay
     before.childCount === after.childCount &&
     before.content.content.every((run, i) => run.sameMarkup(after.child(i))) &&
     sameLayoutValue(original, { ...edited, top: original.top })
-  return { flow: { ...seed.flow, blocks, floats, totalHeight }, pos, sizeDelta, matching }
+  return {
+    flow: { ...seed.flow, blocks, floats, totalHeight },
+    pos,
+    sizeDelta,
+    matching,
+    tableGrid,
+  }
 }

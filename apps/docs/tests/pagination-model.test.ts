@@ -37,7 +37,12 @@ afterEach(() => {
 const schema = new Schema({
   nodes: {
     doc: { content: '(paragraph | table | float)+' },
-    table: { content: 'docTableRow+', toDOM: () => ['table', { 'data-idx': '12' }, ['tbody', 0]] },
+    table: {
+      attrs: { widthPx: { default: null } },
+      tableRole: 'table',
+      content: 'docTableRow+',
+      toDOM: () => ['table', { 'data-idx': '12' }, ['tbody', 0]],
+    },
     docTableRow: { content: 'cell', toDOM: () => ['tr', 0] },
     cell: { content: 'paragraph', toDOM: () => ['td', 0] },
     float: {
@@ -294,6 +299,98 @@ describe('model-backed pagination', () => {
       })
     },
   )
+
+  it('does not remount distant, unchanged split tables after a column resize', async () => {
+    const { source, host } = setup(18)
+    const paragraph = (text: string) => schema.node('paragraph', null, schema.text(text))
+    const table = (text: string, widthPx: number) =>
+      schema.node(
+        'table',
+        { widthPx },
+        schema.node('docTableRow', null, schema.node('cell', null, paragraph(text))),
+      )
+    const makeDocument = (width: number) => {
+      const children = source.doc.content.content.slice()
+      children[2] = table('edited table', width)
+      children[8] = table('distant table', 400)
+      children[13] = table('another table', 400)
+      return schema.node('doc', null, children)
+    }
+    const mountedForFills: string[] = []
+    const forDoc = (doc: typeof source.doc): ModelFlowSource => ({
+      ...source,
+      doc,
+      window: createModelMeasureWindow(host, EditorState.create({ doc })),
+      metaOf: (idx) =>
+        idx === 12
+          ? { tableRowFlags: [{ isHeader: false, cantSplit: false, minHPx: 45 }] }
+          : undefined,
+      async prepare(window, fills) {
+        if (fills) applyModelRowFills(window, fills)
+        let y = 0
+        for (const [i, el] of Array.from(window.view.dom.children).entries()) {
+          const tr = el.querySelector('tr')
+          const width = window.view.state.doc.child(i).attrs.widthPx ?? 400
+          let h = 20
+          const place = (node: Element, height: number) => {
+            const rect = new DOMRect(0, y, width, height)
+            node.getBoundingClientRect = () => rect
+            node.getClientRects = () => [rect] as unknown as DOMRectList
+          }
+          if (tr) {
+            if (fills?.size) mountedForFills.push(el.textContent!)
+            h = Math.max(100, parseFloat(tr.style.height) || 0)
+            place(tr, h)
+            place(tr.cells[0], h)
+            place(tr.querySelector('p')!, 100)
+          }
+          place(el, h)
+          y += h
+        }
+      },
+    })
+    Range.prototype.getClientRects = function () {
+      const el = this.startContainer.parentElement!
+      const top = el.getBoundingClientRect().top
+      const offsets = el.closest('td') ? [0, 20, 40, 60, 80] : [0]
+      return offsets.map((d) => new DOMRect(0, top + d, 50, 15)) as unknown as DOMRectList
+    }
+    const settings = {
+      sections: [],
+      geoms: [{ contentHeight: 54, forceBreak: false }],
+      hfHeights: [],
+      endnotes: [],
+      noteSeparatorHeight: 0,
+      bottomOverhang: 0,
+      cuts: {},
+    }
+    let previous: ModelLayoutSeed | undefined
+    const original = makeDocument(400)
+    const complete = await paginateModelDocument(forDoc(original), settings, {
+      remember(seed) {
+        previous = seed
+      },
+    })
+    expect(complete.rowFills.size).toBe(3)
+    const tablePos = original.resolve(0).posAtIndex(2, 0)
+    const resized = EditorState.create({ doc: original }).tr.setNodeMarkup(tablePos, undefined, {
+      widthPx: 360,
+    }).doc
+    const cold = await paginateModelDocument(forDoc(resized), settings)
+    expect(mountedForFills).toEqual(expect.arrayContaining(['edited table', 'distant table']))
+    mountedForFills.length = 0
+    const warm = await paginateModelDocument(forDoc(resized), settings, {
+      previous,
+      completed: complete,
+      remember() {},
+    })
+    expect(mountedForFills).toContain('edited table')
+    expect(mountedForFills).not.toContain('distant table')
+    expect(mountedForFills).not.toContain('another table')
+    expect(warm.cuts).toEqual(cold.cuts)
+    expect(warm.rowFills).toEqual(cold.rowFills)
+    expect(warm.blocks).toEqual(cold.blocks)
+  })
 
   it('uses retained browser lines only when a page requests them, at the current capacity', async () => {
     const { source, windows } = setup(3)
