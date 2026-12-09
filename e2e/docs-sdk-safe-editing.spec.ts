@@ -1733,3 +1733,129 @@ for (const allowOverlap of [false, true]) {
     })
   })
 }
+
+const pictureMoves = [
+  { basis: 'margin', locked: false, x: 313, y: 80, pageX: 409, pageY: 176 },
+  { basis: 'page', locked: true, x: 276, y: 236, pageX: 276, pageY: 236 },
+] as const
+
+for (const { basis, locked, x, y, pageX, pageY } of pictureMoves) {
+  test(`mouse and MCP position the same floating picture at the same ${basis} coordinates`, async () => {
+    const positions = [13, 163, 313]
+    const body = '<w:p><w:r><w:t>Keep this paragraph unchanged.</w:t></w:r></w:p>'
+    const pictures = positions.map((left, i) => {
+      const pic = squareRightPicture(i, left, i === 2 ? 235 : 0, 125)
+      if (i !== 2) return pic
+      const withLock = pic.replace('locked="0"', `locked="${Number(locked)}"`)
+      if (basis === 'margin') return withLock
+      return withLock
+        .replaceAll('relativeFrom="margin"', 'relativeFrom="page"')
+        .replace(String(left * 9525), String((left + 96) * 9525))
+        .replace(String(235 * 9525), String((235 + 96) * 9525))
+    })
+    const original = Buffer.from(
+      await buildDocx({ withImage: true, bodyXml: pictures.join('') + body }),
+    )
+    const savedPosition = async (bytes: Buffer) => {
+      const xml = await (await JSZip.loadAsync(bytes)).file('word/document.xml')!.async('string')
+      expect(xml).toContain(body)
+      const anchors = [...xml.matchAll(/<wp:anchor\b[^>]*>[\s\S]*?<\/wp:anchor>/g)].map(
+        ([anchor]) => anchor,
+      )
+      expect(anchors.map((anchor) => anchor.match(/<wp:docPr id="(\d+)"/)?.[1])).toEqual([
+        '1',
+        '2',
+        '3',
+      ])
+      expect(anchors[2]).toContain('<wp:wrapSquare wrapText="left"/>')
+      expect(anchors[2]).toContain(`locked="${Number(locked)}"`)
+      const coord = (axis: 'H' | 'V') => {
+        const hit = new RegExp(
+          `<wp:position${axis} relativeFrom="(${basis})"><wp:posOffset>(-?\\d+)</wp:posOffset>`,
+        ).exec(anchors[2])
+        expect(hit?.[1]).toBe(basis)
+        return Number(hit?.[2]) / 9525
+      }
+      return { x: coord('H'), y: coord('V') }
+    }
+    const expectPosition = async (mcp: Awaited<ReturnType<typeof connectHostedMcp>>) => {
+      await expect(async () => {
+        const layout = (await mcp.query('images')).items[2].imageLayout!
+        expect(layout.wrap).toBe('square-right')
+        expect(layout.pageRect?.pageNumber).toBe(1)
+        expect(Math.abs(layout.pageRect!.leftPx - pageX)).toBeLessThanOrEqual(2)
+        expect(Math.abs(layout.pageRect!.topPx - pageY)).toBeLessThanOrEqual(2)
+      }).toPass({ timeout: 4000 })
+    }
+    const operate = async (method: 'mouse' | 'mcp') => {
+      let saved: Buffer | undefined
+      await withHostedDocument(original, async (page) => {
+        const mcp = await connectHostedMcp(page)
+        try {
+          const read = () => mcp.query('images')
+          await expect
+            .poll(
+              async () =>
+                (await read()).items.filter(({ imageLayout }) => imageLayout?.pageRect).length,
+            )
+            .toBe(3)
+          const item = (await read()).items[2]
+          if (method === 'mcp') {
+            const moved = await mcp.call('apply_ops', {
+              ops: [
+                {
+                  op: 'setImagePosition',
+                  target: { engine: item.target },
+                  relativeTo: basis,
+                  xPx: x,
+                  yPx: y,
+                },
+              ],
+            })
+            expect(moved.structuredContent).toMatchObject({ committed: true })
+          } else {
+            const box = await page
+              .locator('.ProseMirror .doc-protected[data-doc-protected=image] .doc-img-wrap')
+              .nth(2)
+              .boundingBox()
+            const rect = item.imageLayout!.pageRect!
+            expect(box).not.toBeNull()
+            const centerX = box!.x + box!.width / 2
+            const centerY = box!.y + box!.height / 2
+            await page.mouse.move(centerX, centerY)
+            await page.mouse.down()
+            await page.mouse.move(centerX + pageX - rect.leftPx, centerY + pageY - rect.topPx, {
+              steps: 14,
+            })
+            await page.mouse.up()
+          }
+          await expectPosition(mcp)
+          const path = test.info().outputPath('hosted-saved.docx')
+          expect(
+            (await mcp.call('save_document', { path, overwrite: true })).structuredContent,
+          ).toMatchObject({ committed: true })
+          saved = await readFile(path)
+        } finally {
+          await mcp.close()
+        }
+      })
+      return saved!
+    }
+    const mcpSaved = await operate('mcp')
+    const mouseSaved = await operate('mouse')
+    const mcpPosition = await savedPosition(mcpSaved)
+    const mousePosition = await savedPosition(mouseSaved)
+    expect(Math.abs(mousePosition.x - mcpPosition.x)).toBeLessThanOrEqual(1)
+    expect(Math.abs(mousePosition.y - mcpPosition.y)).toBeLessThanOrEqual(1)
+    for (const saved of [mouseSaved, mcpSaved]) {
+      await withHostedDocument(saved, async (page) => {
+        const reopened = await connectHostedMcp(page)
+        try {
+          await expectPosition(reopened)
+        } finally {
+          await reopened.close()
+        }
+      })
+    }
+  })
+}
