@@ -154,6 +154,8 @@ import {
   GAP_BAND,
   insideFloatTable,
   PaginationGapsExtension,
+  pageFramesFromGaps,
+  paperTopsOf,
   RowFillsExtension,
 } from './pagination-gaps'
 import {
@@ -6817,6 +6819,45 @@ function settleDroppedImage(
   view.dispatch(tr.setSelection(NodeSelection.create(tr.doc, pos)))
 }
 
+/** Client coordinates of the bases an existing page-positioned picture uses. */
+function pictureDragPage(
+  pm: HTMLElement,
+  attrs: Record<string, unknown>,
+  startTop: number,
+  zoom: number,
+): { top: number; bottom: number; xOrigin: number; yOrigin: number } | undefined {
+  const h = attrs.imageRelH
+  const v = attrs.imageRelV
+  if (
+    !attrs.imageWrap ||
+    (h !== 'page' && h !== 'margin') ||
+    (v !== 'page' && v !== 'margin') ||
+    Number(attrs.imageRotDeg ?? 0) !== 0
+  )
+    return undefined
+  const wrap = pm.closest<HTMLElement>('.page-wrap')
+  if (!wrap) return undefined
+  const origin = wrap.getBoundingClientRect()
+  const frames = pageFramesFromGaps(wrap, zoom)
+  const margins = paperTopsOf(pm, zoom)
+  // A cut is not a page turn. Fall back to the general drag path when the
+  // paint frames cannot be paired with their actual section margins.
+  if (frames.length !== margins.length + 1) return undefined
+  const y = (startTop - origin.top) / zoom
+  const index = frames.findIndex((frame) => y >= frame.top - 0.5 && y < frame.bottom)
+  if (index < 0) return undefined
+  const frame = frames[index]
+  const style = getComputedStyle(pm)
+  const ml = index === 0 ? parseFloat(style.paddingLeft) || 0 : margins[index - 1].ml
+  const mt = index === 0 ? parseFloat(style.paddingTop) || 0 : margins[index - 1].mt
+  return {
+    top: origin.top + frame.top * zoom,
+    bottom: origin.top + frame.bottom * zoom,
+    xOrigin: origin.left + (frame.left + (h === 'margin' ? ml : 0)) * zoom,
+    yOrigin: origin.top + (frame.top + (v === 'margin' ? mt : 0)) * zoom,
+  }
+}
+
 function floatingObjectDragPlugin(): Plugin {
   return new Plugin({
     props: {
@@ -6973,6 +7014,10 @@ function floatingObjectDragPlugin(): Plugin {
           const anchorMarkerTransform = anchorMarker?.style.transform ?? ''
           const anchorMarkerLeft = anchorMarker?.style.left ?? ''
 
+          let fixedPage: ReturnType<typeof pictureDragPage>
+          const onOriginalPage = (top: number) =>
+            fixedPage && top >= fixedPage.top - 0.5 && top < fixedPage.bottom
+
           // 3px threshold keeps plain clicks (select, first click of a
           // double-click-to-edit) from nudging the object
           let dragging = false
@@ -6980,19 +7025,26 @@ function floatingObjectDragPlugin(): Plugin {
             const dx = (e.clientX - startX) / zoom
             const dy = (e.clientY - startY) / zoom
             if (!dragging && Math.abs(dx) < 3 && Math.abs(dy) < 3) return
-            // measure before the drag transform below touches the layout
-            if (!dragging) dropAnchors()
+            // Measure before the drag transform below touches the layout.
+            if (!dragging && isImage)
+              fixedPage = pictureDragPage(view.dom, node.attrs, startVisualRect.top, zoom)
+            const previewTop = startVisualRect.top + (e.clientY - startY)
+            const keepAnchor = onOriginalPage(previewTop)
+            if (isImage && !keepAnchor) dropAnchors()
             dragging = true
             if (visual) {
               visual.style.transform =
                 `translate(${dx}px, ${dy}px)` + (baseTransform ? ` ${baseTransform}` : '')
             }
-            if (isImage) {
-              const clientDx = e.clientX - startX
-              const clientDy = e.clientY - startY
+            if (keepAnchor && anchorMarker?.dataset.anchorTargetPos !== undefined) {
+              anchorMarker.style.transform = anchorMarkerTransform
+              anchorMarker.style.left = anchorMarkerLeft
+              delete anchorMarker.dataset.anchorTargetPos
+            }
+            if (isImage && !keepAnchor) {
               paragraphAnchor = placeAt(
-                startVisualRect.left + clientDx,
-                startVisualRect.top + clientDy,
+                startVisualRect.left + (e.clientX - startX),
+                previewTop,
               ).anchor
               if (anchorMarker && paragraphAnchor) {
                 const markerY = (paragraphAnchor.rect.top - wrapperStartRect.top) / zoom
@@ -7025,6 +7077,23 @@ function floatingObjectDragPlugin(): Plugin {
             // where the picture was let go (client px)
             const dropLeft = startVisualRect.left + (e.clientX - startX)
             let dropTop = startVisualRect.top + (e.clientY - startY)
+            const currentNode = view.state.doc.nodeAt(pos)
+            if (!currentNode) return
+            if (isImage && fixedPage && onOriginalPage(dropTop)) {
+              // The same positioning patch as setImagePosition. Moving on the
+              // anchor's page does not change the anchor, bases or wrap side.
+              // A DOM rect read before repagination still has the old float
+              // shift, so do not apply settleDroppedImage to these coordinates.
+              const x = Math.round(((dropLeft - fixedPage.xOrigin) / zoom) * EMU_PER_PX)
+              const y = Math.round(((dropTop - fixedPage.yOrigin) / zoom) * EMU_PER_PX)
+              view.dispatch(
+                view.state.tr.setNodeMarkup(pos, undefined, {
+                  ...currentNode.attrs,
+                  ...standalonePictureOffsetPatch(x, y),
+                }),
+              )
+              return
+            }
             let restDy = dy
             if (isImage) {
               const placed = placeAt(dropLeft, dropTop)
@@ -7037,8 +7106,6 @@ function floatingObjectDragPlugin(): Plugin {
                 EMU_PER_PX,
             )
 
-            const currentNode = view.state.doc.nodeAt(pos)
-            if (!currentNode) return
             if (isTextbox) {
               view.dispatch(
                 view.state.tr.setNodeMarkup(pos, undefined, {
