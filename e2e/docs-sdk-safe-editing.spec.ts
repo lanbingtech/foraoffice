@@ -26,7 +26,7 @@ async function withHostedDocument(
   original: Buffer,
   run: (page: Page) => Promise<void>,
   autoSave = false,
-  autoSaveIntervalMs = 60_000,
+  { intervalMs = 60_000, onBlur = true }: { intervalMs?: number; onBlur?: boolean } = {},
 ) {
   const root = resolve(__dirname, '../apps/docs/out/embedded')
   const savePath = test.info().outputPath('hosted-saved.docx')
@@ -52,7 +52,7 @@ async function withHostedDocument(
         const initial=Uint8Array.from(atob('${original.toString('base64')}'),c=>c.charCodeAt(0));
         const doc=()=>({id:'safe-editing:fixture',name:'Safe editing.docx',
           data:Uint8Array.from(window.fixture.saved.length?window.fixture.saved:initial).buffer});
-        host.documents={autoSave:{enabled:${autoSave},allowToggle:false,intervalMs:${autoSaveIntervalMs},onBlur:false},
+        host.documents={autoSave:{enabled:${autoSave},allowToggle:false,intervalMs:${intervalMs},onBlur:${onBlur}},
           initialDocument:async()=>doc(),openDocument:async()=>doc(),
           saveDocument:async request=>{window.fixture.saved=Array.from(new Uint8Array(request.data));
             const target=await window.persistFixtureSave(window.fixture.saved,
@@ -1692,7 +1692,7 @@ test('timed autosave preserves an equivalent engine target after disk commit', a
       }
     },
     true,
-    3_000,
+    { intervalMs: 3_000, onBlur: false },
   )
 })
 
