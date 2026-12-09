@@ -2,26 +2,35 @@
 import { test, expect, type Page } from '@playwright/test'
 import { createServer } from 'node:http'
 import { createHash } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import { extname, posix, resolve, sep } from 'node:path'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import JSZip from 'jszip'
 import { XMLParser } from 'fast-xml-parser'
 import type { DocsEditorHandle } from '../apps/docs/src/renderer/embedded'
 import type { DocsQueryResult } from '../apps/docs/src/shared/document-query'
 import type { DocsOperationResult } from '../apps/docs/src/shared/operation-result'
 import { launchSdkTestHost, sdkHostIsElectron, type SdkTestHost } from './sdk-host'
-import { buildDocx } from '../packages/docx-engine/tests/helpers/build-docx'
+import { buildDocx, IMAGE_PARAGRAPH_XML } from '../packages/docx-engine/tests/helpers/build-docx'
+import type { createDocsHttpMcpServer } from '../apps/docs/src/services'
 
 type FixtureWindow = Window & {
   editor: DocsEditorHandle
   ready: boolean
-  fixture: { saved: number[]; saves: number; savePath: string }
+  fixture: { saved: number[]; saves: number; savePath: string; savedAutomatically?: boolean }
 }
 
 async function withHostedDocument(
   original: Buffer,
   run: (page: Page) => Promise<void>,
   autoSave = false,
+  {
+    intervalMs = 60_000,
+    onBlur = true,
+    bounded = false,
+  }: { intervalMs?: number; onBlur?: boolean; bounded?: boolean } = {},
 ) {
   const root = resolve(__dirname, '../apps/docs/out/embedded')
   const savePath = test.info().outputPath('hosted-saved.docx')
@@ -42,15 +51,18 @@ async function withHostedDocument(
           if(name==='confirmDocumentReplace')return async()=>true;
           return async()=>defaults[name];
         }});
+        if (${bounded}) sessionStorage.setItem('foraoffice.docs.modelViewport','1');
         window.fixture={saved:[],saves:0,savePath:${JSON.stringify(savePath)}};
         const host=createExternalDocsHost('${sdkHostIsElectron ? 'electron' : 'browser'}',services);
         const initial=Uint8Array.from(atob('${original.toString('base64')}'),c=>c.charCodeAt(0));
         const doc=()=>({id:'safe-editing:fixture',name:'Safe editing.docx',
           data:Uint8Array.from(window.fixture.saved.length?window.fixture.saved:initial).buffer});
-        host.documents={autoSave:{enabled:${autoSave},allowToggle:false,intervalMs:60000},
+        host.documents={autoSave:{enabled:${autoSave},allowToggle:false,intervalMs:${intervalMs},onBlur:${onBlur}},
           initialDocument:async()=>doc(),openDocument:async()=>doc(),
           saveDocument:async request=>{window.fixture.saved=Array.from(new Uint8Array(request.data));
-            const target=await window.persistFixtureSave(window.fixture.saved,request.requestedPath);window.fixture.saves++;
+            const target=await window.persistFixtureSave(window.fixture.saved,
+              request.requestedPath??(request.auto?window.fixture.savePath:undefined));
+            window.fixture.savedAutomatically=request.auto;window.fixture.saves++;
             return {ok:true,committed:true,pending:false,...target,document:{id:'safe-editing:fixture',name:'Safe editing.docx'}};}};
         window.editor=await mountDocsEditor(document.getElementById('root'),{host});
         await window.editor.ready;window.ready=true;
@@ -108,6 +120,357 @@ async function withHostedDocument(
     await browser?.close()
     await new Promise<void>((done) => server.close(() => done()))
   }
+}
+
+async function connectHostedMcp(page: Page) {
+  const bindingId = crypto.randomUUID()
+  const documentId = await page.evaluate((bindingId) => {
+    const { editor } = window as unknown as FixtureWindow
+    const scope = editor.runtime.capture({ selection: 'live' })
+    editor.commands.bindScope(bindingId, scope)
+    return scope.documentId
+  }, bindingId)
+  const require = createRequire(__filename)
+  const { createDocsHttpMcpServer: start } = require('../apps/docs/out/services/services.cjs') as {
+    createDocsHttpMcpServer: typeof createDocsHttpMcpServer
+  }
+  const server = await start({
+    version: 'sdk-e2e',
+    bindingId,
+    documentId,
+    releaseScope: (id) => {
+      void page
+        .evaluate((id) => {
+          ;(window as unknown as FixtureWindow).editor.commands.releaseScope(id)
+        }, id)
+        .catch(() => {})
+    },
+    endpoint: {
+      request: (message) =>
+        page.evaluate(async (message) => {
+          try {
+            return await (window as unknown as FixtureWindow).editor.commands.handle(message)
+          } catch (error) {
+            if (error instanceof Error && 'result' in error) return error.result
+            throw error
+          }
+        }, message),
+      closeCaller: (id) => {
+        void page
+          .evaluate((id) => {
+            ;(window as unknown as FixtureWindow).editor.commands.disconnect(id)
+          }, id)
+          .catch(() => {})
+      },
+    },
+  })
+  const client = new Client({ name: 'text-only-picture-layout', version: '1' })
+  const transport = new StreamableHTTPClientTransport(new URL(server.connection.url), {
+    requestInit: { headers: server.connection.headers },
+  })
+  try {
+    await client.connect(transport)
+  } catch (error) {
+    await server.close()
+    throw error
+  }
+  const call = (name: string, args: Record<string, unknown> = {}) =>
+    client.callTool({ name, arguments: args })
+  const query = async (domain: string) => {
+    const result = await call('query_document', { domain })
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true)
+    expect(result.content.map(({ type }) => type)).toEqual(['text'])
+    return JSON.parse(
+      (result.structuredContent as unknown as DocsOperationResult).output,
+    ) as DocsQueryResult
+  }
+  return {
+    client,
+    call,
+    query,
+    async close() {
+      try {
+        await client.close()
+      } finally {
+        await server.close()
+      }
+    },
+  }
+}
+
+for (const resize of [true, false]) {
+  test(`standard MCP centers three existing pictures on one row (${resize ? 'smallest size' : 'keep sizes'})`, async () => {
+    const sizes = [
+      [120, 70],
+      [80, 50],
+      [150, 100],
+    ]
+    const bodyMarker = 'Report body starts here'
+    const drawingNamespaces =
+      ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"' +
+      ' xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"'
+    const picture = (width: number, height: number, index: number) => {
+      const xml = IMAGE_PARAGRAPH_XML.replace('<wp:inline>', `<wp:inline${drawingNamespaces}>`)
+        .replace('cx="914400" cy="914400"', `cx="${width * 9525}" cy="${height * 9525}"`)
+        .replace(
+          /<a:graphic xmlns:a="[^"]*">/,
+          `<wp:docPr id="${index + 1}" name="Report picture ${index + 1}"/><a:graphic>`,
+        )
+      // First picture starts with a named position, not an existing posOffset to patch.
+      return index || !resize
+        ? xml
+        : xml
+            .replace(
+              `<wp:inline${drawingNamespaces}>`,
+              `<wp:anchor${drawingNamespaces} behindDoc="0" relativeHeight="251658240"><wp:simplePos x="0" y="0"/>` +
+                '<wp:positionH relativeFrom="margin"><wp:align>center</wp:align></wp:positionH>' +
+                '<wp:positionV relativeFrom="margin"><wp:align>top</wp:align></wp:positionV>',
+            )
+            .replace('<wp:docPr', '<wp:wrapNone/><wp:docPr')
+            .replace('</wp:inline>', '</wp:anchor>')
+    }
+    const inputZip = await JSZip.loadAsync(
+      await buildDocx({
+        withImage: true,
+        bodyXml:
+          `<w:p><w:r><w:t>${bodyMarker}</w:t></w:r></w:p>` +
+          sizes.map(([w, h], index) => picture(w, h, index)).join('') +
+          '<w:p/>',
+      }),
+    )
+    const mainPart = 'word/document.xml'
+    const inputXml = await inputZip.file(mainPart)!.async('string')
+    inputZip.file(
+      mainPart,
+      inputXml.replace(/ xmlns:a="[^"]*"/, '').replace(/ xmlns:pic="[^"]*"/, ''),
+    )
+    const original = await inputZip.generateAsync({ type: 'nodebuffer' })
+    await withHostedDocument(original, async (page) => {
+      const mcp = await connectHostedMcp(page)
+      const dimensions = (query: DocsQueryResult) =>
+        query.items.map(({ imageLayout }) => [imageLayout?.widthPx, imageLayout?.heightPx])
+      // A rendered box can be unavailable while the canvas paginates. Keep
+      // the no-write assertion on document state, and check geometry after commit.
+      const withoutRenderedBoxes = (query: DocsQueryResult) => ({
+        ...query,
+        items: query.items.map((item) =>
+          item.imageLayout
+            ? { ...item, imageLayout: { ...item.imageLayout, pageRect: undefined } }
+            : item,
+        ),
+      })
+      const targetSizes = resize
+        ? [
+            [80, 50],
+            [80, 50],
+            [80, 50],
+          ]
+        : sizes
+      const y = 110
+      const gap = 16
+      let offsets: number[] = []
+      try {
+        await expect
+          .poll(async () => {
+            const { items } = await mcp.query('images')
+            return (
+              items.length === sizes.length && items.every((item) => item.imageLayout?.pageRect)
+            )
+          })
+          .toBe(true)
+        const initial = await mcp.query('images')
+        const imageIds = initial.items.map(({ imageId }) => imageId)
+        expect(imageIds).toEqual(Array.from({ length: 3 }, () => expect.any(String)))
+        expect(new Set(imageIds).size).toBe(3)
+        expect(dimensions(initial)).toEqual(sizes)
+        expect(initial.items.map(({ imageLayout }) => imageLayout?.mode)).toEqual([
+          resize ? 'floating' : 'inline',
+          'inline',
+          'inline',
+        ])
+        expect(initial.items[1]).toMatchObject({
+          imageLayout: { unit: 'px', positionBases: ['paragraph', 'page', 'margin'] },
+          supportedOperations: ['read_document_media', 'setImageProperties', 'setImageWrap'],
+        })
+        const inlineTarget = initial.items[1].target
+        const invalid = await mcp.call('apply_ops', {
+          ops: [
+            {
+              op: 'setImageProperties',
+              target: { engine: inlineTarget },
+              widthPx: 90,
+              heightPx: 60,
+            },
+            { op: 'setImagePosition', target: { engine: inlineTarget }, xPx: 0, yPx: 0 },
+          ],
+        })
+        expect(invalid).toMatchObject({
+          isError: true,
+          structuredContent: { committed: false, errorCode: 'invalid_input' },
+        })
+        expect(withoutRenderedBoxes(await mcp.query('images'))).toEqual(
+          withoutRenderedBoxes(initial),
+        )
+        const { tools } = await mcp.client.listTools()
+        const schema = JSON.stringify(tools.find(({ name }) => name === 'apply_ops')?.inputSchema)
+        expect(schema).toContain('"const":"setImageWrap"')
+        expect(schema).toContain('"const":"setImagePosition"')
+        const section = JSON.parse(
+          (await mcp.query('sections')).items[0].html.replace(/^<p>|<\/p>$/g, ''),
+        ) as { width: number; margins: { left: number; right: number } }
+        const bodyWidth = (section.width - section.margins.left - section.margins.right) / 15
+        let x = (bodyWidth - targetSizes.reduce((sum, [w]) => sum + w, 2 * gap)) / 2
+        offsets = targetSizes.map(([w]) => {
+          const offset = x
+          x += w + gap
+          return offset
+        })
+        const ops = initial.items.flatMap(({ target }, i) => [
+          ...(resize
+            ? [{ op: 'setImageProperties', target: { engine: target }, widthPx: 80, heightPx: 50 }]
+            : []),
+          { op: 'setImageWrap', target: { engine: target }, wrap: 'front' },
+          {
+            op: 'setImagePosition',
+            target: { engine: target },
+            relativeTo: 'margin',
+            xPx: offsets[i],
+            yPx: y,
+          },
+        ])
+        const preview = await mcp.call('apply_ops', { ops, dryRun: true })
+        expect(preview.structuredContent).toMatchObject({
+          committed: false,
+          revision: initial.revision,
+          receipt: {
+            outcome: 'preview',
+            resolvedTargets: expect.arrayContaining(initial.items.map(({ target }) => target)),
+            operations: expect.arrayContaining([
+              expect.objectContaining({ op: 'setImagePosition', changed: 1 }),
+            ]),
+          },
+        })
+        expect(withoutRenderedBoxes(await mcp.query('images'))).toEqual(
+          withoutRenderedBoxes(initial),
+        )
+        expect((await mcp.call('apply_ops', { ops })).structuredContent).toMatchObject({
+          committed: true,
+          receipt: { outcome: 'applied' },
+        })
+        const stale = await mcp.call('apply_ops', { ops })
+        expect(stale).toMatchObject({
+          isError: true,
+          structuredContent: { committed: false, errorCode: 'stale_target' },
+        })
+        await expect
+          .poll(async () => {
+            const result = await mcp.query('images')
+            const [first, second, third] = result.items.map(
+              ({ imageLayout }) => imageLayout?.pageRect,
+            )
+            return {
+              ids: result.items.map(({ imageId }) => imageId),
+              sizes: dimensions(result),
+              pages: [first?.pageNumber, second?.pageNumber, third?.pageNumber],
+              tops: [first?.topPx, second?.topPx, third?.topPx].map((top) =>
+                top == null || first?.topPx == null
+                  ? null
+                  : Math.round(Math.abs(top - first.topPx)),
+              ),
+              gaps:
+                first && second && third
+                  ? [
+                      Math.round(second.leftPx - first.leftPx - first.widthPx),
+                      Math.round(third.leftPx - second.leftPx - second.widthPx),
+                    ]
+                  : [],
+            }
+          })
+          .toEqual({
+            ids: imageIds,
+            sizes: targetSizes,
+            pages: [1, 1, 1],
+            tops: [0, 0, 0],
+            gaps: [gap, gap],
+          })
+        const path = test.info().outputPath('hosted-saved.docx')
+        expect((await mcp.call('save_document', { path })).structuredContent).toMatchObject({
+          ok: true,
+          committed: true,
+        })
+        const saved = await JSZip.loadAsync(await readFile(path))
+        const xml = await saved.file(mainPart)!.async('string')
+        expect(
+          await page.evaluate(
+            (source) =>
+              new DOMParser()
+                .parseFromString(source, 'application/xml')
+                .querySelector('parsererror')?.textContent ?? null,
+            xml,
+          ),
+        ).toBeNull()
+        expect(
+          [...xml.matchAll(/<wp:docPr id="(\d+)" name="Report picture \d+"/g)].map(
+            (match) => match[1],
+          ),
+        ).toEqual(['1', '2', '3'])
+        expect(await saved.file('word/media/image1.png')!.async('nodebuffer')).toEqual(
+          await (
+            await JSZip.loadAsync(original)
+          )
+            .file('word/media/image1.png')!
+            .async('nodebuffer'),
+        )
+      } finally {
+        await mcp.close()
+      }
+      await page.evaluate(() => (window as unknown as FixtureWindow).editor.documents.open())
+      const reopened = await connectHostedMcp(page)
+      try {
+        const result = await reopened.query('images')
+        expect(dimensions(result)).toEqual(targetSizes)
+        result.items.forEach(({ imageLayout }, i) => {
+          expect(imageLayout).toMatchObject({
+            mode: 'floating',
+            wrap: 'front',
+            position: {
+              horizontal: { relativeTo: 'margin', offsetPx: expect.any(Number) },
+              vertical: { relativeTo: 'margin', offsetPx: y },
+            },
+          })
+          expect(imageLayout?.position?.horizontal.offsetPx).toBeCloseTo(offsets[i], 3)
+        })
+        await expect
+          .poll(() =>
+            page.evaluate((bodyMarker) => {
+              const paper = document.querySelector('.doc-page')
+              const body = [...(paper?.querySelectorAll('p') ?? [])]
+                .find((p) => p.textContent === bodyMarker)
+                ?.getBoundingClientRect()
+              const images = [...(paper?.querySelectorAll('img.doc-protected-img') ?? [])].map(
+                (img) => img.getBoundingClientRect(),
+              )
+              if (!body || images.length !== 3) return null
+              const [a, b, c] = images
+              return {
+                sameRow: Math.max(a.top, b.top, c.top) - Math.min(a.top, b.top, c.top) < 1,
+                centered: Math.abs((a.left + c.right - body.left - body.right) / 2) < 1,
+                gaps: [Math.round(b.left - a.right), Math.round(c.left - b.right)],
+              }
+            }, bodyMarker),
+          )
+          .toEqual({ sameRow: true, centered: true, gaps: [gap, gap] })
+        await page
+          .locator('.doc-page')
+          .first()
+          .screenshot({
+            path: test.info().outputPath('reopened-picture-row.png'),
+          })
+      } finally {
+        await reopened.close()
+      }
+    })
+  })
 }
 
 test('inline tables align within their section on a mixed-width canvas and in preview', async () => {
@@ -1191,3 +1554,257 @@ test('explicit section deletion updates live routing, undo and saved section own
     expect(reopened.headers.items[0].target.address?.section).toBe(0)
   })
 })
+
+function squareRightPicture(i: number, x: number, y: number, size: number, allowOverlap = true) {
+  const dimension = size * 9525
+  return IMAGE_PARAGRAPH_XML.replace(
+    '<wp:inline>',
+    `<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="251658240" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="${Number(allowOverlap)}"><wp:simplePos x="0" y="0"/>` +
+      `<wp:positionH relativeFrom="margin"><wp:posOffset>${x * 9525}</wp:posOffset></wp:positionH>` +
+      `<wp:positionV relativeFrom="margin"><wp:posOffset>${y * 9525}</wp:posOffset></wp:positionV>`,
+  )
+    .replace(
+      'cx="914400" cy="914400"/>',
+      `cx="${dimension}" cy="${dimension}"/><wp:wrapSquare wrapText="left"/><wp:docPr id="${i + 1}" name="Picture ${i + 1}"/>`,
+    )
+    .replace('</wp:inline>', '</wp:anchor>')
+}
+
+test('standard MCP aligns side-wrapped pictures without changing their anchor paragraphs or wrap', async () => {
+  const left = [13, 163, 313]
+  const pictures = left.map((x, i) => squareRightPicture(i, x, 20 + i * 20, [100, 120, 135][i]))
+  const body = '<w:p><w:r><w:t>Keep body text beside the pictures.</w:t></w:r></w:p>'
+  const original = Buffer.from(
+    await buildDocx({ withImage: true, bodyXml: pictures.join('') + body }),
+  )
+  await withHostedDocument(original, async (page) => {
+    const mcp = await connectHostedMcp(page)
+    try {
+      for (const base of ['margin', 'page'] as const) {
+        const initial = await mcp.query('images')
+        expect(initial.items).toHaveLength(3)
+        const position = base === 'margin' ? 0 : 96
+        const ops = initial.items.flatMap(({ target }, i) => [
+          { op: 'setImageProperties', target: { engine: target }, widthPx: 125, heightPx: 125 },
+          {
+            op: 'setImagePosition',
+            target: { engine: target },
+            relativeTo: base,
+            xPx: left[i] + position,
+            yPx: position,
+          },
+        ])
+        expect((await mcp.call('apply_ops', { ops })).structuredContent).toMatchObject({
+          committed: true,
+        })
+        const checkRow = async () => {
+          const { items } = await mcp.query('images')
+          expect(items).toHaveLength(3)
+          const layouts = items.map((item) => item.imageLayout!)
+          expect(layouts.map(({ widthPx, heightPx, wrap }) => [widthPx, heightPx, wrap])).toEqual(
+            left.map(() => [125, 125, 'square-right']),
+          )
+          const boxes = layouts.map(({ pageRect }) => pageRect!)
+          expect(boxes.map((box) => box?.pageNumber)).toEqual([1, 1, 1])
+          for (let i = 0; i < boxes.length; i++) {
+            expect(Math.abs(boxes[i].topPx - 96)).toBeLessThanOrEqual(2)
+            expect(Math.abs(boxes[i].leftPx - (left[i] + 96))).toBeLessThanOrEqual(2)
+            if (i > 0)
+              expect(boxes[i - 1].leftPx + boxes[i - 1].widthPx).toBeLessThan(boxes[i].leftPx)
+          }
+        }
+        await expect(checkRow).toPass({ timeout: 5000 })
+      }
+      const savePath = test.info().outputPath('hosted-saved.docx')
+      expect((await mcp.call('save_document', { path: savePath })).structuredContent).toMatchObject(
+        { committed: true },
+      )
+      const saved = await JSZip.loadAsync(await readFile(savePath))
+      expect(await saved.file('word/document.xml')!.async('string')).toContain(body)
+    } finally {
+      await mcp.close()
+    }
+  })
+  await withHostedDocument(
+    await readFile(test.info().outputPath('hosted-saved.docx')),
+    async (page) => {
+      const reopened = await connectHostedMcp(page)
+      try {
+        await expect(async () => {
+          const { items } = await reopened.query('images')
+          expect(items.map((item) => item.imageLayout?.wrap)).toEqual(
+            left.map(() => 'square-right'),
+          )
+          expect(items.map((item) => item.imageLayout?.pageRect?.pageNumber)).toEqual([1, 1, 1])
+          expect(
+            items.map((item) => Math.abs((item.imageLayout?.pageRect?.topPx ?? 0) - 96) <= 2),
+          ).toEqual([true, true, true])
+        }).toPass({ timeout: 3000 })
+      } finally {
+        await reopened.close()
+      }
+    },
+  )
+})
+
+test('standard MCP reports and persists visible picture geometry in the bounded editor', async () => {
+  const original = Buffer.from(
+    await buildDocx({
+      withImage: true,
+      bodyXml: '<w:p><w:r><w:t>Visible picture</w:t></w:r></w:p>' + IMAGE_PARAGRAPH_XML,
+    }),
+  )
+  const options = { bounded: true }
+  const savePath = test.info().outputPath('hosted-saved.docx')
+  await withHostedDocument(
+    original,
+    async (page) => {
+      await expect(page.locator('[data-model-viewport]')).toBeVisible()
+      const mcp = await connectHostedMcp(page)
+      try {
+        const image = async () => (await mcp.query('images')).items[0]
+        await expect.poll(async () => (await image())?.imageLayout?.pageRect?.pageNumber).toBe(1)
+        const before = await image()
+        expect(before.imageLayout?.pageRect?.widthPx).toBeCloseTo(96, 0)
+        const resize = await mcp.call('apply_ops', {
+          ops: [
+            {
+              op: 'setImageProperties',
+              target: { engine: before.target },
+              widthPx: 74,
+              heightPx: 48,
+            },
+          ],
+        })
+        expect(resize.structuredContent).toMatchObject({ committed: true })
+        await expect(async () => {
+          const next = await image()
+          expect(next.imageId).toBe(before.imageId)
+          expect(next.imageLayout?.pageRect?.widthPx).toBeCloseTo(74, 0)
+          expect(next.imageLayout?.pageRect?.heightPx).toBeCloseTo(48, 0)
+        }).toPass({ timeout: 5000 })
+        await expect(page.locator('[data-model-viewport]')).toBeVisible()
+        expect(
+          (await mcp.call('save_document', { path: savePath })).structuredContent,
+        ).toMatchObject({
+          committed: true,
+        })
+      } finally {
+        await mcp.close()
+      }
+    },
+    false,
+    options,
+  )
+  await withHostedDocument(
+    await readFile(savePath),
+    async (page) => {
+      const mcp = await connectHostedMcp(page)
+      try {
+        await expect
+          .poll(async () => (await mcp.query('images')).items[0]?.imageLayout?.pageRect?.pageNumber)
+          .toBe(1)
+        const picture = (await mcp.query('images')).items[0].imageLayout
+        expect(picture).toMatchObject({ widthPx: 74, heightPx: 48 })
+        expect(picture?.pageRect?.widthPx).toBeCloseTo(74, 0)
+        expect(picture?.pageRect?.heightPx).toBeCloseTo(48, 0)
+      } finally {
+        await mcp.close()
+      }
+    },
+    false,
+    options,
+  )
+})
+
+test('timed autosave preserves an equivalent engine target after disk commit', async () => {
+  const original = Buffer.from(
+    await buildDocx({
+      bodyXml: '<w:p><w:r><w:t>alpha</w:t></w:r></w:p><w:p><w:r><w:t>delta</w:t></w:r></w:p>',
+    }),
+  )
+  await withHostedDocument(
+    original,
+    async (page) => {
+      const mcp = await connectHostedMcp(page)
+      try {
+        expect((await mcp.call('get_document_context')).isError).not.toBe(true)
+        const edit = await mcp.call('replace_blocks', {
+          startBlockIndex: 0,
+          endBlockIndex: 0,
+          html: '<p>added</p><p>alpha</p>',
+        })
+        expect(edit.structuredContent).toMatchObject({ committed: true })
+        const read = await mcp.call('query_document', { containsText: 'alpha' })
+        expect(read.isError).not.toBe(true)
+        const reference = (
+          JSON.parse(
+            (read.structuredContent as unknown as DocsOperationResult).output,
+          ) as DocsQueryResult
+        ).items[0].target
+        expect(await page.evaluate(() => (window as unknown as FixtureWindow).fixture.saves)).toBe(
+          0,
+        )
+        await expect
+          .poll(() =>
+            page.evaluate(() => {
+              const { editor, fixture } = window as unknown as FixtureWindow
+              return {
+                saves: fixture.saves,
+                automatic: fixture.savedAutomatically,
+                dirty: editor.documents.state()?.dirty,
+              }
+            }),
+          )
+          .toEqual({ saves: 1, automatic: true, dirty: false })
+        const saved = await JSZip.loadAsync(
+          await readFile(test.info().outputPath('hosted-saved.docx')),
+        )
+        const xml = await saved.file('word/document.xml')!.async('string')
+        expect(xml).toContain('added')
+        expect(xml).toContain('alpha')
+        const ops = [
+          { op: 'findReplace', find: 'alpha', replace: 'bravo', target: { engine: reference } },
+        ]
+        const result = await mcp.call('apply_ops', { ops })
+        expect(result.structuredContent, JSON.stringify(result.structuredContent)).toMatchObject({
+          committed: true,
+        })
+        const body = await mcp.call('read_blocks', { startBlockIndex: 0, endBlockIndex: 2 })
+        expect(JSON.stringify(body.content)).toContain('bravo')
+        expect((await mcp.call('apply_ops', { ops })).structuredContent).toMatchObject({
+          committed: false,
+          errorCode: 'stale_target',
+        })
+      } finally {
+        await mcp.close()
+      }
+    },
+    true,
+    { intervalMs: 3_000, onBlur: false },
+  )
+})
+
+for (const allowOverlap of [false, true]) {
+  test(`page-positioned square pictures respect allowOverlap=${allowOverlap}`, async () => {
+    const bodyXml =
+      squareRightPicture(0, 100, 0, 125) + squareRightPicture(1, 200, 0, 125, allowOverlap)
+    const bytes = Buffer.from(await buildDocx({ withImage: true, bodyXml }))
+    await withHostedDocument(bytes, async (page) => {
+      const mcp = await connectHostedMcp(page)
+      try {
+        await expect(async () => {
+          const { items } = await mcp.query('images')
+          const [a, b] = items.map((item) => item.imageLayout!.pageRect!)
+          expect(a.pageNumber).toBe(1)
+          expect(b.pageNumber).toBe(1)
+          expect(a.leftPx + a.widthPx - b.leftPx).toBeGreaterThan(20)
+          const expectedTop = allowOverlap ? a.topPx : a.topPx + a.heightPx
+          expect(Math.abs(b.topPx - expectedTop)).toBeLessThanOrEqual(2)
+        }).toPass({ timeout: 3000 })
+      } finally {
+        await mcp.close()
+      }
+    })
+  })
+}

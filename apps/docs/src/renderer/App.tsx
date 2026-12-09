@@ -619,6 +619,7 @@ import { runHeadlessDocumentExport } from './headless-export'
 import { installMcpBridge } from './mcp-bridge'
 import { createDocsRuntime, type RuntimeDocument } from './runtime/docs-runtime'
 import { createDocsCommandRouter } from './runtime/command-router'
+import { invalidateImagePageLayout, publishImagePageLayout } from './runtime/image-page-layout'
 import { createDocsInspection } from './sdk/inspection'
 import { createDocsAnnotations } from './sdk/annotations'
 import type { DocsDocumentCommands } from '../shared/document-host'
@@ -5022,6 +5023,8 @@ export function App({
       // invalidations intact until the canvas returns or a reader asks for it.
       pendingPass = !force && !!canvasParked()
       if (pendingPass) return
+      invalidateImagePageLayout(editor)
+      const measuredDoc = editor.state.doc
       lastPassAt = performance.now()
       const edited = fastEdits
       fastEdits = new Set()
@@ -5074,6 +5077,19 @@ export function App({
             pageLayoutRef.current?.cuts,
             annotationFirstPageRef.current,
           )
+        }
+        const wrap = pm?.closest<HTMLElement>('.page-wrap')
+        if (
+          wrap &&
+          pm === editor.view.dom &&
+          viewMode === 'print' &&
+          !readMode &&
+          slices.length > 0 &&
+          timer === null &&
+          !isPhasedContentPending() &&
+          measuredDoc === editor.state.doc
+        ) {
+          publishImagePageLayout(editor, wrap, liveZoom, annotationFirstPageRef.current, pageCuts)
         }
         if (fast) {
           fastPasses++
@@ -6201,9 +6217,13 @@ export function App({
           }
         }
         const pageRelBlockAt = blockAtTop((bb) => bb.pageRelVyPx !== undefined)
+        let pictureShiftsChanged = false
         for (const f of floatVShifts) {
-          const b = pageRelBlockAt(f.blockTop)
-          if (b?.el) floatVEls.push({ el: b.el, dyPx: f.dyPx })
+          const picture = f.el?.parentElement === pm ? f.el : undefined
+          const el = picture ?? pageRelBlockAt(f.blockTop)?.el
+          if (el) floatVEls.push({ el, dyPx: f.dyPx })
+          if (picture && Math.abs((Number(picture.dataset.tblpDy) || 0) - f.dyPx) >= 0.5)
+            pictureShiftsChanged = true
         }
         const pictureAt = blockAtTop((bb) => !!bb.floatPicture)
         for (const f of floatPullUps) {
@@ -6433,6 +6453,9 @@ export function App({
         stage('sheets')
         tSetGaps = performance.now() - tSet0
         if (obstaclesChanged) followUp('obstacles')
+        // Moving an earlier picture changes the natural CSS slots of later
+        // floats even if the editor's total height did not change.
+        if (pictureShiftsChanged) followUp('side-picture-shifts')
         // a fill just applied to a split row changed the table height under the slices
         const fSig = rowFillsSig(rowFills)
         if (fSig !== rowFillSig) {
@@ -6635,6 +6658,7 @@ export function App({
       isFollowUp = false,
     ) => {
       if (disposed) return
+      invalidateImagePageLayout(editor)
       if (fastIndex === null) fastEdits = null
       else fastEdits?.add(fastIndex)
       dirtyFrom = dirtyIndex === null || dirtyFrom === null ? null : Math.min(dirtyFrom, dirtyIndex)
@@ -6792,6 +6816,7 @@ export function App({
     return () => {
       disposed = true
       unregisterGrid?.()
+      invalidateImagePageLayout(editor)
       flushPaginationRef.current = () => {}
       if (timer) window.clearTimeout(timer)
       if (hfTimer) window.clearTimeout(hfTimer)
@@ -8638,6 +8663,15 @@ export function App({
         }
       : null
   fileCtxRef.current.getDocumentStateVersion = () => runtimeDocumentRef.current?.stateVersion
+  fileCtxRef.current.getTargetStateVersion = () => {
+    const stores = authoredStoresRef.current
+    const sections = fileCtxRef.current.sections
+    if (sections.length !== 1) return stores
+    // A one-section document has no internal boundary. Reload may renumber
+    // the sole section's source range even though it still covers the same body.
+    const { firstBlockIndex: _first, lastBlockIndex: _last, ...section } = sections[0]
+    return stores.map((store) => (store === sections ? [section] : store))
+  }
   const docsRuntime = useMemo(
     () =>
       createDocsRuntime({

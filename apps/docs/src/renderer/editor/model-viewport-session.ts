@@ -29,6 +29,8 @@ import {
 import { locateModelViewportTarget } from './model-viewport-navigation'
 import { installViewportPointerSelection } from './viewport-pointer-selection'
 import { afterInitialViewportPaint } from './viewport-first-paint'
+import type { DocsImagePageRect } from '../../shared/document-query'
+import { registerModelImageReader, renderedImageBounds } from '../runtime/image-page-layout'
 import {
   modelViewportPages,
   readModelViewportPage,
@@ -72,6 +74,7 @@ type PageMount = {
   stories: HTMLElement
   surface: ViewportSurface
   publication: number
+  clip?: Pick<ModelViewportPage, 'top' | 'left' | 'width' | 'height'>
   repeat?: { layer: HTMLElement; surface: ViewportSurface }
 }
 function clipPage(
@@ -291,6 +294,47 @@ export function startModelViewport(options: ModelViewportOptions) {
       }
     | undefined
   const mounts = new Map<number, PageMount>()
+  const stopImageReader = registerModelImageReader(owner.editor, (pos) => {
+    const current = result
+    if (
+      !current ||
+      owner.editor.nativeMounted ||
+      !completedOutputLayout(current, owner.read().state.doc)
+    )
+      return null
+    let best: DocsImagePageRect | null = null
+    let largest = 0
+    for (const [index, mount] of mounts) {
+      if (mount.publication !== publication || mount.body.hidden || !mount.clip) continue
+      const image = renderedImageBounds(mount.surface.nodeDOM(pos))
+      if (!image) continue
+      const page = current.pages[index]
+      const paper = mount.root.getBoundingClientRect()
+      const scale = paper.width / page.width
+      if (!(scale > 0)) continue
+      const leftPx = (image.left - paper.left) / scale
+      const topPx = (image.top - paper.top) / scale
+      const widthPx = image.width / scale
+      const heightPx = image.height / scale
+      // A clipped copy can share the same source node on another page.
+      const clipX = mount.clip.left - page.left
+      const clipY = mount.clip.top - page.top
+      const x =
+        Math.min(leftPx + widthPx, clipX + mount.clip.width, page.width) -
+        Math.max(leftPx, clipX, 0)
+      const y =
+        Math.min(topPx + heightPx, clipY + mount.clip.height, page.height) -
+        Math.max(topPx, clipY, 0)
+      if (x <= 0 || y <= 0) continue
+      const area = x * y
+      if (area === largest) best = null
+      if (area > largest) {
+        largest = area
+        best = { pageNumber: index + 1, leftPx, topPx, widthPx, heightPx }
+      }
+    }
+    return best
+  })
   installViewportPointerSelection(
     canvas,
     owner,
@@ -575,6 +619,8 @@ export function startModelViewport(options: ModelViewportOptions) {
           })
           if (status === 'needs-range')
             throw new Error(`Page ${i + 1} cannot map its content to the document`)
+          if (status === 'applied') mount.clip = clip
+          else mount.clip = undefined
           mount.publication = publication
         }
         if (
@@ -946,6 +992,7 @@ export function startModelViewport(options: ModelViewportOptions) {
     destroy() {
       disposed = true
       lifetime.abort()
+      stopImageReader()
       controller?.abort()
       resolution.removeEventListener('change', onScaleChanged)
       resize.disconnect()

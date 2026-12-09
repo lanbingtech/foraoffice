@@ -1744,6 +1744,8 @@ export interface NewImage {
   altText?: string
   /** floating wrap mode; absent = inline */
   wrap?: ImageWrap
+  /** Keep an explicitly chosen square wrap side when saving an editor picture. */
+  explicitWrapSide?: boolean
   /**
    * numeric anchor position in EMU (only with `wrap`): positionH relative to
    * the column, positionV relative to the anchor paragraph. Absent = the
@@ -1942,6 +1944,8 @@ export interface Block {
   imageRelH?: 'page' | 'margin'
   /** wp:anchor locked="1": moving the picture must not change its anchor paragraph */
   imageAnchorLocked?: boolean
+  /** wp:anchor allowOverlap="0": avoid intersecting another drawing. */
+  imageNoOverlap?: boolean
   /** margin-relative wp:align of a floating image (Word position-gallery presets) */
   imagePosH?: 'left' | 'center' | 'right'
   imagePosV?: 'top' | 'center' | 'bottom'

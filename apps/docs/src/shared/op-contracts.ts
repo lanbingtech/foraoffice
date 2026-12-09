@@ -33,6 +33,15 @@ const rowSig = (name: string, extra: string) =>
 const colSig = (name: string, extra: string) =>
   `{ op: "${name}", target, col, ${extra} }  // target must match one native table; col is a 0-based grid column`
 
+export const IMAGE_WRAP_MODES = [
+  'square-left',
+  'square-right',
+  'topBottom',
+  'behind',
+  'front',
+] as const
+export const IMAGE_POSITION_BASES = ['paragraph', 'page', 'margin'] as const
+
 export const OP_CONTRACTS = {
   setFont: {
     name: 'setFont',
@@ -98,9 +107,27 @@ export const OP_CONTRACTS = {
   setImageProperties: {
     name: 'setImageProperties',
     signature:
-      '{ op: "setImageProperties", target, widthPx?, heightPx?, align?: "left"|"center"|"right"|null }  // image blocks only (target nodeType "image"); giving one dimension scales the other proportionally',
+      '{ op: "setImageProperties", target, widthPx?, heightPx?, align?: "left"|"center"|"right"|null }  // Set both dimensions for an exact size, rounded to whole CSS px. One dimension scales proportionally when the original size is known. align controls its paragraph alignment.',
     keys: IMAGE_KEYS,
     target: 'required',
+  },
+  setImageWrap: {
+    name: 'setImageWrap',
+    signature:
+      '{ op: "setImageWrap", target: {engine: image.target}, wrap: "square-left"|"square-right"|"topBottom"|"behind"|"front"|null }  // Change wrap without moving the anchor. null clears floating offsets and returns the picture to its own anchor paragraph.',
+    keys: ['wrap'],
+    target: 'required',
+    required: ['wrap'],
+    liveOnly: true,
+  },
+  setImagePosition: {
+    name: 'setImagePosition',
+    signature:
+      '{ op: "setImagePosition", target: {engine: image.target}, xPx, yPx, relativeTo?: "paragraph"|"page"|"margin" }  // Move an existing floating image using absolute offsets in CSS px. "page" uses the physical page origin and "margin" uses the body origin. These origins are shared by pictures on the same page. "paragraph" uses column X and its own anchor paragraph Y. Omit the basis to keep the existing bases. Can follow setImageWrap in the same batch.',
+    keys: ['xPx', 'yPx', 'relativeTo'],
+    target: 'required',
+    required: ['xPx', 'yPx'],
+    liveOnly: true,
   },
   insertToc: {
     name: 'insertToc',
@@ -242,6 +269,8 @@ export const OP_CONTRACTS = {
 } as const
 
 export const PUBLIC_DOCS_OPS = Object.values(OP_CONTRACTS).filter((op) => !('hidden' in op))
+/** The file CLI cannot issue engine targets bound to a live document revision. */
+export const CLI_DOCS_OPS = PUBLIC_DOCS_OPS.filter((op) => !('liveOnly' in op))
 
 const string = { type: 'string' }
 const boolean = { type: 'boolean' }
@@ -296,6 +325,28 @@ const target = {
   minProperties: 1,
   description:
     'Supply at least one selector. Selectors combine with AND. scope: "selection" uses the captured selection. blockIndexes are zero-based. Use { engine: item.target } to address a fresh query_document result.',
+}
+const exactImageTarget = {
+  ...object(
+    {
+      engine: {
+        ...object(
+          {
+            documentId: string,
+            revision: index,
+            range: positions,
+            expectedType: { type: 'string', const: 'docProtected' },
+            kind: { type: 'string', const: 'image' },
+          },
+          ['documentId', 'revision', 'range', 'expectedType', 'kind'],
+        ),
+        additionalProperties: false,
+      },
+    },
+    ['engine'],
+  ),
+  additionalProperties: false,
+  description: 'Use an exact standalone image target from query_document with domain "images".',
 }
 const patchNumber = nullable(number)
 const patchString = nullable(string)
@@ -382,6 +433,8 @@ const properties: Record<string, Record<string, unknown>> = {
 const tablePosition = { position: oneOf('before', 'after') }
 const fieldOverrides: Record<string, Record<string, Record<string, unknown>>> = {
   setImageProperties: { align: nullable(oneOf('left', 'center', 'right')) },
+  setImageWrap: { wrap: nullable(oneOf(...IMAGE_WRAP_MODES)) },
+  setImagePosition: { xPx: number, yPx: number, relativeTo: oneOf(...IMAGE_POSITION_BASES) },
   insertTableRow: tablePosition,
   insertTableColumn: tablePosition,
   setTableCellFormat: {
@@ -397,7 +450,14 @@ export const APPLY_OPS_ITEMS = {
     ...object(
       {
         op: { type: 'string', const: op.name },
-        ...(op.target === 'none' ? {} : { target }),
+        ...(op.target === 'none'
+          ? {}
+          : {
+              target:
+                op.name === 'setImageWrap' || op.name === 'setImagePosition'
+                  ? exactImageTarget
+                  : target,
+            }),
         ...Object.fromEntries(
           op.keys.map((key) => [key, fieldOverrides[op.name]?.[key] ?? properties[key]]),
         ),

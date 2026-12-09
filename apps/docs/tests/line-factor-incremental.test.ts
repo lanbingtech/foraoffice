@@ -30,7 +30,9 @@ function liveDecos(editor: Editor): string[] {
     String((p as unknown as { key: string }).key).startsWith('lineFactorLive$'),
   )!
   const spans: Decoration[] = []
-  plugin.props.decorations?.(editor.state)?.forEachSet((set) => spans.push(...set.find()))
+  plugin.props.decorations
+    ?.call(plugin, editor.state)
+    ?.forEachSet((set) => spans.push(...set.find()))
   return spans
     .map((d: Decoration) => {
       const type = (d as unknown as { type: { attrs?: unknown; spec?: unknown } }).type

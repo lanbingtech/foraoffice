@@ -101,6 +101,7 @@ export interface ViewportSurface {
   activate(): void
   hitTest(point: { left: number; top: number }): { pos: number; inside: number } | null
   reconcile(transactions: readonly Transaction[]): void
+  nodeDOM(position: number): globalThis.Node | null
   readonly view: EditorView | undefined
   publish(packet: ViewportPacket): 'applied' | 'deferred' | 'stale' | 'needs-range'
   /** Retire this publication and any prior answers for the revision. */
@@ -1309,6 +1310,10 @@ export function createViewportSurface(
     const pos = editing.toSource(hit.pos)
     return pos === undefined ? null : { pos, inside: editing.toSource(hit.inside) ?? -1 }
   }
+  const nodeDOM = (position: number) => {
+    const local = activeMap()?.toLocal(position)
+    return local === undefined ? null : (view?.nodeDOM(local) ?? null)
+  }
   const mappedView: Partial<EditorView> = {
     get dom() {
       return view?.dom ?? root
@@ -1352,10 +1357,7 @@ export function createViewportSurface(
         throw new RangeError('Document position is outside the mounted body')
       return view.coordsAtPos(local, side)
     },
-    nodeDOM(position) {
-      const local = activeMap()?.toLocal(position)
-      return local === undefined ? null : (view?.nodeDOM(local) ?? null)
-    },
+    nodeDOM,
     domAtPos(position, side) {
       const local = activeMap()?.toLocal(position)
       if (local === undefined || !view)
@@ -1431,6 +1433,7 @@ export function createViewportSurface(
   return {
     activate,
     hitTest,
+    nodeDOM,
     reconcile(transactions) {
       const mounted = current
       const confirmed = options.readSource()
