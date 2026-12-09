@@ -114,7 +114,7 @@ import { pruneUnreferencedNumbering } from './numbering-actions'
 import { applySectPrRewrites, type SectPrRewrite } from './sectpr-rewrite'
 import { createSaveSerializer } from './save-until-persisted'
 import { checkMissingFonts, collectDocFonts } from './font-check'
-import { loadBundledStandIns, setDocFontTable } from './line-metrics'
+import { loadBundledStandIns, primeAuthoredMetricFace, setDocFontTable } from './line-metrics'
 import { adoptEmbeddedFonts } from './embedded-fonts'
 import { prefetchFaces } from './font-resolve'
 import { defaultEastAsiaFontFor } from './font-list'
@@ -692,6 +692,7 @@ export async function loadFile(
         : await fetchDocBytes(result.dataUrl)
     // a 0-byte .docx (touch, failed download) is not a corrupt archive but an
     // empty document: open the blank template under the file's own path
+    if (bytes.byteLength && ctx.prepareBody && !result.hosted?.readOnly) primeAuthoredMetricFace()
     const parsed = await parseDocxOffThread(
       bytes.byteLength === 0 ? await blankDocxBytes() : bytes,
       { owned: true },

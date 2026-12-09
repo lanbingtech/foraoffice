@@ -541,14 +541,17 @@ export function startModelViewport(options: ModelViewportOptions) {
             width: `${page.width}px`,
             height: `${page.height}px`,
           })
-          const stories = options.paintPaper?.(
-            page,
-            current.layout.cuts[page.cutIndex],
-            current.pages.length,
-            current.sectionCounts[page.cutIndex],
-          )
-          if (stories) mount.stories.replaceChildren(stories)
+          const paintStories = () => {
+            const stories = options.paintPaper?.(
+              page,
+              current.layout.cuts[page.cutIndex],
+              current.pages.length,
+              current.sectionCounts[page.cutIndex],
+            )
+            if (stories) mount.stories.replaceChildren(stories)
+          }
           if (current.layout.cuts[page.cutIndex].blank) {
+            paintStories()
             mount.body.hidden = true
             if (mount.repeat) mount.repeat.layer.hidden = true
             mount.publication = publication
@@ -622,6 +625,9 @@ export function startModelViewport(options: ModelViewportOptions) {
             throw new Error(`Page ${i + 1} cannot map its content to the document`)
           if (status === 'applied') mount.clip = clip
           else mount.clip = undefined
+          // Header/footer insertion can start its own font loads. It belongs
+          // to this page's paint, not to the font barrier for measuring its body.
+          paintStories()
           mount.publication = publication
         }
         if (

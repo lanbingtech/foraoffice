@@ -30,7 +30,13 @@ async function withHostedDocument(
     intervalMs = 60_000,
     onBlur = true,
     bounded = false,
-  }: { intervalMs?: number; onBlur?: boolean; bounded?: boolean } = {},
+    beforeNavigate,
+  }: {
+    intervalMs?: number
+    onBlur?: boolean
+    bounded?: boolean
+    beforeNavigate?: (page: Page) => Promise<void>
+  } = {},
 ) {
   const root = resolve(__dirname, '../apps/docs/out/embedded')
   const savePath = test.info().outputPath('hosted-saved.docx')
@@ -112,6 +118,7 @@ async function withHostedDocument(
     )
     const errors: string[] = []
     page.on('pageerror', (error) => errors.push(error.message))
+    await beforeNavigate?.(page)
     await page.goto(`http://127.0.0.1:${address.port}/`)
     await page.waitForFunction(() => (window as unknown as FixtureWindow).ready)
     await run(page)
@@ -121,6 +128,88 @@ async function withHostedDocument(
     await new Promise<void>((done) => server.close(() => done()))
   }
 }
+
+test('the bounded first page accepts editing before a paper-only header font loads', async () => {
+  const font = await readFile(
+    resolve(__dirname, '../apps/docs/src/renderer/fonts/GenOfficeCheLatinKR.woff2'),
+  )
+  const original = Buffer.from(
+    await buildDocx({
+      bodyXml: [
+        '<w:p><w:r><w:t>Editable opening sentence</w:t></w:r></w:p>',
+        ...Array.from(
+          { length: 80 },
+          (_, index) => `<w:p><w:r><w:t>New page seed ${index}</w:t></w:r></w:p>`,
+        ),
+      ].join(''),
+      headerXml: '<w:p><w:r><w:t>Retained paper header</w:t></w:r></w:p>',
+    }),
+  )
+  let release!: () => void
+  let requested!: () => void
+  const requestedFont = new Promise<void>((resolve) => (requested = resolve))
+  const releaseFont = new Promise<void>((resolve) => (release = resolve))
+  const fontFace = 'Test Pending Paper Header'
+  try {
+    await withHostedDocument(
+      original,
+      async (page) => {
+        try {
+          await requestedFont
+          const body = page.locator('[data-model-viewport] .ProseMirror p', {
+            hasText: 'Editable opening sentence',
+          })
+          await body.click({ timeout: 4_000 })
+          await page.keyboard.press('End')
+          await page.keyboard.type('!')
+          await expect(body).toHaveText('Editable opening sentence!')
+          const pending = await page.evaluate(
+            (family) =>
+              [...document.fonts].some(
+                (face) => face.family === family && face.status === 'loading',
+              ),
+            fontFace,
+          )
+          expect(pending).toBe(true)
+        } finally {
+          release()
+        }
+        await expect(
+          page.locator('[data-model-viewport] [data-hf-kind="header"]').first(),
+        ).toHaveText('Retained paper header')
+      },
+      false,
+      {
+        bounded: true,
+        beforeNavigate: async (page) => {
+          await page.route('**/pending-paper-header.woff2', async (route) => {
+            requested()
+            await releaseFont
+            await route.fulfill({ body: font, contentType: 'font/woff2' })
+          })
+          await page.addInitScript((family) => {
+            const style = document.createElement('style')
+            style.textContent = `
+              @font-face {
+                font-family: "${family}";
+                src: url("/pending-paper-header.woff2") format("woff2");
+              }
+              [data-model-viewport] [data-hf-kind="header"][data-hf-page-idx],
+              [data-model-viewport] [data-hf-kind="header"][data-hf-page-idx] * {
+                font-family: "${family}" !important;
+              }
+            `
+            document.addEventListener('DOMContentLoaded', () => document.head.append(style), {
+              once: true,
+            })
+          }, fontFace)
+        },
+      },
+    )
+  } finally {
+    release()
+  }
+})
 
 async function connectHostedMcp(page: Page) {
   const bindingId = crypto.randomUUID()

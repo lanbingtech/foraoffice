@@ -1,3 +1,5 @@
+import blankGridFont from './fonts/GenOfficePUABlank.woff2?inline'
+import blankGridFontUrl from './fonts/GenOfficePUABlank.woff2?no-inline'
 import {
   paraCsFormat,
   readSections,
@@ -222,52 +224,6 @@ export function docAutospaceOff(parsed: ParsedDocFull): boolean {
   const declared = eaFaceForAutospace(ctx)
   if (!declared || !NOTO_HAN_SUPERFAMILY_RE.test(declared.toLowerCase())) return false
   return isBundledFont(declared) || !isFontAvailable(declared)
-}
-
-/**
- * src of the bundled blank PUA face (fonts.css, build-hashed URL), read from the
- * loaded stylesheet so dev and packaged builds resolve the same file. The
- * typed-grid strut alias reuses this glyphless font under metric overrides.
- * Null (and re-probed) until the sheet is present (tests/jsdom stay null).
- */
-let blankSrcCache: string | null = null
-function blankFontFaceSrc(): string | null {
-  if (blankSrcCache != null) return blankSrcCache
-  try {
-    for (const sheet of Array.from(document.styleSheets)) {
-      let cssRules: CSSRuleList
-      try {
-        cssRules = sheet.cssRules
-      } catch {
-        continue // cross-origin sheet
-      }
-      for (const rule of Array.from(cssRules)) {
-        const ff = rule as CSSFontFaceRule
-        if (
-          rule.type === CSSRule.FONT_FACE_RULE &&
-          ff.style.getPropertyValue('font-family').includes('GenOffice PUA Blank')
-        ) {
-          blankSrcCache = ff.style.getPropertyValue('src') || null
-        }
-      }
-    }
-  } catch {
-    blankSrcCache = null
-  }
-  if (blankSrcCache == null) {
-    // jsdom drops @font-face rules from the CSSOM: scan raw <style> text
-    try {
-      for (const el of Array.from(document.querySelectorAll('style'))) {
-        const m = /@font-face\s*{[^}]*GenOffice PUA Blank[^}]*?src:\s*([^;}]+)/.exec(
-          el.textContent ?? '',
-        )
-        if (m) blankSrcCache = m[1].trim()
-      }
-    } catch {
-      blankSrcCache = null
-    }
-  }
-  return blankSrcCache
 }
 
 /** the w:default="1" paragraph style's display (Word's baseline for un-styled paragraphs) */
@@ -609,12 +565,14 @@ export function docStyleCss(parsed: ParsedDocFull): string {
     const eaFace = aliasFace ? baseEa : eaFaceForGridStrut(textCtx)
     if (eaFace && (typedGrid || aliasFace || standIn)) {
       const metrics = fontChainMetricsPct(cssFontFamily(eaFace))
-      const blankSrc = metrics ? blankFontFaceSrc() : null
-      if (metrics && blankSrc) {
+      if (metrics) {
         gridStrut = true
         eaStrut = !!aliasFace || standIn
         rules.push(
-          `@font-face { font-family:'GenOffice Grid Strut'; src:${blankSrc}; ` +
+          // The 312-byte glyphless strut is part of the geometry. Inline it
+          // to avoid a late fetch, with a URL for hosts that forbid data fonts.
+          `@font-face { font-family:'GenOffice Grid Strut'; ` +
+            `src:url("${blankGridFont}") format('woff2'),url("${blankGridFontUrl}") format('woff2'); ` +
             `ascent-override:${metrics.ascentPct}%; descent-override:${metrics.descentPct}%; ` +
             `line-gap-override:0% }`,
         )
