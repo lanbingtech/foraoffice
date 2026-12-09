@@ -244,6 +244,16 @@ for (const resize of [true, false]) {
       const mcp = await connectHostedMcp(page)
       const dimensions = (query: DocsQueryResult) =>
         query.items.map(({ imageLayout }) => [imageLayout?.widthPx, imageLayout?.heightPx])
+      // A rendered box can be unavailable while the canvas paginates. Keep
+      // the no-write assertion on document state, and check geometry after commit.
+      const withoutRenderedBoxes = (query: DocsQueryResult) => ({
+        ...query,
+        items: query.items.map((item) =>
+          item.imageLayout
+            ? { ...item, imageLayout: { ...item.imageLayout, pageRect: undefined } }
+            : item,
+        ),
+      })
       const targetSizes = resize
         ? [
             [80, 50],
@@ -293,7 +303,9 @@ for (const resize of [true, false]) {
           isError: true,
           structuredContent: { committed: false, errorCode: 'invalid_input' },
         })
-        expect(await mcp.query('images')).toEqual(initial)
+        expect(withoutRenderedBoxes(await mcp.query('images'))).toEqual(
+          withoutRenderedBoxes(initial),
+        )
         const { tools } = await mcp.client.listTools()
         const schema = JSON.stringify(tools.find(({ name }) => name === 'apply_ops')?.inputSchema)
         expect(schema).toContain('"const":"setImageWrap"')
@@ -333,7 +345,9 @@ for (const resize of [true, false]) {
             ]),
           },
         })
-        expect(await mcp.query('images')).toEqual(initial)
+        expect(withoutRenderedBoxes(await mcp.query('images'))).toEqual(
+          withoutRenderedBoxes(initial),
+        )
         expect((await mcp.call('apply_ops', { ops })).structuredContent).toMatchObject({
           committed: true,
           receipt: { outcome: 'applied' },
