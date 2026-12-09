@@ -212,14 +212,46 @@ function paintSpans(window: MountedModelWindow, from: number, to: number): Span[
   return spans
 }
 
+/** At most one prepared native window for successive cuts through a table.
+ * Neither the document nor a different layout publication may share it. */
+export interface ModelViewportReadCache {
+  window?: {
+    layout: Publication
+    first: number
+    end: number
+    mounted: MountedModelWindow
+  }
+}
+
 /** Read one clipped foreground body from the prepared source revision. Full
  * source paragraphs are laid out at their measured width; clipping a page
  * through a line leaves its marks, inline atoms and surrounding context intact. */
-export async function readModelViewportPage(
+export function readModelViewportPage(
   source: ModelFlowSource,
   layout: Publication,
   page: ModelViewportPage,
   mirrorMargins: boolean,
+  cache?: ModelViewportReadCache,
+): Promise<ModelViewportBody | { unavailable: string }> {
+  const held = cache?.window
+  const body = readViewportPageWindow(source, layout, page, mirrorMargins, cache)
+  if (!cache || held?.layout !== layout) return body
+  return body.then((result) => {
+    if (!('unavailable' in result)) return result
+    // Neighbor-sensitive browser layout can make a wider retained window
+    // unusable. Retry the original, exact range before marking a page so.
+    cache.window = undefined
+    source.window.destroy()
+    return readViewportPageWindow(source, layout, page, mirrorMargins, cache)
+  })
+}
+
+async function readViewportPageWindow(
+  source: ModelFlowSource,
+  layout: Publication,
+  page: ModelViewportPage,
+  mirrorMargins: boolean,
+  cache?: ModelViewportReadCache,
 ): Promise<ModelViewportBody | { unavailable: string }> {
   source.signal.throwIfAborted()
   if (source.doc !== layout.document)
@@ -292,10 +324,22 @@ export async function readModelViewportPage(
             seamExtend: seam.extend,
           }),
       }
+  let retain = false
   try {
-    const base = Math.max(0, firstIndex - 1)
-    const mounted = source.window.render(base, Math.min(doc.childCount, endIndex + 1))
-    await source.prepare(mounted, layout.rowFills)
+    const mountFirst = Math.max(0, firstIndex - 1)
+    const mountEnd = Math.min(doc.childCount, endIndex + 1)
+    let measured = cache?.window
+    if (
+      measured?.layout !== layout ||
+      measured.first > mountFirst ||
+      measured.end < mountEnd ||
+      measured.mounted.view.isDestroyed
+    ) {
+      const mounted = source.window.render(mountFirst, mountEnd)
+      await source.prepare(mounted, layout.rowFills)
+      measured = { layout, first: mountFirst, end: mountEnd, mounted }
+    }
+    const { mounted } = measured
     source.signal.throwIfAborted()
     const { view, sourceFrom } = mounted
     const root = view.dom.getBoundingClientRect()
@@ -316,7 +360,7 @@ export async function readModelViewportPage(
     const blocks: Placement[] = []
     let unavailable: string | undefined
     view.state.doc.forEach((node, pos, i) => {
-      if (i + base < firstIndex || i + base >= endIndex) return
+      if (i + measured.first < firstIndex || i + measured.first >= endIndex) return
       const from = sourceFrom + pos
       const el = view.nodeDOM(pos)
       if (!(el instanceof HTMLElement)) {
@@ -439,6 +483,13 @@ export async function readModelViewportPage(
     decorations.sort((a, b) => a.from - b.from)
     for (let i = 1; i < decorations.length; i++)
       decorations[i].through = Math.max(decorations[i].to, decorations[i - 1].through)
+    // The next cut still needs the same table and its surrounding layout.
+    // Keep the hidden, prepared view rather than mounting the entire table
+    // again. Geometry and row continuations are still read for each page.
+    if (cache && last?.sourceKind === 'table' && next && next.lead.kind !== 'block') {
+      cache.window = measured
+      retain = true
+    }
     return {
       sourceStart,
       sourceEnd,
@@ -451,6 +502,9 @@ export async function readModelViewportPage(
       },
     }
   } finally {
-    source.window.destroy()
+    if (!retain) {
+      if (cache) cache.window = undefined
+      source.window.destroy()
+    }
   }
 }

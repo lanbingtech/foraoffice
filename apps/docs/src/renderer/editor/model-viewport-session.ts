@@ -35,6 +35,7 @@ import {
   modelViewportPages,
   readModelViewportPage,
   type ModelViewportPage,
+  type ModelViewportReadCache,
 } from './model-viewport-layout'
 import {
   createViewportSurface,
@@ -707,6 +708,8 @@ export function startModelViewport(options: ModelViewportOptions) {
       const reader = foreground
         ? options.source(snapshot.state, foreground.host, signal)
         : undefined
+      const readCache: ModelViewportReadCache = {}
+      if (reader) signal.addEventListener('abort', () => reader.window.destroy(), { once: true })
       const publish = (layout: Layout, partial: boolean, remotePublication?: number) => {
         signal.throwIfAborted()
         if (disposed || run !== generation) return
@@ -724,7 +727,13 @@ export function startModelViewport(options: ModelViewportOptions) {
           readPage: (index) =>
             remote && remotePublication !== undefined
               ? remote.page(snapshot.revision, remotePublication, index)
-              : readModelViewportPage(reader!, layout, pages[index], options.mirrorMargins),
+              : readModelViewportPage(
+                  reader!,
+                  layout,
+                  pages[index],
+                  options.mirrorMargins,
+                  readCache,
+                ),
           locate: (position, active) =>
             remote && remotePublication !== undefined
               ? remote.locate(snapshot.revision, remotePublication, position, active)

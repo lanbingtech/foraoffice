@@ -8,6 +8,7 @@ import { locateModelViewportTarget } from '../src/renderer/editor/model-viewport
 import {
   modelViewportPages,
   readModelViewportPage,
+  type ModelViewportReadCache,
 } from '../src/renderer/editor/model-viewport-layout'
 import { buildPageCuts } from '../src/renderer/pagination-cuts'
 import type { ModelFlowSource } from '../src/renderer/pagination-model'
@@ -302,12 +303,14 @@ it('projects an owned row seam, repeat header and fragment styles from one nativ
   )
   const doc = schema.node('doc', null, schema.node('docTable', null, rows))
   const host = document.createElement('div')
+  let prepared = 0
   const source: ModelFlowSource = {
     doc,
     window: createModelMeasureWindow(host, EditorState.create({ doc })),
     marginTopPx: 0,
     signal: new AbortController().signal,
     async prepare({ view }) {
+      prepared++
       view.dom.querySelector('table')!.getBoundingClientRect = () => new DOMRect(0, 0, 120, 120)
     },
   }
@@ -395,6 +398,21 @@ it('projects an owned row seam, repeat header and fragment styles from one nativ
       }),
     ]),
   )
+  expect(host.childElementCount).toBe(0)
+
+  const measurement: ModelViewportReadCache = {}
+  const pages = modelViewportPages(layout, settings, section)
+  prepared = 0
+  await readModelViewportPage(source, layout, pages[0], false, measurement)
+  expect(await readModelViewportPage(source, layout, page, false, measurement)).toEqual(body)
+  expect(prepared).toBe(1)
+
+  const retained = measurement.window!.mounted.view.dom.querySelector('table')!
+  retained.getBoundingClientRect = () => new DOMRect(0, 0, 90, 120)
+  expect(await readModelViewportPage(source, layout, page, false, measurement)).toEqual(body)
+  expect(prepared).toBe(2)
+
+  await readModelViewportPage(source, layout, pages.at(-1)!, false, measurement)
   expect(host.childElementCount).toBe(0)
 })
 
