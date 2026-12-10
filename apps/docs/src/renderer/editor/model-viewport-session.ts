@@ -28,6 +28,8 @@ import {
 } from './toc-refresh'
 import { locateModelViewportTarget } from './model-viewport-navigation'
 import { installViewportPointerSelection } from './viewport-pointer-selection'
+import { copyViewportTableHeader } from './viewport-table-header'
+import type { LayoutBox } from './viewport-fragments'
 import { afterInitialViewportPaint } from './viewport-first-paint'
 import type { DocsImagePageRect } from '../../shared/document-query'
 import { registerModelImageReader, renderedImageBounds } from '../runtime/image-page-layout'
@@ -76,7 +78,11 @@ type PageMount = {
   surface: ViewportSurface
   publication: number
   clip?: Pick<ModelViewportPage, 'top' | 'left' | 'width' | 'height'>
-  repeat?: { layer: HTMLElement; surface: ViewportSurface }
+  repeat?: {
+    layer: HTMLElement
+    surface?: ViewportSurface
+    copy?: { from: number; canvas: LayoutBox; box: LayoutBox; refreshPending?: boolean }
+  }
 }
 function clipPage(
   layer: HTMLElement,
@@ -86,7 +92,7 @@ function clipPage(
   layer.style.clipPath = `inset(${clip.top - page.top}px ${page.left + page.width - clip.left - clip.width}px ${page.top + page.height - clip.top - clip.height}px ${clip.left - page.left}px)`
 }
 function removePage(mount: PageMount) {
-  mount.repeat?.surface.destroy()
+  mount.repeat?.surface?.destroy()
   mount.surface.destroy()
   mount.root.remove()
 }
@@ -584,37 +590,6 @@ export function startModelViewport(options: ModelViewportOptions) {
           if (mount.repeat) mount.repeat.layer.hidden = false
           const { clip } = body
           clipPage(mount.body, page, clip)
-          if (body.repeatedHeader) {
-            if (!mount.repeat) {
-              const layer = host.ownerDocument.createElement('div')
-              layer.style.cssText = 'position:absolute;inset:0;pointer-events:none'
-              layer.inert = true
-              layer.setAttribute('aria-hidden', 'true')
-              mount.root.append(layer)
-              const surface = createViewportSurface(layer, {
-                readSource: () => owner.read(),
-                dispatch: () => {},
-                requestRange: () => {},
-                editable: () => false,
-                nodeViews: () => owner.editor.extensionManager.nodeViews,
-                attributes: { class: 'tiptap doc-page' },
-              })
-              mount.repeat = { layer, surface }
-            }
-            clipPage(mount.repeat.layer, page, body.repeatedHeader.clip)
-            const painted = mount.repeat.surface.publish({
-              revision,
-              publication,
-              sequence: ++sequence,
-              content: body.repeatedHeader.content,
-            })
-            if (painted !== 'applied')
-              throw new Error(`Page ${i + 1} could not display its repeated table header`)
-          } else if (mount.repeat) {
-            mount.repeat.surface.destroy()
-            mount.repeat.layer.remove()
-            delete mount.repeat
-          }
           const status = mount.surface.publish({
             revision,
             publication,
@@ -625,6 +600,57 @@ export function startModelViewport(options: ModelViewportOptions) {
             throw new Error(`Page ${i + 1} cannot map its content to the document`)
           if (status === 'applied') mount.clip = clip
           else mount.clip = undefined
+          if (body.repeatedHeader) {
+            if (!mount.repeat) {
+              const layer = host.ownerDocument.createElement('div')
+              layer.style.cssText = 'position:absolute;inset:0;pointer-events:none'
+              layer.inert = true
+              layer.setAttribute('aria-hidden', 'true')
+              mount.root.append(layer)
+              mount.repeat = { layer }
+            }
+            const repeat = mount.repeat
+            const { content } = body.repeatedHeader
+            clipPage(repeat.layer, page, body.repeatedHeader.clip)
+            const first = content.blocks[0]
+            const view = mount.surface.view?.dom
+            const table = body.repeatedHeader.copyFromBody && mount.surface.nodeDOM(first.from)
+            const paper =
+              status === 'applied' && view && table && table.nodeType === 1
+                ? copyViewportTableHeader(view, table as Element, content.canvas, first.box)
+                : undefined
+            if (paper) {
+              repeat.surface?.destroy()
+              repeat.surface = undefined
+              repeat.copy = { from: first.from, canvas: content.canvas, box: first.box }
+              repeat.layer.replaceChildren(paper)
+            } else {
+              if (!repeat.surface) {
+                repeat.layer.replaceChildren()
+                repeat.surface = createViewportSurface(repeat.layer, {
+                  readSource: () => owner.read(),
+                  dispatch: () => {},
+                  requestRange: () => {},
+                  editable: () => false,
+                  nodeViews: () => owner.editor.extensionManager.nodeViews,
+                  attributes: { class: 'tiptap doc-page' },
+                })
+              }
+              repeat.copy = undefined
+              const painted = repeat.surface.publish({
+                revision,
+                publication,
+                sequence: ++sequence,
+                content,
+              })
+              if (painted !== 'applied')
+                throw new Error(`Page ${i + 1} could not display its repeated table header`)
+            }
+          } else if (mount.repeat) {
+            mount.repeat.surface?.destroy()
+            mount.repeat.layer.remove()
+            delete mount.repeat
+          }
           // Header/footer insertion can start its own font loads. It belongs
           // to this page's paint, not to the font barrier for measuring its body.
           paintStories()
@@ -688,13 +714,48 @@ export function startModelViewport(options: ModelViewportOptions) {
         void paint()
       })
   }
+  let lastSelection = owner.read().state.selection
   function refresh(accepted?: readonly Transaction[]) {
-    if (accepted)
+    const snapshot = owner.read()
+    const previousSelection = lastSelection
+    const selection = (lastSelection = snapshot.state.selection)
+    if (accepted?.length)
       for (const [index, mount] of mounts) {
         if (index !== dispatching) mount.surface.reconcile(accepted)
-        mount.repeat?.surface.reconcile(accepted)
+        mount.repeat?.surface?.reconcile(accepted)
+        const repeat = mount.repeat
+        const copy = repeat?.copy
+        if (!repeat || !copy) continue
+        const oldFrom = copy.from
+        const oldTable = accepted[0].before.nodeAt(oldFrom)
+        for (const tr of accepted) copy.from = tr.mapping.map(copy.from, 1)
+        const table = snapshot.state.doc.nodeAt(copy.from)
+        const selectionChanged =
+          !previousSelection.eq(selection) &&
+          ((!previousSelection.empty &&
+            oldTable &&
+            previousSelection.to > oldFrom &&
+            previousSelection.from < oldFrom + oldTable.nodeSize) ||
+            (!selection.empty &&
+              table &&
+              selection.to > copy.from &&
+              selection.from < copy.from + table.nodeSize))
+        if ((!selectionChanged && oldTable === table) || copy.refreshPending) continue
+        copy.refreshPending = true
+        // The dispatching view applies the owner's accepted edit after the
+        // subscription returns. Read its final DOM, once, before the frame.
+        queueMicrotask(() => {
+          copy.refreshPending = false
+          if (disposed || mounts.get(index) !== mount || mount.repeat?.copy !== copy) return
+          const view = mount.surface.view?.dom
+          const tableDOM = mount.surface.nodeDOM(copy.from)
+          const paper =
+            view && tableDOM?.nodeType === 1
+              ? copyViewportTableHeader(view, tableDOM as Element, copy.canvas, copy.box)
+              : undefined
+          if (paper) repeat.layer.replaceChildren(paper)
+        })
       }
-    const snapshot = owner.read()
     if (disposed || (revision === snapshot.revision && controller)) return
     if (revision >= 0) remote?.cancel(revision)
     revision = snapshot.revision

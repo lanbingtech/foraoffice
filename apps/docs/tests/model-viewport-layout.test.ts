@@ -386,6 +386,16 @@ it('projects an owned row seam, repeat header and fragment styles from one nativ
   expect(body.repeatedHeader?.clip).toMatchObject({ top: 107, height: 41 })
   expect(body.repeatedHeader?.content.blocks[0].box.top).toBe(108)
   expect(body.repeatedHeader?.content.decorations).toEqual([])
+  expect(body.repeatedHeader?.copyFromBody).toBe(true)
+  const changesHeader = {
+    ...layout,
+    out: {
+      rowSplits: [{ blockTop: 0, row: 0, rules: [{ from: 40, cell: 0, child: 0, dy: 4 }] }],
+    },
+  }
+  const headerWithOwnPlacement = await readModelViewportPage(source, changesHeader, page, false)
+  expect(headerWithOwnPlacement).toMatchObject({ repeatedHeader: expect.any(Object) })
+  expect(headerWithOwnPlacement).not.toHaveProperty('repeatedHeader.copyFromBody')
   expect(body.content.decorations).toEqual(
     expect.arrayContaining([
       expect.objectContaining({

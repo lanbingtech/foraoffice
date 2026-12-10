@@ -117,7 +117,12 @@ export interface ModelViewportBody {
   clip: Box
   content: { canvas: Box; blocks: Placement[]; decorations: Span[] }
   /** A clipped presentation of the source header; this copy is not an editing target. */
-  repeatedHeader?: { clip: Box; content: ModelViewportBody['content'] }
+  repeatedHeader?: {
+    clip: Box
+    content: ModelViewportBody['content']
+    /** Page-specific body fragments do not change the source header's DOM. */
+    copyFromBody?: true
+  }
 }
 
 /** Resolve the preview's per-page cell-child rules to exact PM nodes in
@@ -449,6 +454,7 @@ async function readViewportPageWindow(
     if (typeof decorations === 'string') return { unavailable: decorations }
     const canvas = paper
     let repeatedHeader: ModelViewportBody['repeatedHeader']
+    let sourceHeaderEnd: number | undefined
     if (cut.repeatHeader) {
       const table = blocks.find((b) => b.from === first.sourcePos)
       if (
@@ -457,6 +463,14 @@ async function readViewportPageWindow(
         Math.abs(first.top - cut.repeatHeader.top) > 0.5
       )
         return { unavailable: 'Repeated header belongs to another table' }
+      const tableNode = doc.nodeAt(table.from)
+      if (tableNode) {
+        let row = 0
+        let end = table.from + 1
+        while (row < tableNode.childCount && first.tableRows?.[row]?.isHeader)
+          end += tableNode.child(row++).nodeSize
+        if (row > 0) sourceHeaderEnd = end
+      }
       const top = bodyY + first.top + (first.leadFoldPx ?? 0) - cut.repeatHeader.top
       const headerLift = Math.max(0, seam.lift)
       repeatedHeader = {
@@ -478,6 +492,14 @@ async function readViewportPageWindow(
       if (record?.sourceKind !== 'table') continue
       const cellSpans = tableSpans(mounted, layout, page.cutIndex, record)
       if (typeof cellSpans === 'string') return { unavailable: cellSpans }
+      const headerEnd = sourceHeaderEnd
+      if (
+        repeatedHeader &&
+        block.from === first.sourcePos &&
+        headerEnd !== undefined &&
+        !cellSpans.some(({ from }) => from < headerEnd)
+      )
+        repeatedHeader.copyFromBody = true
       decorations.push(...cellSpans)
     }
     decorations.sort((a, b) => a.from - b.from)
