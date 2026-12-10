@@ -4461,13 +4461,26 @@ export function App({
           ]
       return { hfHeights, geoms }
     }
-    const sourceData = (state: EditorState) => ({
+    const blockFacts = new Map<number, ReturnType<typeof blockMetaOf>>()
+    const measuredMeta = (index: number) => {
+      if (!blockFacts.has(index)) blockFacts.set(index, blockMetaOf(index))
+      return blockFacts.get(index)
+    }
+    const buildSourceData = (state: EditorState) => ({
       doc: state.doc,
       plans: buildBlockPlan(state.doc, planProps, floatShiftsOf(state)),
       marginTopPx: canvasTop,
       hasVertical,
-      metaOf: blockMetaOf,
+      metaOf: measuredMeta,
     })
+    const revisionData = new WeakMap<EditorState, ReturnType<typeof buildSourceData>>()
+    const sourceData = (state: EditorState) => {
+      const existing = revisionData.get(state)
+      if (existing) return existing
+      const data = buildSourceData(state)
+      revisionData.set(state, data)
+      return data
+    }
     const pageLanguage = doc.parsed.autoHyphenation && doc.parsed.docDefaults?.lang
     const attributes = { class: 'doc-page', ...(pageLanguage ? { lang: pageLanguage } : {}) }
     const makeFlow =
@@ -4602,8 +4615,26 @@ export function App({
       fallback: section,
       mirrorMargins,
       settings: () => settings,
+      layoutContext: [
+        doc,
+        planProps,
+        blockMetaOf,
+        canvasTop,
+        hasVertical,
+        docCss,
+        liveLineFactor,
+        themeFonts,
+        themeColors,
+        revisionDisplay,
+        legacyBands,
+        hfResolveAt,
+        watermarkDirty,
+        pendingWatermarkImage,
+        viewMode,
+        readMode,
+      ],
       source: flow,
-      onPrefix: (pages) => {
+      onPages: (pages) => {
         frames = pages
         locate()
       },
@@ -4631,8 +4662,6 @@ export function App({
             positions: physicalPagePositions(layout.slices, positions),
           },
         }
-        frames = pages
-        locate()
         setModelPending(false)
         setLayoutRev((value) => value + 1)
       },
@@ -4643,9 +4672,10 @@ export function App({
       },
     }
     if (modelSession.current) {
-      pageLayoutRef.current = null
-      setModelPending(true)
-      modelSession.current.reconfigure(options)
+      if (modelSession.current.reconfigure(options)) {
+        pageLayoutRef.current = null
+        setModelPending(true)
+      }
     } else modelSession.current = startModelViewport(options)
     scroller.addEventListener('scroll', locate, { passive: true })
     return () => scroller.removeEventListener('scroll', locate)
@@ -4674,6 +4704,9 @@ export function App({
     blockMetaOf,
     docCss,
     liveLineFactor,
+    themeFonts,
+    themeColors,
+    revisionDisplay,
     legacyBands,
     hfResolveAt,
     watermarkDirty,

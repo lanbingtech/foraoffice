@@ -136,6 +136,40 @@ describe('model-backed pagination', () => {
     }
   })
 
+  it('publishes the opening paper from the first measured window and continues the same flow', async () => {
+    const { source, windows } = setup(146)
+    const settings = {
+      sections: [],
+      geoms: [{ contentHeight: 100, forceBreak: false }],
+      hfHeights: [{ headerPx: 0, footerPx: 0 }],
+      endnotes: [],
+      noteSeparatorHeight: 0,
+      bottomOverhang: 0,
+      cuts: {},
+    }
+    const openings: Awaited<ReturnType<typeof paginateModelDocument>>[] = []
+    const final = await paginateModelDocument(
+      source,
+      settings,
+      undefined,
+      (layout, prepared) => {
+        if (openings.length === 0) {
+          expect(windows).toEqual([33])
+          expect(prepared?.mounted.view.isDestroyed).toBe(false)
+          expect(prepared?.first).toBe(0)
+        }
+        openings.push(layout)
+      },
+      { opening: true },
+    )
+    expect(openings[0].document).toBe(source.doc)
+    expect(openings[0].cuts.slice(0, -1)).toEqual(final.cuts.slice(0, openings[0].cuts.length - 1))
+    expect(windows).toEqual([33, 66, 51])
+    const canonical = await paginateModelDocument(source, settings)
+    expect(final.cuts).toEqual(canonical.cuts)
+    expect(final.blocks).toEqual(canonical.blocks)
+  })
+
   it.each([
     { growth: 0, ink: 0, unequal: false, compatible: true, replay: true },
     { growth: 0, ink: 7, unequal: false, compatible: true, replay: false },

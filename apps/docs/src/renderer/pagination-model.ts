@@ -30,6 +30,9 @@ import {
 
 /** Inclusive of the two adjacent blocks used for natural margin collapse. */
 const MAX_WINDOW_BLOCKS = 66
+/** A smaller first window gives a real paper to the viewport before the
+ * remaining pagination work. It is part of the same natural flow. */
+const OPENING_BLOCKS = 32
 
 export interface ModelFlowSource {
   doc: PmNode
@@ -45,9 +48,9 @@ export interface ModelFlowSource {
   metaOf?: BlockMetaOf
 }
 
-async function mount(source: ModelFlowSource, first: number, end: number) {
+async function mount(source: ModelFlowSource, first: number, end: number, opening = false) {
   source.signal.throwIfAborted()
-  await yieldModelTask()
+  if (!opening) await yieldModelTask()
   source.signal.throwIfAborted()
   const window = source.window.render(
     Math.max(0, first - 1),
@@ -213,18 +216,23 @@ export async function readNaturalModelWindow(
   source: ModelFlowSource,
   first: number,
   extendCoupledRange = false,
+  opening = false,
 ) {
   const size = source.doc.childCount
-  let capacity = MAX_WINDOW_BLOCKS - 2
+  let capacity = opening ? OPENING_BLOCKS : MAX_WINDOW_BLOCKS - 2
   while (true) {
     let end = Math.min(size, first + capacity)
     if (end + 1 === size) end = size
-    const window = await mount(source, first, end)
+    const window = await mount(source, first, end, opening)
     const mountedFirst = Math.max(0, first - 1)
     const nodes = windowElements(window, mountedFirst)
     const spans = measurementSpans(nodes, mountedFirst + window.view.state.doc.childCount)
     const crossing = spans.find((span) => span.first < end && span.end > end)
     if (crossing) {
+      if (opening && crossing.first === first && capacity < MAX_WINDOW_BLOCKS - 2) {
+        capacity = MAX_WINDOW_BLOCKS - 2
+        continue
+      }
       if (first === 0 && crossing.first === first && capacity === MAX_WINDOW_BLOCKS - 2) {
         capacity++
         continue
@@ -243,9 +251,20 @@ export async function readNaturalModelWindow(
   }
 }
 
+/** Borrowed only while the measurement checkpoint is awaited. */
+export interface PreparedModelWindow {
+  first: number
+  mounted: MountedModelWindow
+}
+
 export async function measureModelFlow(
   source: ModelFlowSource,
-  checkpoint?: (flow: MeasuredModelFlow, sourceTo: number) => Promise<void>,
+  checkpoint?: (
+    flow: MeasuredModelFlow,
+    sourceTo: number,
+    prepared: PreparedModelWindow,
+  ) => Promise<void>,
+  { opening = false }: { opening?: boolean } = {},
 ): Promise<MeasuredModelFlow> {
   const blocks: BlockBox[] = []
   const floats: Array<Omit<FloatBox, 'el'> & { sourcePos: number }> = []
@@ -254,14 +273,17 @@ export async function measureModelFlow(
   let previousEdge = new Map<number, number>()
   let totalHeight = 0
   let firstIsTable = false
-  // Two full windows after the quick prefix, then double the source range.
+  // Two regular windows before the first background update, then double the source range.
   // Thus all cumulative snapshots together copy fewer than twice the document.
   let nextCheckpoint = 2 * (MAX_WINDOW_BLOCKS - 2)
   try {
     for (let first = 0; first < size;) {
+      const firstPaper = !!checkpoint && opening && first === 0 && size > MAX_WINDOW_BLOCKS - 2
       const { window, end, mountedFirst, nodes, spans } = await readNaturalModelWindow(
         source,
         first,
+        false,
+        firstPaper,
       )
       const pm = window.view.dom
       const origin = pm.getBoundingClientRect().top + source.marginTopPx
@@ -376,8 +398,8 @@ export async function measureModelFlow(
         blocks.push(record)
       }
       first = end
-      if (checkpoint && end >= nextCheckpoint && end < size) {
-        nextCheckpoint = end * 2
+      if (checkpoint && (firstPaper || end >= nextCheckpoint) && end < size) {
+        if (!firstPaper || end >= nextCheckpoint) nextCheckpoint = end * 2
         const snapshot = blocks.map((block) => ({ ...block }))
         finishSpacing(snapshot, firstIsTable)
         await checkpoint(
@@ -388,6 +410,7 @@ export async function measureModelFlow(
             sectBreaks: new Set(sectBreaks),
           },
           to,
+          { first: mountedFirst, mounted: window },
         )
         source.signal.throwIfAborted()
       }
@@ -412,6 +435,7 @@ export async function sliceModelFlow(
   const sampledAtCapacity = new Map<BlockBox, number>()
   const ordinals = new Map<number, number>()
   source.doc.forEach((_node, pos, index) => ordinals.set(pos, index))
+  let mounted = false
   try {
     let pass = passes.next()
     while (!pass.done) {
@@ -467,6 +491,7 @@ export async function sliceModelFlow(
           sourceEnd = unionEnd
           end++
         }
+        mounted = true
         const window = await mount(source, first, sourceEnd)
         const selected = new Set(indexes.slice(start, end))
         try {
@@ -488,6 +513,6 @@ export async function sliceModelFlow(
     }
     return pass.value
   } finally {
-    source.window.destroy()
+    if (mounted) source.window.destroy()
   }
 }

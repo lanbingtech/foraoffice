@@ -719,8 +719,9 @@ export async function loadFile(
     const adopted = await adoptEmbeddedFonts(parsed.embeddedFonts)
     if (!adopted || !currentOpen()) return 'superseded'
     setDocFontTable(parsed.fontTable)
-    await prefetchFaces(collectDocFonts(parsed))
-    await loadBundledStandIns(collectDocFonts(parsed))
+    const docFonts = collectDocFonts(parsed)
+    await prefetchFaces(docFonts)
+    await loadBundledStandIns(docFonts)
     if (!currentOpen()) return 'superseded'
     let source: PmNode | undefined
     if (
@@ -870,22 +871,22 @@ export async function loadFile(
       // Recovery content still only exists in the autosave copy. Keep it dirty
       // until an explicit/automatic save lands it on the original path.
       ctx.dirtyRef.current = openedFileStartsDirty(result)
-      const missing = checkMissingFonts(collectDocFonts(parsed))
       // one status line per open: the Read Mode explanation outranks the rest
       if (tier === 'readOnly') {
         setFileStatus(ctx, (t) => t('appDocLargeReadOnly', { blocks: parsed.blocks.length }))
       } else if (tier === 'lite') {
         setFileStatus(ctx, (t) => t('appDocLargeSpellOff', { blocks: parsed.blocks.length }))
-      } else if (missing.length > 0) {
-        const names = missing
-          .slice(0, 3)
-          .map((m) => (m.substitute ? `${m.name} → ${m.substitute}` : m.name))
-          .join(', ')
-        setFileStatus(ctx, (t) =>
-          t('appFontsMissing', { names: missing.length > 3 ? `${names}…` : names }),
-        )
       } else {
-        setFileStatus(ctx, (t) => t('appOpenedFile', { name: result.name }))
+        const missing = checkMissingFonts(docFonts)
+        if (missing.length) {
+          const names = missing
+            .slice(0, 3)
+            .map((m) => (m.substitute ? `${m.name} → ${m.substitute}` : m.name))
+            .join(', ')
+          setFileStatus(ctx, (t) =>
+            t('appFontsMissing', { names: missing.length > 3 ? `${names}…` : names }),
+          )
+        } else setFileStatus(ctx, (t) => t('appOpenedFile', { name: result.name }))
       }
     })
     void getDocsHost().getRecentFiles().then(ctx.setRecent)

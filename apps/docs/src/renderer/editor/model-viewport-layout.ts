@@ -2,7 +2,7 @@ import type { SectionSettings } from '@genoffice/docx-engine'
 import type { Decoration } from '@tiptap/pm/view'
 import { pageMargins } from '../page-margins'
 import { outerTableRows, rowSplitRulePage, rowSplitRuleStyle } from '../pagination-lines'
-import type { ModelFlowSource } from '../pagination-model'
+import type { ModelFlowSource, PreparedModelWindow } from '../pagination-model'
 import type { ModelPageSettings, paginateModelDocument } from '../pagination-model-layout'
 import type { BlockBox } from '../pagination-types'
 import { isSkippedProtected } from '../pagination-plan'
@@ -251,12 +251,25 @@ export function readModelViewportPage(
   })
 }
 
+/** Project a closed page while the solver still owns its natural measurement.
+ * No read here may remount or destroy the borrowed view. */
+export function readPreparedModelViewportPage(
+  source: ModelFlowSource,
+  layout: Publication,
+  page: ModelViewportPage,
+  mirrorMargins: boolean,
+  prepared: PreparedModelWindow,
+) {
+  return readViewportPageWindow(source, layout, page, mirrorMargins, undefined, prepared)
+}
+
 async function readViewportPageWindow(
   source: ModelFlowSource,
   layout: Publication,
   page: ModelViewportPage,
   mirrorMargins: boolean,
   cache?: ModelViewportReadCache,
+  prepared?: PreparedModelWindow,
 ): Promise<ModelViewportBody | { unavailable: string }> {
   source.signal.throwIfAborted()
   if (source.doc !== layout.document)
@@ -333,13 +346,22 @@ async function readViewportPageWindow(
   try {
     const mountFirst = Math.max(0, firstIndex - 1)
     const mountEnd = Math.min(doc.childCount, endIndex + 1)
-    let measured = cache?.window
+    let measured = prepared
+      ? {
+          layout,
+          ...prepared,
+          end:
+            prepared.first +
+            (prepared.mounted.view.isDestroyed ? 0 : prepared.mounted.view.state.doc.childCount),
+        }
+      : cache?.window
     if (
       measured?.layout !== layout ||
       measured.first > mountFirst ||
       measured.end < mountEnd ||
       measured.mounted.view.isDestroyed
     ) {
+      if (prepared) return { unavailable: 'Page needs a different measurement window' }
       const mounted = source.window.render(mountFirst, mountEnd)
       await source.prepare(mounted, layout.rowFills)
       measured = { layout, first: mountFirst, end: mountEnd, mounted }
@@ -524,7 +546,7 @@ async function readViewportPageWindow(
       },
     }
   } finally {
-    if (!retain) {
+    if (!retain && !prepared) {
       if (cache) cache.window = undefined
       source.window.destroy()
     }

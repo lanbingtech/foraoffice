@@ -14,10 +14,14 @@ import {
   type LocalFlowInputs,
   type ModelLayoutSeed,
 } from '../pagination-model-edit'
-import type { ModelFlowSource } from '../pagination-model'
+import type { ModelFlowSource, PreparedModelWindow } from '../pagination-model'
 import { mapPlanElements, type PlanOf } from '../pagination-plan'
 import type { ModelRowFills } from '../pagination-model-tables'
-import { paginateModelDocument, type ModelPageSettings } from '../pagination-model-layout'
+import {
+  paginateModelDocument,
+  sameModelPageSettings,
+  type ModelPageSettings,
+} from '../pagination-model-layout'
 import type { AuthoredDocument } from './authored-document'
 import {
   applyTocPageDisplays,
@@ -36,6 +40,7 @@ import { registerModelImageReader, renderedImageBounds } from '../runtime/image-
 import {
   modelViewportPages,
   readModelViewportPage,
+  readPreparedModelViewportPage,
   type ModelViewportPage,
   type ModelViewportReadCache,
 } from './model-viewport-layout'
@@ -57,6 +62,7 @@ type Publication = {
   locate(position: number, active?: number): ReturnType<typeof locateModelViewportTarget>
   localBoundary?(edge: 'start' | 'end'): number | null
   sectionCounts: number[]
+  settings: ModelPageSettings
 }
 
 /** A paper-settings change invalidates a publication even when the model is identical. */
@@ -122,6 +128,8 @@ export interface ModelViewportOptions {
     ): Pick<ModelFlowSource, 'doc' | 'plans' | 'metaOf' | 'marginTopPx' | 'hasVertical'>
   }
   settings(): ModelPageSettings
+  /** Dependencies read by the renderer outside the solver's paper settings. */
+  layoutContext?: readonly unknown[]
   fallback: SectionSettings
   mirrorMargins: boolean
   tocSource?: readonly Pick<Block, 'docxIndex' | 'bookmarks' | 'hiddenBookmarks'>[]
@@ -132,7 +140,7 @@ export interface ModelViewportOptions {
     total: number,
     sectionPages: number,
   ): DocumentFragment
-  onPrefix?(pages: ModelViewportPage[]): void
+  onPages?(pages: ModelViewportPage[]): void
   onLayout(layout: Layout, pages: ModelViewportPage[]): void
   onUnavailable?(page: number, reason: string, reveal?: EditorState['selection']): void
   onError(error: unknown): void
@@ -374,6 +382,21 @@ export function startModelViewport(options: ModelViewportOptions) {
       }
     | undefined
   let navigationSequence = 0
+  let endDemand: { doc: EditorState['doc']; top: number } | undefined
+  function atScrollEnd() {
+    const extent = scroller.scrollHeight - scroller.clientHeight
+    return extent > 2 && Math.abs(extent - scroller.scrollTop) <= 2
+  }
+  function keepScrollEnd() {
+    const intent = endDemand
+    if (!intent || result?.partial || result?.layout.document !== intent.doc) return
+    if (!atScrollEnd() && Math.abs(scroller.scrollTop - intent.top) > 2) {
+      endDemand = undefined
+      return
+    }
+    scroller.scrollTop = scroller.scrollHeight
+    intent.top = scroller.scrollTop
+  }
   function navigate(request: ViewportRangeRequest) {
     const source = owner.read()
     if (request.revision !== source.revision) return
@@ -475,6 +498,35 @@ export function startModelViewport(options: ModelViewportOptions) {
   // The owner has a mapped DOM/focus target before the first page arrives.
   mounts.set(0, createMount(0))
 
+  function viewportWindow(current: Publication) {
+    const rect = canvas.getBoundingClientRect()
+    const scale = canvas.offsetWidth ? rect.width / canvas.offsetWidth : 1
+    const visible = new Set<number>()
+    if (scale <= 0) return { scale, visible }
+    const pane = scroller.getBoundingClientRect()
+    const top = (pane.top - rect.top) / scale
+    const bottom = (pane.bottom - rect.top) / scale
+    current.pages.forEach((page, i) => {
+      if (page.top + page.height >= top - 24 && page.top <= bottom + 24) visible.add(i)
+    })
+    if (visible.size === 0 && current.pages.length)
+      visible.add(top < 0 ? 0 : current.pages.length - 1)
+    return { scale, visible }
+  }
+
+  function demandCurrentLayout(extent: Publication, doc: EditorState['doc']) {
+    // A published extent remains useful for locating the scroll request
+    // after its reader stops. Do not materialize stale page contents from it.
+    // Pages already mounted reconcile the transaction immediately. Only an
+    // unresolved navigation or an unmounted requested page needs the solver.
+    if (!completeLayout || foregroundOutputs) return
+    const explicit = navigation?.document === doc || endDemand?.doc === doc
+    if (!explicit && ![...viewportWindow(extent).visible].some((index) => !mounts.has(index)))
+      return
+    win.clearTimeout(editTimer)
+    void completeLayout()
+  }
+
   async function paint() {
     if (painting || disposed || !result) return
     painting = true
@@ -483,7 +535,12 @@ export function startModelViewport(options: ModelViewportOptions) {
       do {
         pending = false
         const current: Publication | undefined = result
-        if (!current || current.signal.aborted) break
+        if (!current) break
+        const document = owner.read().state.doc
+        if (current.signal.aborted || current.layout.document !== document) {
+          demandCurrentLayout(current, document)
+          break
+        }
         attempted = current
         const request = navigation
         if (request && owner.read().state.doc !== request.document) navigation = undefined
@@ -517,18 +574,8 @@ export function startModelViewport(options: ModelViewportOptions) {
             mounts.get(active)?.surface.activate()
           }
         }
-        const rect = canvas.getBoundingClientRect()
-        const scale = canvas.offsetWidth ? rect.width / canvas.offsetWidth : 1
+        const { scale, visible } = viewportWindow(current)
         if (scale <= 0) break
-        const pane = scroller.getBoundingClientRect()
-        const top = (pane.top - rect.top) / scale
-        const bottom = (pane.bottom - rect.top) / scale
-        const visible = new Set<number>()
-        current.pages.forEach((page, i) => {
-          if (page.top + page.height >= top - 24 && page.top <= bottom + 24) visible.add(i)
-        })
-        if (visible.size === 0 && current.pages.length)
-          visible.add(top < 0 ? 0 : current.pages.length - 1)
         for (const [i, mount] of mounts) {
           // Wheel scrolling preserves the caret and pending keyboard input, even
           // when the paragraph is outside the viewport. Only one root owns focus.
@@ -794,10 +841,23 @@ export function startModelViewport(options: ModelViewportOptions) {
         : undefined
       const readCache: ModelViewportReadCache = {}
       if (reader) signal.addEventListener('abort', () => reader.window.destroy(), { once: true })
-      const publish = (layout: Layout, partial: boolean, remotePublication?: number) => {
+      const publish = (
+        layout: Layout,
+        partial: boolean,
+        remotePublication?: number,
+        prepared?: PreparedModelWindow,
+      ) => {
         signal.throwIfAborted()
         if (disposed || run !== generation) return
-        const pages = modelViewportPages(layout, settings, options.fallback)
+        const samePaper =
+          !partial &&
+          result &&
+          !result.partial &&
+          result.settings === settings &&
+          result.layout.cuts === layout.cuts
+            ? result
+            : undefined
+        const pages = samePaper?.pages ?? modelViewportPages(layout, settings, options.fallback)
         if (partial) pages.pop()
         if (!pages.length || (partial && result && pages.length < result.pages.length)) return
         const last = pages[pages.length - 1]
@@ -807,29 +867,46 @@ export function startModelViewport(options: ModelViewportOptions) {
           layout,
           pages,
           signal,
-          sectionCounts: sectionPageCounts(layout.slices),
-          readPage: (index) =>
-            remote && remotePublication !== undefined
-              ? remote.page(snapshot.revision, remotePublication, index)
-              : readModelViewportPage(
-                  reader!,
-                  layout,
-                  pages[index],
-                  options.mirrorMargins,
-                  readCache,
-                ),
+          sectionCounts: samePaper?.sectionCounts ?? sectionPageCounts(layout.slices),
+          settings,
+          readPage: async (index) => {
+            if (remote && remotePublication !== undefined)
+              return remote.page(snapshot.revision, remotePublication, index)
+            if (prepared && !prepared.mounted.view.isDestroyed) {
+              const body = await readPreparedModelViewportPage(
+                reader!,
+                layout,
+                pages[index],
+                options.mirrorMargins,
+                prepared,
+              )
+              if (!('unavailable' in body)) return body
+            }
+            return readModelViewportPage(
+              reader!,
+              layout,
+              pages[index],
+              options.mirrorMargins,
+              readCache,
+            )
+          },
           locate: (position, active) =>
             remote && remotePublication !== undefined
               ? remote.locate(snapshot.revision, remotePublication, position, active)
               : locateModelViewportTarget(reader!, layout, pages, position, active),
         }
+        const preserveEnd = !partial && endDemand?.doc === snapshot.state.doc && atScrollEnd()
         result = published
-        canvas.style.width = `${Math.max(...pages.map((p) => p.left + p.width))}px`
-        canvas.style.height = `${last.top + last.height}px`
-        if (partial) options.onPrefix?.(pages)
-        else {
-          options.onLayout(layout, pages)
+        if (!samePaper) {
+          canvas.style.width = `${Math.max(...pages.map((p) => p.left + p.width))}px`
+          canvas.style.height = `${last.top + last.height}px`
         }
+        if (preserveEnd && endDemand) {
+          scroller.scrollTop = scroller.scrollHeight
+          endDemand.top = scroller.scrollTop
+        }
+        options.onPages?.(pages)
+        if (!partial) options.onLayout(layout, pages)
         schedule()
         return published
       }
@@ -847,8 +924,8 @@ export function startModelViewport(options: ModelViewportOptions) {
         return
       }
       const source = options.source(snapshot.state, measure!.host, signal)
-      const publishPrefix = async (layout: Layout) => {
-        const published = publish({ ...layout, document: source.doc }, true)
+      const publishPrefix = async (layout: Layout, prepared?: PreparedModelWindow) => {
+        const published = publish(layout, true, undefined, prepared)
         if (!published || initialPresented) return
         await afterInitialViewportPaint(win, signal, (mounted) => {
           published.onPresented = mounted
@@ -859,16 +936,6 @@ export function startModelViewport(options: ModelViewportOptions) {
         initialPresented = true
       }
       try {
-        if ((!result || result.partial) && source.doc.childCount > 64) {
-          let end = 0
-          for (let i = 0; i < 32; i++) end += source.doc.child(i).nodeSize
-          const prefix = source.doc.cut(0, end)
-          const initial = await paginateModelDocument(
-            { ...source, doc: prefix },
-            { ...settings, endnotes: [] },
-          )
-          await publishPrefix(initial)
-        }
         const width = scroller.clientWidth
         const height = scroller.clientHeight
         const compatibleEnvironment =
@@ -899,6 +966,7 @@ export function startModelViewport(options: ModelViewportOptions) {
             },
           },
           !result || result.partial ? publishPrefix : undefined,
+          { opening: !initialPresented },
         )
         publish(complete, false)
         if (result && result.layout === complete) {
@@ -932,7 +1000,28 @@ export function startModelViewport(options: ModelViewportOptions) {
     if (result) editTimer = win.setTimeout(start, 80)
     else void start()
   }
-  function reconfigure(next: ModelViewportOptions) {
+  function reconfigure(next: ModelViewportOptions, force = false) {
+    const previousContext = options.layoutContext
+    const nextContext = next.layoutContext
+    if (
+      !force &&
+      !remote &&
+      !next.isolated &&
+      next.mirrorMargins === options.mirrorMargins &&
+      next.fallback === options.fallback &&
+      previousContext &&
+      nextContext &&
+      previousContext.length === nextContext.length &&
+      previousContext.every((value, i) => Object.is(value, nextContext[i])) &&
+      sameModelPageSettings(options.settings(), next.settings())
+    ) {
+      // Values not used by this paper (e.g. the single-section fallback)
+      // may have changed during a React commit. Keep this generation and
+      // hand the new consumer the frames it can already use.
+      options = { ...next, settings: options.settings }
+      if (result) options.onPages?.(result.pages)
+      return false
+    }
     // A style or section change invalidates layout, while the live editing
     // surfaces still own the native caret, IME and keyboard focus.
     controller?.abort()
@@ -948,18 +1037,38 @@ export function startModelViewport(options: ModelViewportOptions) {
     controller = undefined
     revision = -1
     refresh()
+    return true
   }
   let resolution = win.matchMedia(`(resolution: ${win.devicePixelRatio}dppx)`)
   const onScaleChanged = () => {
     resolution.removeEventListener('change', onScaleChanged)
     resolution = win.matchMedia(`(resolution: ${win.devicePixelRatio}dppx)`)
     resolution.addEventListener('change', onScaleChanged)
-    reconfigure(options)
+    reconfigure(options, true)
   }
   resolution.addEventListener('change', onScaleChanged)
-  const resize = new ResizeObserver(schedule)
+  // The scaled paper's outer slot reserves the scroll extent separately from
+  // the unscaled canvas. Follow that extent while an end request is held.
+  let extent = host
+  while (extent.parentElement && extent.parentElement !== scroller) extent = extent.parentElement
+  const resize = new ResizeObserver(() => {
+    keepScrollEnd()
+    schedule()
+  })
   resize.observe(scroller)
-  scroller.addEventListener('scroll', schedule, { passive: true })
+  resize.observe(extent)
+  function onScroll() {
+    const doc = owner.read().state.doc
+    const top = scroller.scrollTop
+    if (result && !result.partial) {
+      if (result.layout.document !== doc && atScrollEnd()) endDemand = { doc, top }
+      else if (endDemand?.doc !== doc || Math.abs(top - endDemand.top) > 2) endDemand = undefined
+    }
+    if (result && (result.signal.aborted || result.layout.document !== doc))
+      demandCurrentLayout(result, doc)
+    schedule()
+  }
+  scroller.addEventListener('scroll', onScroll, { passive: true })
   refresh()
   return {
     refresh,
@@ -1089,7 +1198,7 @@ export function startModelViewport(options: ModelViewportOptions) {
       controller?.abort()
       resolution.removeEventListener('change', onScaleChanged)
       resize.disconnect()
-      scroller.removeEventListener('scroll', schedule)
+      scroller.removeEventListener('scroll', onScroll)
       win.cancelAnimationFrame(scheduled)
       win.clearTimeout(editTimer)
       for (const mount of mounts.values()) removePage(mount)

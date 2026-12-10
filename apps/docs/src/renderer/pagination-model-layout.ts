@@ -7,8 +7,9 @@ import {
   sliceModelFlow,
   type MeasuredModelFlow,
   type ModelFlowSource,
+  type PreparedModelWindow,
 } from './pagination-model'
-import { remeasureModelEdit, type ModelLayoutSeed } from './pagination-model-edit'
+import { remeasureModelEdit, sameLayoutValue, type ModelLayoutSeed } from './pagination-model-edit'
 import {
   changedRowFillTables,
   modelRowFills,
@@ -29,6 +30,22 @@ export interface ModelPageSettings {
   cuts: Omit<PageCutOptions, 'floatSplits'>
 }
 
+/** A new set of React callbacks is not a new paper. Compare the actual
+ * per-section values consumed by the solver, including the cut callbacks. */
+export function sameModelPageSettings(a: ModelPageSettings, b: ModelPageSettings) {
+  if (a === b) return true
+  const { cuts: ac, ...left } = a
+  const { cuts: bc, ...right } = b
+  if (ac.evenOddHf !== bc.evenOddHf || !sameLayoutValue(left, right)) return false
+  for (let i = 0; i < Math.max(1, a.sections.length, a.geoms.length); i++)
+    if (
+      ac.titlePgOf?.(i) !== bc.titlePgOf?.(i) ||
+      ac.pageNumberFmtOf?.(i) !== bc.pageNumberFmtOf?.(i)
+    )
+      return false
+  return true
+}
+
 type CompletedLayout = NonNullable<Awaited<ReturnType<typeof settleModelFlow>>>
 
 /** Each publication belongs to the immutable model and page settings supplied
@@ -45,7 +62,9 @@ export async function paginateModelDocument(
   },
   onProgress?: (
     layout: NonNullable<Awaited<ReturnType<typeof settleModelFlow>>>,
+    prepared?: PreparedModelWindow,
   ) => void | Promise<void>,
+  progress?: { opening?: boolean },
 ) {
   const canRetain = reuse && !source.rowFills?.size
   const edit =
@@ -88,7 +107,7 @@ export async function paginateModelDocument(
     (await measureModelFlow(
       source,
       onProgress &&
-        (async (snapshot, to) => {
+        (async (snapshot, to, prepared) => {
           const prefix = { ...source, doc: source.doc.cut(0, to) }
           const layout = await settleModelFlow(
             prefix,
@@ -96,8 +115,13 @@ export async function paginateModelDocument(
             snapshot,
             true,
           )
-          if (layout) await onProgress({ ...layout, document: source.doc })
+          if (layout)
+            await onProgress(
+              { ...layout, document: source.doc },
+              prepared.mounted.view.isDestroyed ? undefined : prepared,
+            )
         }),
+      progress,
     ))
   // The solver attaches capacity-specific samples and section attribution.
   // Keep those mutable fields out of the unsliced seed for the next revision.

@@ -772,6 +772,35 @@ test('a pathless SDK document paginates large content by default and preserves e
     await scrollToEnd()
     await expect(bodies.getByText(edited, { exact: true })).toBeVisible()
     expect(await bodies.count()).toBeLessThanOrEqual(3)
+
+    // A real page break at the beginning changes the measured extent. The
+    // one-shot scroll is issued before the new pagination is committed.
+    await page.locator('.editor-scroll').evaluate((el) => {
+      el.scrollTop = 0
+    })
+    const editedFirst = bodies.locator('p').filter({ hasText: /^start Sheet 1(?:x|$)/ })
+    await expect(editedFirst).toBeInViewport()
+    await editedFirst.click()
+    await page.keyboard.press('Home')
+    await page.keyboard.press('ControlOrMeta+Enter')
+    expect(
+      await page.locator('.editor-scroll').evaluate((el) => {
+        const busy = el.querySelector('[data-model-viewport]')?.getAttribute('aria-busy')
+        el.scrollTop = el.scrollHeight
+        return busy
+      }),
+    ).toBe('true')
+    await expect(page.locator('.status-page')).toHaveText(
+      `Page ${pageCount + 1} of ${pageCount + 1}`,
+    )
+    await expect(bodies.getByText(edited, { exact: true })).toBeVisible()
+    await expect
+      .poll(() =>
+        page
+          .locator('.editor-scroll')
+          .evaluate((el) => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop)),
+      )
+      .toBeLessThanOrEqual(2)
   } finally {
     await browser?.close()
     await new Promise<void>((done, reject) =>
