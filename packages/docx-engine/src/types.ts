@@ -143,7 +143,7 @@ export interface Run {
   cs?: boolean
   /** the run resolved through its whole chain (docDefaults, table style, paragraph
    *  style, character style, direct; Cs twins by the rtl chain, toggles XOR'd).
-   *  Display only: the direct fields above are what saves */
+   *  A shared display projection: do not mutate it. The direct fields above are what saves. */
   effective?: EffectiveRPr
   /** superscript / subscript (w:vertAlign) */
   vertAlign?: 'superscript' | 'subscript'
@@ -672,7 +672,7 @@ export interface ParaFormat {
   emptyRunFontFamily?: string
   /** w:sz (half-points) of the paragraph-mark rPr: Word sizes a list number or bullet from the mark, not from the first run */
   markSizeHalfPoints?: number
-  /** the paragraph resolved through its whole chain (display only; the direct fields above are what saves) */
+  /** A shared display projection of the paragraph's property chain. The direct fields above are what saves. */
   effective?: EffectivePPr
 }
 

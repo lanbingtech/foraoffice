@@ -459,6 +459,7 @@ export async function parseDocx(
     themeFonts: theme.fonts,
     themeColors: theme.colors,
     compat,
+    inherited: { paragraphs: new Map(), runs: new WeakMap() },
   }
   const resolveDiff: ResolveDiff[] | undefined = options.shadowResolve ? [] : undefined
   // note paragraphs read through the same run extraction and resolver as the body
@@ -577,7 +578,16 @@ export async function parseDocx(
       continue
     }
     if (el.name === 'w:altChunk' && options.expandAltChunks !== false) {
+      const styleCount = styles.size
+      const numberingCount = numbering.size
       const expanded = await expandAltChunk(xml, zip, rels, styles, numbering, docPath)
+      if (styles.size !== styleCount || numbering.size !== numberingCount) {
+        // Imported definitions can turn a previously unresolved style into
+        // an inherited format. Earlier blocks keep their original projection.
+        resolver.inherited?.paragraphs.clear()
+        resolver.styleMemo?.clear()
+        resolver.cache = undefined
+      }
       if (expanded.length > 0) {
         // the chunk element keeps its bytes under the first block; the rest
         // anchor to empty ranges so an untouched save re-emits nothing for them
@@ -2075,6 +2085,14 @@ const DIRECT_RUN_KEYS = [
 ] as const
 
 function effectiveRunOf(res: RunResolve, rPr: XNode | undefined, key = ''): EffectiveRPr {
+  const inherited = res.rctx.inherited?.runs
+  if (!rPr && inherited) {
+    const existing = inherited.get(res.eff)
+    if (existing) return existing
+    const effective = resolveRunProps(rPr, res.eff, res.rctx)
+    inherited.set(res.eff, effective)
+    return effective
+  }
   const hit = res.memo.get(key)
   if (hit) return hit
   const eff = resolveRunProps(rPr, res.eff, res.rctx)
