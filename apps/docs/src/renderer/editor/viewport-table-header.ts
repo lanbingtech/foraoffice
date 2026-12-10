@@ -1,5 +1,15 @@
 import type { LayoutBox } from './viewport-fragments'
 
+const dynamicContent =
+  'table, img, svg, canvas, video, audio, iframe, object, input, button, .ProseMirror-widget, [data-node-view-wrapper], [id]'
+
+export interface ViewportTableHeaderCopy {
+  readonly element: HTMLElement
+  /** Returns false if the rendered grid no longer belongs to this copy. */
+  update(view: HTMLElement, table: Element): boolean
+  destroy(): void
+}
+
 /**
  * A repeated header is inert, so a plain native table needs no second
  * EditorView. Copy the already rendered table, keeping its grid and body
@@ -10,16 +20,15 @@ export function copyViewportTableHeader(
   table: Element,
   canvas: LayoutBox,
   box: LayoutBox,
-): HTMLElement | undefined {
+): ViewportTableHeaderCopy | undefined {
   if (
     table.tagName !== 'TABLE' ||
     table.parentElement !== view ||
+    table.hasAttribute('id') ||
     (table as HTMLElement).style.position !== 'absolute' ||
     // Media, widgets and nested views can have behavior or a paint state
     // that cannot be reproduced by cloning their DOM.
-    table.querySelector(
-      'table, img, svg, canvas, video, audio, iframe, object, input, button, .ProseMirror-widget, [data-node-view-wrapper], [id]',
-    )
+    table.querySelector(dynamicContent)
   )
     return
   const paper = view.cloneNode(false) as HTMLElement
@@ -35,5 +44,50 @@ export function copyViewportTableHeader(
   root.style.cssText = 'position:relative;isolation:isolate;margin-inline:auto'
   root.style.width = `${canvas.width}px`
   root.append(paper)
-  return root
+  const source = table as HTMLTableElement
+  const dirty = new Set<HTMLTableRowElement>()
+  let changedGrid = false
+  const record = (mutations: MutationRecord[]) => {
+    for (const { target } of mutations) {
+      const el = target.nodeType === 1 ? (target as Element) : target.parentElement
+      const row = el?.closest<HTMLTableRowElement>('tr')
+      if (row?.closest('table') === source && row.rowIndex !== -1) dirty.add(row)
+      // Row insertion/removal and grid/placement changes require a new copy.
+      else changedGrid = true
+    }
+  }
+  const Observer = view.ownerDocument.defaultView?.MutationObserver
+  const observer = Observer && new Observer(record)
+  observer?.observe(source, {
+    attributes: true,
+    characterData: true,
+    childList: true,
+    subtree: true,
+  })
+  return {
+    element: root,
+    update(currentView, currentTable) {
+      if (
+        !observer ||
+        currentView !== view ||
+        currentTable !== source ||
+        source.parentElement !== view
+      )
+        return false
+      record(observer.takeRecords())
+      if (changedGrid) return false
+      for (const row of dirty)
+        if (row.rowIndex < 0 || row.matches('[id]') || row.querySelector(dynamicContent))
+          return false
+      // Editable ProseMirror DOM already identifies which rows actually
+      // changed. Keep the established grid and all other rows in place.
+      for (const row of dirty) replica.rows[row.rowIndex].replaceWith(row.cloneNode(true))
+      dirty.clear()
+      return true
+    },
+    destroy() {
+      observer?.disconnect()
+      dirty.clear()
+    },
+  }
 }

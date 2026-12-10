@@ -28,7 +28,7 @@ import {
 } from './toc-refresh'
 import { locateModelViewportTarget } from './model-viewport-navigation'
 import { installViewportPointerSelection } from './viewport-pointer-selection'
-import { copyViewportTableHeader } from './viewport-table-header'
+import { copyViewportTableHeader, type ViewportTableHeaderCopy } from './viewport-table-header'
 import type { LayoutBox } from './viewport-fragments'
 import { afterInitialViewportPaint } from './viewport-first-paint'
 import type { DocsImagePageRect } from '../../shared/document-query'
@@ -81,7 +81,13 @@ type PageMount = {
   repeat?: {
     layer: HTMLElement
     surface?: ViewportSurface
-    copy?: { from: number; canvas: LayoutBox; box: LayoutBox; refreshPending?: boolean }
+    copy?: {
+      from: number
+      canvas: LayoutBox
+      box: LayoutBox
+      replica: ViewportTableHeaderCopy
+      refreshPending?: boolean
+    }
   }
 }
 function clipPage(
@@ -93,6 +99,7 @@ function clipPage(
 }
 function removePage(mount: PageMount) {
   mount.repeat?.surface?.destroy()
+  mount.repeat?.copy?.replica.destroy()
   mount.surface.destroy()
   mount.root.remove()
 }
@@ -619,11 +626,17 @@ export function startModelViewport(options: ModelViewportOptions) {
               status === 'applied' && view && table && table.nodeType === 1
                 ? copyViewportTableHeader(view, table as Element, content.canvas, first.box)
                 : undefined
+            repeat.copy?.replica.destroy()
             if (paper) {
               repeat.surface?.destroy()
               repeat.surface = undefined
-              repeat.copy = { from: first.from, canvas: content.canvas, box: first.box }
-              repeat.layer.replaceChildren(paper)
+              repeat.copy = {
+                from: first.from,
+                canvas: content.canvas,
+                box: first.box,
+                replica: paper,
+              }
+              repeat.layer.replaceChildren(paper.element)
             } else {
               if (!repeat.surface) {
                 repeat.layer.replaceChildren()
@@ -648,6 +661,7 @@ export function startModelViewport(options: ModelViewportOptions) {
             }
           } else if (mount.repeat) {
             mount.repeat.surface?.destroy()
+            mount.repeat.copy?.replica.destroy()
             mount.repeat.layer.remove()
             delete mount.repeat
           }
@@ -749,11 +763,14 @@ export function startModelViewport(options: ModelViewportOptions) {
           if (disposed || mounts.get(index) !== mount || mount.repeat?.copy !== copy) return
           const view = mount.surface.view?.dom
           const tableDOM = mount.surface.nodeDOM(copy.from)
-          const paper =
-            view && tableDOM?.nodeType === 1
-              ? copyViewportTableHeader(view, tableDOM as Element, copy.canvas, copy.box)
-              : undefined
-          if (paper) repeat.layer.replaceChildren(paper)
+          if (!view || tableDOM?.nodeType !== 1) return
+          const table = tableDOM as Element
+          if (copy.replica.update(view, table)) return
+          const paper = copyViewportTableHeader(view, table, copy.canvas, copy.box)
+          if (!paper) return
+          copy.replica.destroy()
+          copy.replica = paper
+          repeat.layer.replaceChildren(paper.element)
         })
       }
     if (disposed || (revision === snapshot.revision && controller)) return
