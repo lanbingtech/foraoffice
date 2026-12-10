@@ -586,17 +586,17 @@ class TabLayoutView {
     private view: EditorView,
     private storage: TabStopStorage,
   ) {
-    this.measure()
+    this.stopObservingWidth = observeTypographyWidth(
+      view.dom,
+      () => this.measure(),
+      () => this.invalidate(),
+    )
     document.fonts?.addEventListener('loadingdone', this.onFontsLoaded)
     document.addEventListener(PHASED_CONTENT_SETTLED_EVENT, this.onPhasedSettled)
     // section wrap widths / document CSS land after the first measure and
     // re-wrap TOC titles without touching the editor root's width
     document.addEventListener(DOC_CSS_COMMITTED_EVENT, this.onPhasedSettled)
     document.addEventListener(WRAP_WIDTHS_COMMITTED_EVENT, this.onPhasedSettled)
-    this.stopObservingWidth = observeTypographyWidth(view.dom, () => {
-      this.invalidate()
-      this.measure()
-    })
   }
 
   /** external layout input changed: start a fresh convergence run */

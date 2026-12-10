@@ -16,23 +16,27 @@ import {
 } from '../src/renderer/editor/typography-width'
 
 describe('model measurement window', () => {
-  it('commits one paper width before the next animation frame, in view installation order', () => {
+  it('measures each paper width once, including its synchronous installation', () => {
     const paper = document.createElement('div')
     const owner = document.createElement('div')
     let width = 600
     Object.defineProperty(paper, 'offsetWidth', { get: () => width })
     const calls: string[] = []
     const stopCjk = observeTypographyWidth(paper, () => calls.push('cjk'))
-    const stopTabs = observeTypographyWidth(paper, () => calls.push('tabs'))
+    const invalidateTabs = vi.fn()
+    const stopTabs = observeTypographyWidth(paper, () => calls.push('tabs'), invalidateTabs)
     const stopOwner = observeTypographyWidth(owner, () => calls.push('owner'))
     try {
+      expect(calls).toEqual(['cjk', 'tabs', 'owner'])
       commitTypographyWidth(paper)
       commitTypographyWidth(paper)
-      expect(calls).toEqual(['cjk', 'tabs'])
+      expect(calls).toEqual(['cjk', 'tabs', 'owner'])
+      expect(invalidateTabs).not.toHaveBeenCalled()
       width++
       stopCjk()
       commitTypographyWidth(paper)
-      expect(calls).toEqual(['cjk', 'tabs', 'tabs'])
+      expect(calls).toEqual(['cjk', 'tabs', 'owner', 'tabs'])
+      expect(invalidateTabs).toHaveBeenCalledTimes(1)
     } finally {
       stopCjk()
       stopTabs()

@@ -279,15 +279,15 @@ class JustifyShrinkView {
     private view: EditorView,
     private storage: JustifyShrinkStorage,
   ) {
-    this.measure()
+    this.stopObservingWidth = observeTypographyWidth(
+      view.dom,
+      () => this.measure(),
+      () => this.invalidate(),
+    )
     document.fonts?.addEventListener('loadingdone', this.onFontsLoaded)
     document.addEventListener(DOC_CSS_COMMITTED_EVENT, this.onDocCss)
     document.addEventListener(WRAP_WIDTHS_COMMITTED_EVENT, this.onDocCss)
     document.addEventListener(PHASED_CONTENT_SETTLED_EVENT, this.onPhasedSettled)
-    this.stopObservingWidth = observeTypographyWidth(view.dom, () => {
-      this.invalidate()
-      this.measure()
-    })
   }
 
   /** layout input changed (resize, fonts): every paragraph re-measures */
