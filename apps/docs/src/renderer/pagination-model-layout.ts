@@ -64,7 +64,7 @@ export async function paginateModelDocument(
     layout: NonNullable<Awaited<ReturnType<typeof settleModelFlow>>>,
     prepared?: PreparedModelWindow,
   ) => void | Promise<void>,
-  progress?: { opening?: boolean },
+  progress?: { opening?: boolean; retainPaint?: boolean },
 ) {
   const canRetain = reuse && !source.rowFills?.size
   const edit =
@@ -96,12 +96,14 @@ export async function paginateModelDocument(
     return {
       ...layout,
       document: source.doc,
+      paint: undefined,
       blocks,
       floats,
       rowFills,
       out: { ...layout.out, lineRequests, fillMs: 0, sliceRunMs: 0 },
     }
   }
+  if (!edit && progress?.retainPaint) source = { ...source, paint: new Map() }
   const natural =
     edit?.flow ??
     (await measureModelFlow(
@@ -221,6 +223,7 @@ async function settleModelFlow(
         floats,
         out,
         rowFills: nextFills,
+        ...(!partial && source.paint && { paint: source.paint }),
         cuts: buildPageCuts(blocks, slices, settings.geoms, settings.hfHeights, {
           ...settings.cuts,
           floatSplits: out.floatSplits,
@@ -232,6 +235,7 @@ async function settleModelFlow(
     else {
       if (partial) return
       onFullRemeasure?.()
+      source.paint?.clear()
       flow = await measureModelFlow(source)
       if (settings.sections.length) assignSections(flow.blocks, settings.sections)
     }

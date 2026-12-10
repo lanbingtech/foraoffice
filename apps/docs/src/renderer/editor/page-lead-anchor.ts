@@ -2,9 +2,11 @@ import type { EditorView } from '@tiptap/pm/view'
 import type { PageLead } from '../pagination-cuts'
 import {
   anchorElement,
+  domLineRects,
   lineStartAnchor,
   nextLineAnchor,
   outerTableRows,
+  type DomLineRect,
   type DomLineRectsFn,
   type LineAnchor,
 } from '../pagination-lines'
@@ -34,6 +36,38 @@ function beforeElement(view: EditorView, element: Element): number | undefined {
     return localPosition(view, parent, Array.prototype.indexOf.call(parent.childNodes, element))
 }
 
+function positionOfAnchor(view: EditorView, anchor: LineAnchor) {
+  return anchor.node instanceof Element
+    ? beforeElement(view, anchor.node)
+    : localPosition(view, anchor.node, anchor.charOffset)
+}
+
+/** Paint only proves that the first ink at a cut has a model
+ * representation. Exact character placement belongs to caret navigation. */
+export function retainTablePaintLeads(
+  view: EditorView,
+  element: HTMLElement,
+  rects: readonly DomLineRect[] = domLineRects(element, 1),
+) {
+  return rects.map((line) => {
+    const lead = { node: line.node, charOffset: 0 }
+    return {
+      offset: line.offset,
+      mapped:
+        !anchorElement(lead)?.closest('.doc-nested-table') &&
+        positionOfAnchor(view, lead) !== undefined,
+    }
+  })
+}
+
+export function modelTableRowPosition(view: EditorView, row: Element, sourceFrom: number) {
+  const pos = localPosition(view, row, 0)
+  if (pos === undefined) return
+  const inside = view.state.doc.resolve(pos)
+  for (let d = inside.depth; d > 0; d--)
+    if (inside.node(d).type.name === 'docTableRow') return sourceFrom + inside.before(d)
+}
+
 /**
  * Resolve an interior page turn against the measured DOM of its block.
  * A measurement window starts at sourceFrom. Its view positions are local.
@@ -59,14 +93,7 @@ export function locatePageLead(
     result.rowCount = rows.length
     if (lead.kind === 'row') {
       if (!result.row) return result
-      const pos = localPosition(view, result.row, 0)
-      if (pos === undefined) return result
-      const inside = view.state.doc.resolve(pos)
-      for (let d = inside.depth; d > 0; d--) {
-        if (inside.node(d).type.name !== 'docTableRow') continue
-        result.pos = sourceFrom + inside.before(d)
-        break
-      }
+      result.pos = modelTableRowPosition(view, result.row, sourceFrom)
       return result
     }
   }
@@ -81,9 +108,7 @@ export function locatePageLead(
     return result
   }
   // An image-only line starts before its atom, never inside the atom's DOM.
-  const { node, charOffset } = anchor
-  const local =
-    node instanceof Element ? beforeElement(view, node) : localPosition(view, node, charOffset)
+  const local = positionOfAnchor(view, anchor)
   if (local !== undefined) result.pos = sourceFrom + local
   return result
 }

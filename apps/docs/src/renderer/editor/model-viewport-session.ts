@@ -861,6 +861,7 @@ export function startModelViewport(options: ModelViewportOptions) {
         if (partial) pages.pop()
         if (!pages.length || (partial && result && pages.length < result.pages.length)) return
         const last = pages[pages.length - 1]
+        const measuredFonts = fontEpoch
         publication++
         const published: Publication = {
           partial,
@@ -888,6 +889,7 @@ export function startModelViewport(options: ModelViewportOptions) {
               pages[index],
               options.mirrorMargins,
               readCache,
+              fontEpoch === measuredFonts && fonts.status === 'loaded',
             )
           },
           locate: (position, active) =>
@@ -966,7 +968,7 @@ export function startModelViewport(options: ModelViewportOptions) {
             },
           },
           !result || result.partial ? publishPrefix : undefined,
-          { opening: !initialPresented },
+          { opening: !initialPresented, retainPaint: true },
         )
         publish(complete, false)
         if (result && result.layout === complete) {

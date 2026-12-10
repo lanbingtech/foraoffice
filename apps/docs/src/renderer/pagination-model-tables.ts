@@ -8,9 +8,10 @@ import {
 } from './editor/pagination-gaps'
 import type { PageCut } from './pagination-cuts'
 import { BlockIndex } from './pagination-index'
-import { outerTableRows, retainNativeTableLines } from './pagination-lines'
+import { outerTableRows, retainNativeTableLines, type DomLineRect } from './pagination-lines'
 import { noteRefOffsets } from './pagination-measure'
 import type { measureModelFlow, ModelFlowSource } from './pagination-model'
+import { captureModelBlockPaint } from './editor/model-paint-facts'
 import type { BlockBox, RowFillPatch } from './pagination-types'
 
 type ModelRowFill = Omit<RowFillPatch, 'blockTop'>
@@ -262,7 +263,8 @@ export async function remeasureModelRowFillTables(
         continue
       const el = window.view.nodeDOM(pos - window.sourceFrom)
       if (!(el instanceof HTMLElement) || !el.matches('table')) return null
-      const { height: domHeight, width } = el.getBoundingClientRect()
+      const bounds = el.getBoundingClientRect()
+      const { height: domHeight, width } = bounds
       if (table.fixedWidthPx !== undefined && Math.abs(width - table.fixedWidthPx) > 0.01)
         return null
       const updated = tableWithMeasuredHeight(table, domHeight)
@@ -271,12 +273,20 @@ export async function remeasureModelRowFillTables(
         if (offsets.length !== table.noteBands.length) return null
         updated.noteBands = table.noteBands.map((band, i) => ({ ...band, offset: offsets[i] }))
       }
+      let tableInk: readonly DomLineRect[] | undefined
       updated.tableLines = retainNativeTableLines(
         updated,
         el,
         tableLineHeight(updated),
         source.metaOf,
+        source.paint && ((ink) => (tableInk = ink)),
       )
+      // The filled table replaces the natural table's presentation.
+      if (source.paint) {
+        const paint = captureModelBlockPaint(window, pos, undefined, bounds, tableInk)
+        if (paint) source.paint.set(pos, paint)
+        else source.paint.delete(pos)
+      }
       updates.set(pos, updated)
     }
   } finally {

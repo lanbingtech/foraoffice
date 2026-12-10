@@ -691,10 +691,13 @@ function tableLineRows(
   zoomFactor: number,
   metaOf?: BlockMetaOf,
   signature?: string,
+  captureInk?: (lines: readonly DomLineRect[]) => void,
 ) {
   const entry = signature === undefined ? undefined : lineSampleCache.get(el)
   const cached = entry?.sig === signature ? entry?.rows : undefined
-  const rows = cached ? cached.map((row) => ({ ...row })) : domTableRows(el, textHeight, zoomFactor)
+  const rows = cached
+    ? cached.map((row) => ({ ...row }))
+    : domTableRows(el, textHeight, zoomFactor, captureInk)
   if (!cached && signature !== undefined)
     lineSampleCache.set(el, { sig: signature, rows: rows.map((row) => ({ ...row })) })
   if (block.rowPlan) {
@@ -736,11 +739,12 @@ export function retainNativeTableLines(
   el: HTMLElement,
   textHeight: number,
   metaOf?: BlockMetaOf,
+  captureInk?: (lines: readonly DomLineRect[]) => void,
 ): TableLineSample {
   return {
     textHeight,
     lead: lineLeadPx(el),
-    rows: tableLineRows(block, el, textHeight, 1, metaOf),
+    rows: tableLineRows(block, el, textHeight, 1, metaOf, undefined, captureInk),
   }
 }
 
@@ -1017,7 +1021,12 @@ export function indexedRowBoxes(rowTops: number[], blockHeight: number): LineBox
   }))
 }
 
-function domTableRows(el: HTMLElement, blockHeight: number, zoomFactor: number): TableRowBox[] {
+function domTableRows(
+  el: HTMLElement,
+  blockHeight: number,
+  zoomFactor: number,
+  captureInk?: (lines: readonly DomLineRect[]) => void,
+): TableRowBox[] {
   const gaps = Array.from(el.querySelectorAll('.page-gap-inline')).map((g) =>
     g.getBoundingClientRect(),
   )
@@ -1026,7 +1035,19 @@ function domTableRows(el: HTMLElement, blockHeight: number, zoomFactor: number):
   const trs = outerTableRows(el)
   const rects = trs.map((tr) => tr.getBoundingClientRect())
   const tops = rects.map(({ top }) => (top - elTop - gapAbove(top)) / zoomFactor)
-  return indexedRowBoxes(tops, blockHeight).map((b, i) => {
+  // A native table's cell walker is also the source of its line anchors.
+  // Other table bodies (e.g. captions) cannot prove that coverage.
+  const native = captureInk && el instanceof HTMLTableElement ? el : undefined
+  const ink: InkRect[] | undefined =
+    native &&
+    !native.caption &&
+    native.rows.length === trs.length &&
+    trs.every(
+      (row, i) => native.rows[i] === row && native.rows[i].cells.length === row.children.length,
+    )
+      ? []
+      : undefined
+  const measuredRows = indexedRowBoxes(tops, blockHeight).map((b, i) => {
     if (!trs[i]) return { height: b.height }
     const rect = rects[i]
     const insideGaps = gaps.reduce(
@@ -1040,6 +1061,8 @@ function domTableRows(el: HTMLElement, blockHeight: number, zoomFactor: number):
       elTop,
       gapAbove,
       zoomFactor,
+      el,
+      ink,
     )
     const splitExtra = parseFloat(trs[i].dataset.splitExtra ?? '')
     return {
@@ -1058,6 +1081,8 @@ function domTableRows(el: HTMLElement, blockHeight: number, zoomFactor: number):
       ...(splitExtra > 0 ? { splitExtra } : {}),
     }
   })
+  if (ink) captureInk!(groupLineRects(ink, elTop, gapAbove, zoomFactor))
+  return measuredRows
 }
 
 const PARA_SELECTOR = 'p, h1, h2, h3, h4, h5, h6, .doc-li'
@@ -1096,6 +1121,8 @@ function rowCutYs(
   elTop: number,
   gapAbove: (top: number) => number,
   zoomFactor: number,
+  table: HTMLElement,
+  ink?: InkRect[],
 ): { cuts: number[]; contentBottom: number; cells?: RowCellBox[]; forcedCuts?: number[] } {
   const cells = Array.from(tr.children).filter((c) => c.tagName === 'TD' || c.tagName === 'TH')
   const range = rowRange()
@@ -1179,7 +1206,9 @@ function rowCutYs(
       range.selectNodeContents(n)
       for (const r of range.getClientRects()) {
         if (r.height <= 0 || r.width <= 0) continue
-        const band = toBand(unshiftRunRect(r, n, zoomFactor))
+        const inkRect = unshiftRunRect(r, n, zoomFactor)
+        const band = toBand(inkRect)
+        ink?.push({ r: inkRect, node: n as Text })
         bands.push(band)
         addEntry(band, n, para)
         if (para) {
@@ -1194,6 +1223,12 @@ function rowCutYs(
       if (obj.closest('.page-gap, .page-float-host')) continue
       const r = obj.getBoundingClientRect()
       if (r.height > 0 && r.width > 0) {
+        if (
+          ink &&
+          obj instanceof HTMLImageElement &&
+          inFlowWithin(obj, (obj.closest(PARA_SELECTOR) as HTMLElement | null) ?? table)
+        )
+          ink.push({ r, node: obj })
         const band = toBand(r)
         bands.push(band)
         addEntry(band, obj, obj.closest(PARA_SELECTOR))
@@ -1396,7 +1431,7 @@ export function cellCutYs(
  * or an in-flow inline image element when the line holds no text (picture-only lines).
  * Text inside gaps (e.g. footnotes) doesn't count as lines.
  */
-type DomLineRect = {
+export type DomLineRect = {
   offset: number
   /** virtual in-block Y of the line's lowest ink (same space as offset) */
   bottom: number
@@ -1404,6 +1439,8 @@ type DomLineRect = {
   top: number
   node: Text | Element
 }
+
+type InkRect = { r: DOMRect; node: Text | Element }
 
 export type DomLineRectsFn = (el: HTMLElement, zoomFactor: number) => DomLineRect[]
 
@@ -1448,14 +1485,14 @@ function joinedParagraphs(el: HTMLElement): HTMLElement[] {
   return out
 }
 
-function domLineRects(el: HTMLElement, zoomFactor: number): DomLineRect[] {
+export function domLineRects(el: HTMLElement, zoomFactor: number): DomLineRect[] {
   const roots = joinedParagraphs(el)
   const gaps = roots.flatMap((root) =>
     Array.from(root.querySelectorAll('.page-gap-inline')).map((g) => g.getBoundingClientRect()),
   )
   const gapAbove = (top: number) => gaps.reduce((s, g) => (g.top <= top ? s + g.height : s), 0)
   const range = lineRange()
-  const rects: Array<{ r: DOMRect; node: Text | Element }> = []
+  const rects: InkRect[] = []
   for (const root of roots) {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
     for (let n = walker.nextNode(); n; n = walker.nextNode()) {
@@ -1475,8 +1512,19 @@ function domLineRects(el: HTMLElement, zoomFactor: number): DomLineRect[] {
     const r = im.getBoundingClientRect()
     if (r.height > 0 && r.width > 0) rects.push({ r, node: im })
   }
-  rects.sort((a, b) => a.r.top - b.r.top)
-  const elTop = el.getBoundingClientRect().top
+  return groupLineRects(rects, el.getBoundingClientRect().top, gapAbove, zoomFactor)
+}
+
+function groupLineRects(
+  rects: InkRect[],
+  elTop: number,
+  gapAbove: (top: number) => number,
+  zoomFactor: number,
+) {
+  rects.sort(
+    (a, b) =>
+      a.r.top - b.r.top || Number(a.node instanceof Element) - Number(b.node instanceof Element),
+  )
   const lines: DomLineRect[] = []
   let lineBottom = -Infinity
   for (const { r, node } of rects) {

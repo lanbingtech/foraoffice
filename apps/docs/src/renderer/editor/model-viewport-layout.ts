@@ -1,6 +1,6 @@
 import type { SectionSettings } from '@genoffice/docx-engine'
-import type { Decoration } from '@tiptap/pm/view'
 import { pageMargins } from '../page-margins'
+import type { PageLead } from '../pagination-cuts'
 import { outerTableRows, rowSplitRulePage, rowSplitRuleStyle } from '../pagination-lines'
 import type { ModelFlowSource, PreparedModelWindow } from '../pagination-model'
 import type { ModelPageSettings, paginateModelDocument } from '../pagination-model-layout'
@@ -24,6 +24,16 @@ import {
 } from '../pagination-slices'
 import type { MountedModelWindow } from './model-measure-window'
 import { locatePageLead } from './page-lead-anchor'
+import {
+  mappedRow,
+  naturalLeftOf,
+  paintSpans,
+  tocLeadersOf,
+  type CellChildren,
+  type ModelBlockPaint,
+  type SourceRange,
+  type Span,
+} from './model-paint-facts'
 import { GAP_BAND } from './pagination-gaps'
 
 type Publication = Awaited<ReturnType<typeof paginateModelDocument>>
@@ -97,13 +107,6 @@ export function modelViewportPages(
   return pages
 }
 
-interface Span {
-  from: number
-  to: number
-  through: number
-  attrs: Record<string, string>
-  inline: boolean
-}
 interface Placement {
   from: number
   to: number
@@ -112,8 +115,6 @@ interface Placement {
   tocLeaders?: (number | null)[]
 }
 export interface ModelViewportBody {
-  sourceStart: number
-  sourceEnd: number
   clip: Box
   content: { canvas: Box; blocks: Placement[]; decorations: Span[] }
   /** A clipped presentation of the source header; this copy is not an editing target. */
@@ -129,27 +130,31 @@ export interface ModelViewportBody {
  * the owning native table. Anonymous DOM in a custom NodeView has no such
  * position; the caller must retain its existing presentation. */
 function tableSpans(
-  window: MountedModelWindow,
   layout: Publication,
   page: number,
   block: BlockBox,
+  getRow: (index: number) => CellChildren | undefined,
 ): Span[] | string {
-  const table = window.view.nodeDOM(block.sourcePos! - window.sourceFrom)
-  if (!(table instanceof HTMLTableElement)) return 'Split table has no native table view'
-  const rows = outerTableRows(table)
-  const styles = new Map<Element, string[]>()
-  const add = (el: Element, style: string) => styles.set(el, [...(styles.get(el) ?? []), style])
+  const styles = new Map<number, { to: number; css: string[] }>()
+  const add = (child: SourceRange | undefined, style: string) => {
+    if (!child) return false
+    const existing = styles.get(child.from)
+    if (existing) existing.css.push(style)
+    else styles.set(child.from, { to: child.to, css: [style] })
+    return true
+  }
   for (const split of layout.out.rowSplits ?? []) {
     if (Math.abs(split.blockTop - block.top) >= 0.5) continue
     for (const rule of split.rules) {
       if (rowSplitRulePage(layout.slices, rule.from) !== page) continue
-      const children = rows[split.row]?.children[rule.cell]?.children
+      const children = getRow(split.row)?.[rule.cell]
       // The preview hides all siblings after a clipped child. At the final
       // child that selector legitimately matches an empty range.
       if (children && rule.tail && rule.child === children.length) continue
       if (!children?.[rule.child]) return 'Split row has no matching cell child'
       for (let i = rule.child; i < (rule.tail ? children.length : rule.child + 1); i++)
-        add(children[i], rowSplitRuleStyle(rule))
+        if (!add(children[i], rowSplitRuleStyle(rule)))
+          return 'Cell fragment belongs to a DOM-only child'
     }
   }
   // Preview keeps the collapsed border at the next row seam while hiding
@@ -162,58 +167,13 @@ function tableSpans(
   ) {
     const boundary = seamDecision(tableRowTops(block), cut.end)
     if (boundary && boundary.row > 0)
-      for (const child of rows[boundary.row]?.querySelectorAll(':scope > * > *') ?? [])
-        add(child, 'visibility:hidden')
+      for (const cell of getRow(boundary.row) ?? [])
+        for (const child of cell)
+          if (!add(child, 'visibility:hidden')) return 'Cell fragment belongs to a DOM-only child'
   }
   const spans: Span[] = []
-  for (const [el, css] of styles) {
-    const pos = window.view.posAtDOM(
-      el.parentNode!,
-      Array.prototype.indexOf.call(el.parentNode!.childNodes, el),
-    )
-    const node = window.view.state.doc.nodeAt(pos)
-    if (!node || window.view.nodeDOM(pos) !== el) return 'Cell fragment belongs to a DOM-only child'
-    const from = window.sourceFrom + pos
-    const to = from + node.nodeSize
+  for (const [from, { to, css }] of styles)
     spans.push({ from, to, through: to, inline: false, attrs: { style: css.join(';') } })
-  }
-  return spans
-}
-
-/** The pinned PM Decoration stores its resolved DOM attributes on its type. */
-function paintSpans(window: MountedModelWindow, from: number, to: number): Span[] | string {
-  const spans: Span[] = []
-  let widget: string | undefined
-  window.view.someProp('decorations', (provider) => {
-    provider(window.view.state)?.forEachSet((set) => {
-      for (const span of set.find(from, to)) {
-        const local = span as Decoration & {
-          inline: boolean
-          type: { attrs?: Record<string, string> }
-        }
-        if (span.from === span.to) {
-          const side = span.spec.side ?? 0
-          if ((span.from > from || side >= 0) && (span.from < to || side < 0))
-            widget = String(span.spec.key ?? 'unkeyed widget')
-          continue
-        }
-        if (!local.type.attrs || span.from >= to || span.to <= from) continue
-        const start = Math.max(span.from, from) + window.sourceFrom
-        const end = Math.min(span.to, to) + window.sourceFrom
-        spans.push({
-          from: start,
-          to: end,
-          through: end,
-          inline: local.inline,
-          attrs: { ...local.type.attrs },
-        })
-      }
-    })
-  })
-  if (widget) return `Page contains a widget requiring its own paint representation: ${widget}`
-  spans.sort((a, b) => a.from - b.from)
-  for (let i = 1; i < spans.length; i++)
-    spans[i].through = Math.max(spans[i].through, spans[i - 1].through)
   return spans
 }
 
@@ -237,9 +197,18 @@ export function readModelViewportPage(
   page: ModelViewportPage,
   mirrorMargins: boolean,
   cache?: ModelViewportReadCache,
+  useRetained = true,
 ): Promise<ModelViewportBody | { unavailable: string }> {
   const held = cache?.window
-  const body = readViewportPageWindow(source, layout, page, mirrorMargins, cache)
+  const body = readViewportPageWindow(
+    source,
+    layout,
+    page,
+    mirrorMargins,
+    cache,
+    undefined,
+    useRetained,
+  )
   if (!cache || held?.layout !== layout) return body
   return body.then((result) => {
     if (!('unavailable' in result)) return result
@@ -247,7 +216,15 @@ export function readModelViewportPage(
     // unusable. Retry the original, exact range before marking a page so.
     cache.window = undefined
     source.window.destroy()
-    return readViewportPageWindow(source, layout, page, mirrorMargins, cache)
+    return readViewportPageWindow(
+      source,
+      layout,
+      page,
+      mirrorMargins,
+      cache,
+      undefined,
+      useRetained,
+    )
   })
 }
 
@@ -270,6 +247,7 @@ async function readViewportPageWindow(
   mirrorMargins: boolean,
   cache?: ModelViewportReadCache,
   prepared?: PreparedModelWindow,
+  useRetained = true,
 ): Promise<ModelViewportBody | { unavailable: string }> {
   source.signal.throwIfAborted()
   if (source.doc !== layout.document)
@@ -342,88 +320,70 @@ async function readViewportPageWindow(
             seamExtend: seam.extend,
           }),
       }
-  let retain = false
-  try {
-    const mountFirst = Math.max(0, firstIndex - 1)
-    const mountEnd = Math.min(doc.childCount, endIndex + 1)
-    let measured = prepared
-      ? {
-          layout,
-          ...prepared,
-          end:
-            prepared.first +
-            (prepared.mounted.view.isDestroyed ? 0 : prepared.mounted.view.state.doc.childCount),
-        }
-      : cache?.window
-    if (
-      measured?.layout !== layout ||
-      measured.first > mountFirst ||
-      measured.end < mountEnd ||
-      measured.mounted.view.isDestroyed
-    ) {
-      if (prepared) return { unavailable: 'Page needs a different measurement window' }
-      const mounted = source.window.render(mountFirst, mountEnd)
-      await source.prepare(mounted, layout.rowFills)
-      measured = { layout, first: mountFirst, end: mountEnd, mounted }
-    }
-    const { mounted } = measured
-    source.signal.throwIfAborted()
-    const { view, sourceFrom } = mounted
-    const root = view.dom.getBoundingClientRect()
-    const cs = getComputedStyle(view.dom)
-    const cm = (value: string) => parseFloat(value) || 0
-    const naturalLeft = root.left + cm(cs.borderLeftWidth) + cm(cs.paddingLeft)
-    const anchor = (lead: typeof cut.lead) => {
+  function project(
+    facts?: ReadonlyMap<number, ModelBlockPaint>,
+    mounted?: MountedModelWindow,
+  ): ModelViewportBody | { unavailable: string } {
+    const sourceFrom = mounted?.sourceFrom ?? 0
+    const view = mounted?.view
+    const naturalLeft = mounted ? naturalLeftOf(mounted) : 0
+    const hasLead = (lead: PageLead): boolean => {
       const pos = layout.blocks[lead.block]?.sourcePos
-      if (pos === undefined) return
-      const el = view.nodeDOM(pos - sourceFrom)
-      if (el instanceof HTMLElement)
-        return locatePageLead(view, el, lead, 1, undefined, sourceFrom).pos
+      if (pos === undefined) return false
+      if (facts) {
+        const block = facts.get(pos)
+        if (!block) return false
+        if (lead.kind === 'block') return true
+        if (lead.kind === 'row') return block.table?.rowLeads[lead.row ?? -1] !== undefined
+        if (lead.kind === 'cell')
+          return (
+            block.table?.lines.find((line) => line.offset >= (lead.lineOffset ?? 0) - 1.5)
+              ?.mapped === true
+          )
+        return false
+      }
+      const el = view!.nodeDOM(pos - sourceFrom)
+      return (
+        el instanceof HTMLElement &&
+        locatePageLead(view!, el, lead, 1, undefined, sourceFrom).pos !== undefined
+      )
     }
-    const sourceStart = anchor(cut.lead)
-    const sourceEnd = next && next.lead.kind !== 'tail' ? anchor(next.lead) : doc.content.size
-    if (sourceStart === undefined || sourceEnd === undefined)
+    if (!hasLead(cut.lead) || (next && next.lead.kind !== 'tail' && !hasLead(next.lead)))
       return { unavailable: 'Page cut has no mapped source anchor' }
     const blocks: Placement[] = []
-    let unavailable: string | undefined
-    view.state.doc.forEach((node, pos, i) => {
-      if (i + measured.first < firstIndex || i + measured.first >= endIndex) return
-      const from = sourceFrom + pos
-      const el = view.nodeDOM(pos)
-      if (!(el instanceof HTMLElement)) {
-        unavailable = 'Missing mounted source block'
-        return
-      }
+    let from = first.sourcePos!
+    for (let i = firstIndex; i < endIndex; i++) {
+      const node = doc.child(i)
+      const to = from + node.nodeSize
       const b = byPos.get(from)
-      const rect = el.getBoundingClientRect()
+      const measured = facts?.get(from)
+      const el = view?.nodeDOM(from - sourceFrom)
+      const rect =
+        measured?.box ?? (el instanceof HTMLElement ? el.getBoundingClientRect() : undefined)
+      if (!rect || (measured && measured.nodeSize !== node.nodeSize))
+        return { unavailable: 'Missing measured source block' }
       if (picture && from === picture.sourcePos) {
-        const image = el.querySelector<HTMLElement>(':scope > .doc-img-wrap')
+        const image = (el as HTMLElement | undefined)?.querySelector<HTMLElement>(
+          ':scope > .doc-img-wrap',
+        )
         const bounds = image?.getBoundingClientRect()
         const relativeTop = picture.top - picture.anchorTop
-        // The native PM node retains the image's paint order, author size and
-        // transform. Moving the body clip to the paper is sufficient when
-        // the natural anchor already matches the preview's page placement.
+        // A page-relative standalone picture still uses the native reader.
         if (
           !image ||
           !bounds ||
-          !el.matches('.doc-img-float-line') ||
+          !(el as HTMLElement).matches('.doc-img-float-line') ||
           getComputedStyle(image).position !== 'absolute' ||
-          Math.abs(bounds.top - rect.top - relativeTop) > 0.05 ||
+          Math.abs(bounds.top - (rect as DOMRect).top - relativeTop) > 0.05 ||
           Math.abs(bounds.height - picture.height) > 0.05 ||
           bodyY - page.top + picture.top - cut.start < 0
-        ) {
-          unavailable = 'Picture requires a separate page-relative placement'
-          return
-        }
+        )
+          return { unavailable: 'Picture requires a separate page-relative placement' }
       }
-      if (!b && rect.height === 0 && (!el.firstChild || isSkippedProtected(node))) {
-        blocks.push({
-          from,
-          to: from + node.nodeSize,
-          box: { left, top: bodyY, width: 0, height: 0 },
-          hidden: true,
-        })
-        return
+      if (!b && rect.height === 0 && el && (!el.firstChild || isSkippedProtected(node))) {
+        blocks.push({ from, to, box: { left, top: bodyY, width: 0, height: 0 }, hidden: true })
+        from = to
+        continue
       }
       if (
         !b ||
@@ -436,43 +396,29 @@ async function readViewportPageWindow(
         b.oversizeLineH ||
         b.isEndnotes ||
         b.isFloatSpill
-      ) {
-        unavailable = 'Page needs a joined, floating, note or clipped block presentation'
-        return
-      }
+      )
+        return { unavailable: 'Page needs a joined, floating, note or clipped block presentation' }
       if (
         b.domHeight === undefined ||
         Math.abs(rect.height - b.domHeight) > 0.05 ||
         (b.widthPx ?? b.fixedWidthPx) === undefined ||
         Math.abs(rect.width - (b.widthPx ?? b.fixedWidthPx!)) > 0.05
-      ) {
-        unavailable = 'Mounted block dimensions differ from published pagination'
-        return
-      }
+      )
+        return { unavailable: 'Mounted block dimensions differ from published pagination' }
       const box = {
         left: left + (rect.left - naturalLeft),
         top: bodyY + headerHeight + b.top + (b.leadFoldPx ?? 0) - cut.start,
         width: rect.width,
         height: rect.height,
       }
-      const leaders = Array.from(el.querySelectorAll<HTMLElement>('.doc-toc-tail'), (tail) => {
-        const gap = parseFloat(tail.style.getPropertyValue('--doc-toc-gap'))
-        return Number.isFinite(gap) ? gap : null
-      })
-      blocks.push({
-        from,
-        to: from + node.nodeSize,
-        box,
-        ...(leaders.some((gap) => gap !== null) ? { tocLeaders: leaders } : {}),
-      })
-    })
-    if (unavailable || !blocks.length)
-      return { unavailable: unavailable ?? 'Page contains no editable source blocks' }
-    const decorations = paintSpans(
-      mounted,
-      blocks[0].from - sourceFrom,
-      blocks[blocks.length - 1].to - sourceFrom,
-    )
+      const leaders = measured ? measured.tocLeaders : tocLeadersOf(el as HTMLElement)
+      blocks.push({ from, to, box, ...(leaders ? { tocLeaders: leaders } : {}) })
+      from = to
+    }
+    if (!blocks.length) return { unavailable: 'Page contains no editable source blocks' }
+    const decorations = facts
+      ? blocks.flatMap((b) => facts.get(b.from)!.spans.map((span) => ({ ...span })))
+      : paintSpans(mounted!, blocks[0].from - sourceFrom, blocks.at(-1)!.to - sourceFrom)
     if (typeof decorations === 'string') return { unavailable: decorations }
     const canvas = paper
     let repeatedHeader: ModelViewportBody['repeatedHeader']
@@ -512,7 +458,24 @@ async function readViewportPageWindow(
     for (const block of blocks) {
       const record = byPos.get(block.from)
       if (record?.sourceKind !== 'table') continue
-      const cellSpans = tableSpans(mounted, layout, page.cutIndex, record)
+      let rowAt: (row: number) => CellChildren | undefined
+      if (facts) {
+        const table = facts.get(block.from)?.table
+        if (!table) return { unavailable: 'Missing measured native table' }
+        rowAt = (i) => table.rows[i]
+      } else {
+        const table = view!.nodeDOM(block.from - sourceFrom)
+        if (!(table instanceof HTMLTableElement))
+          return { unavailable: 'Split table has no native table view' }
+        const rows = outerTableRows(table)
+        const mapped = new Map<number, CellChildren>()
+        rowAt = (i) => {
+          if (!rows[i]) return
+          if (!mapped.has(i)) mapped.set(i, mappedRow(mounted!, rows[i]))
+          return mapped.get(i)
+        }
+      }
+      const cellSpans = tableSpans(layout, page.cutIndex, record, rowAt)
       if (typeof cellSpans === 'string') return { unavailable: cellSpans }
       const headerEnd = sourceHeaderEnd
       if (
@@ -527,16 +490,7 @@ async function readViewportPageWindow(
     decorations.sort((a, b) => a.from - b.from)
     for (let i = 1; i < decorations.length; i++)
       decorations[i].through = Math.max(decorations[i].to, decorations[i - 1].through)
-    // The next cut still needs the same table and its surrounding layout.
-    // Keep the hidden, prepared view rather than mounting the entire table
-    // again. Geometry and row continuations are still read for each page.
-    if (cache && last?.sourceKind === 'table' && next && next.lead.kind !== 'block') {
-      cache.window = measured
-      retain = true
-    }
     return {
-      sourceStart,
-      sourceEnd,
       clip,
       ...(repeatedHeader ? { repeatedHeader } : {}),
       content: {
@@ -545,6 +499,49 @@ async function readViewportPageWindow(
         decorations,
       },
     }
+  }
+  if (useRetained && layout.paint && !prepared && !picture) {
+    const body = project(layout.paint)
+    if (!('unavailable' in body)) return body
+  }
+
+  let retain = false
+  try {
+    const mountFirst = Math.max(0, firstIndex - 1)
+    const mountEnd = Math.min(doc.childCount, endIndex + 1)
+    let measured = prepared
+      ? {
+          layout,
+          ...prepared,
+          end:
+            prepared.first +
+            (prepared.mounted.view.isDestroyed ? 0 : prepared.mounted.view.state.doc.childCount),
+        }
+      : cache?.window
+    if (
+      measured?.layout !== layout ||
+      measured.first > mountFirst ||
+      measured.end < mountEnd ||
+      measured.mounted.view.isDestroyed
+    ) {
+      if (prepared) return { unavailable: 'Page needs a different measurement window' }
+      const mounted = source.window.render(mountFirst, mountEnd)
+      await source.prepare(mounted, layout.rowFills)
+      measured = { layout, first: mountFirst, end: mountEnd, mounted }
+    }
+    source.signal.throwIfAborted()
+    const body = project(undefined, measured.mounted)
+    if (
+      !('unavailable' in body) &&
+      cache &&
+      last?.sourceKind === 'table' &&
+      next &&
+      next.lead.kind !== 'block'
+    ) {
+      cache.window = measured
+      retain = true
+    }
+    return body
   } finally {
     if (!retain && !prepared) {
       if (cache) cache.window = undefined

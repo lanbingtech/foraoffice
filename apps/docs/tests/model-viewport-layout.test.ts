@@ -2,8 +2,9 @@ import type { SectionSettings } from '@genoffice/docx-engine'
 import { Schema } from '@tiptap/pm/model'
 import { EditorState } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { createModelMeasureWindow } from '../src/renderer/editor/model-measure-window'
+import { captureModelBlockPaint } from '../src/renderer/editor/model-paint-facts'
 import { locateModelViewportTarget } from '../src/renderer/editor/model-viewport-navigation'
 import {
   modelViewportPages,
@@ -84,8 +85,6 @@ it('publishes measured body boxes, source positions and presentation on a mirror
   ])
   const page = await readModelViewportPage(source, layout, pages[1], true)
   expect(page).toMatchObject({
-    sourceStart: 7,
-    sourceEnd: doc.content.size,
     clip: { top: 158, left: 0, width: 600, height: 100 },
     content: {
       blocks: [
@@ -375,8 +374,6 @@ it('projects an owned row seam, repeat header and fragment styles from one nativ
   const body = await readModelViewportPage(source, layout, page, false)
   if ('unavailable' in body) throw Error(body.unavailable)
   const rowStart = 1 + rows[0].nodeSize
-  expect(body.sourceStart).toBe(rowStart)
-  expect(body.sourceEnd).toBe(rowStart + rows[1].nodeSize)
   expect(body.content.blocks[0]).toMatchObject({
     from: 0,
     to: doc.content.size,
@@ -409,6 +406,26 @@ it('projects an owned row seam, repeat header and fragment styles from one nativ
     ]),
   )
   expect(host.childElementCount).toBe(0)
+
+  // The same published page can be materialized after its natural DOM has
+  // gone, including its original table seam, header and authored block ranges.
+  const natural = source.window.render(0, 1)
+  await source.prepare(natural)
+  // This test supplies row geometry, not text ink. jsdom doesn't read ranges.
+  const previousRects = Range.prototype.getClientRects
+  Range.prototype.getClientRects = vi.fn(() => [] as unknown as DOMRectList)
+  let captured: ReturnType<typeof captureModelBlockPaint>
+  try {
+    captured = captureModelBlockPaint(natural, 0)
+  } finally {
+    Range.prototype.getClientRects = previousRects
+    source.window.destroy()
+  }
+  expect(captured).toBeDefined()
+  const measuredLayout = { ...layout, paint: new Map([[0, captured!]]) }
+  prepared = 0
+  expect(await readModelViewportPage(source, measuredLayout, page, false)).toEqual(body)
+  expect(prepared).toBe(0)
 
   const measurement: ModelViewportReadCache = {}
   const pages = modelViewportPages(layout, settings, section)

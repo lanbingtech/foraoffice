@@ -1,5 +1,10 @@
 import type { Node as PmNode } from '@tiptap/pm/model'
 import type { MountedModelWindow, createModelMeasureWindow } from './editor/model-measure-window'
+import {
+  captureModelBlockPaint,
+  naturalLeftOf,
+  type ModelBlockPaint,
+} from './editor/model-paint-facts'
 import { CROSS_BLOCK_WRAP, UNBOUNDED_WRAP_SELECTOR } from './editor/settled-measure'
 import {
   colWrapRequestsOf,
@@ -9,6 +14,7 @@ import {
   measureParagraphLines,
   lineSplitPasses,
   sameWraps,
+  type DomLineRect,
 } from './pagination-lines'
 import {
   alignJoinedParagraphs,
@@ -46,6 +52,8 @@ export interface ModelFlowSource {
   hasVertical?: boolean
   plans?: ReadonlyMap<PmNode, BlockPlan>
   metaOf?: BlockMetaOf
+  /** Sink for the revision's natural page projection, not used by output passes. */
+  paint?: Map<number, ModelBlockPaint>
 }
 
 async function mount(source: ModelFlowSource, first: number, end: number, opening = false) {
@@ -286,6 +294,7 @@ export async function measureModelFlow(
         firstPaper,
       )
       const pm = window.view.dom
+      const naturalLeft = source.paint && naturalLeftOf(window)
       const origin = pm.getBoundingClientRect().top + source.marginTopPx
       const measured = measureBlocks(
         pm,
@@ -365,6 +374,7 @@ export async function measureModelFlow(
       applyBlockMeta(live, source.metaOf, 1)
       for (const block of live) {
         const record = retainBlockGeometry(block)
+        let tableInk: readonly DomLineRect[] | undefined
         // Protected bodies can contain nested tables and need native row reads.
         if (
           record.sourceKind === 'body' &&
@@ -394,7 +404,13 @@ export async function measureModelFlow(
             block.el!,
             record.height,
             source.metaOf,
+            source.paint && ((ink) => (tableInk = ink)),
           )
+        if (source.paint && naturalLeft !== undefined && !record.measureSpan && !record.floated) {
+          const entry = nodes.get(block.el!)!
+          const paint = captureModelBlockPaint(window, entry.pos, naturalLeft, entry.rect, tableInk)
+          if (paint) source.paint.set(entry.pos, paint)
+        }
         blocks.push(record)
       }
       first = end
