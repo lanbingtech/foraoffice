@@ -129,7 +129,7 @@ export function createModelMeasurePreparation({
     sectionsByPosition.set(pos, section)
   })
 
-  return async (mounted: MountedModelWindow, rowFills?: ModelRowFills) => {
+  const prepare = async (mounted: MountedModelWindow, rowFills?: ModelRowFills) => {
     signal.throwIfAborted()
     const { view, sourceFrom } = mounted
     const root = view.dom
@@ -182,4 +182,5 @@ export function createModelMeasurePreparation({
     view.updateState(view.state.reconfigure({ plugins: [...view.state.plugins, ...typography] }))
     commitTypographyWidth(root)
   }
+  return Object.assign(prepare, { sectionAt: (pos: number) => sectionsByPosition.get(pos) })
 }

@@ -13,6 +13,7 @@ import { noteRefOffsets } from './pagination-measure'
 import type { measureModelFlow, ModelFlowSource } from './pagination-model'
 import { captureModelBlockPaint } from './editor/model-paint-facts'
 import type { BlockBox, RowFillPatch } from './pagination-types'
+import { canRetainMeasurement, rebaseBlockPaint } from './pagination-measurement-records'
 
 type ModelRowFill = Omit<RowFillPatch, 'blockTop'>
 /** Table positions belong to one immutable source document revision. */
@@ -235,6 +236,25 @@ export async function remeasureModelRowFillTables(
       if (index === undefined) throw new Error('Table does not belong to the measured document')
       const first = Math.max(0, index - 1)
       const end = Math.min(source.doc.childCount, index + 2)
+      const native = source.records?.filledAt(source, index, first, end)
+      if (
+        native?.block.tableLines &&
+        native.block.domHeight !== undefined &&
+        native.block.fixedWidthPx === table.fixedWidthPx &&
+        !native.block.noteBands &&
+        !table.noteBands
+      ) {
+        const updated = tableWithMeasuredHeight(table, native.block.domHeight)
+        if (Math.abs(tableLineHeight(updated) - native.block.tableLines.textHeight) < 0.01) {
+          updates.set(pos, { ...updated, tableLines: native.block.tableLines })
+          if (source.paint) {
+            if (native.paint)
+              source.paint.set(pos, rebaseBlockPaint(native.paint, pos - native.position))
+            else source.paint.delete(pos)
+          }
+          continue
+        }
+      }
       const saved = savedTables.get(pos)
       if (
         previousLayout &&
@@ -288,6 +308,12 @@ export async function remeasureModelRowFillTables(
         else source.paint.delete(pos)
       }
       updates.set(pos, updated)
+      if (source.records && canRetainMeasurement(window.view.dom))
+        source.records.rememberFilled(source, index, first, end, {
+          position: pos,
+          block: updated,
+          paint: source.paint?.get(pos),
+        })
     }
   } finally {
     source.window.destroy()

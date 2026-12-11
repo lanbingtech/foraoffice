@@ -85,10 +85,27 @@ export function createModelMeasureWindow(
   // presentation in this immutable revision. Static props and plugin identities
   // can be shared by every range of the revision.
   const plugins: Plugin[] = []
+  const externalPresentation: Array<{
+    attributes: unknown
+    nodeViews: unknown
+    markViews: unknown
+    project?: ReturnType<typeof indexDecorations>
+  }> = []
   for (const { props: provider, build } of [{ props, build: undefined }, ...presentation]) {
-    const attributes =
+    const rootAttributes =
       typeof provider.attributes === 'function' ? provider.attributes(source) : provider.attributes
-    const project = build ?? indexDecorations(provider, source)
+    // An inert measuring view cannot acquire the live editor's tab stop.
+    // Its effective attributes are identical before and after the editor focuses.
+    const { tabindex: _tabindex, ...measuredAttributes } = rootAttributes ?? {}
+    const attributes = Object.keys(measuredAttributes).length ? measuredAttributes : undefined
+    const global = build ? undefined : indexDecorations(provider, source)
+    const project = build ?? global
+    externalPresentation.push({
+      attributes,
+      nodeViews: provider.nodeViews,
+      markViews: provider.markViews,
+      project: global,
+    })
     if (!attributes && !provider.nodeViews && !provider.markViews && !project) continue
     const viewProps: PresentationProps = {
       attributes,
@@ -106,26 +123,60 @@ export function createModelMeasureWindow(
   }
   let view: EditorView | undefined
 
-  return {
-    render(firstBlock: number, endBlock: number): MountedModelWindow {
-      if (
-        !Number.isInteger(firstBlock) ||
-        !Number.isInteger(endBlock) ||
-        firstBlock < 0 ||
-        endBlock <= firstBlock ||
-        endBlock > source.doc.childCount
-      )
-        throw new RangeError('Expected a nonempty range of source blocks')
+  function range(firstBlock: number, endBlock: number) {
+    if (
+      !Number.isInteger(firstBlock) ||
+      !Number.isInteger(endBlock) ||
+      firstBlock < 0 ||
+      endBlock <= firstBlock ||
+      endBlock > source.doc.childCount
+    )
+      throw new RangeError('Expected a nonempty range of source blocks')
 
-      const sourceFrom = offsets[firstBlock]
-      const sourceTo = offsets[endBlock]
-      const children: PmNode[] = []
-      for (let i = firstBlock; i < endBlock; i++) children.push(source.doc.child(i))
-      const doc = source.doc.copy(Fragment.fromArray(children))
-      const mapping = new Mapping()
-      if (sourceTo < source.doc.content.size)
-        mapping.appendMap(new StepMap([sourceTo, source.doc.content.size - sourceTo, 0]))
-      if (sourceFrom > 0) mapping.appendMap(new StepMap([0, sourceFrom, 0]))
+    const sourceFrom = offsets[firstBlock]
+    const sourceTo = offsets[endBlock]
+    const children: PmNode[] = []
+    for (let i = firstBlock; i < endBlock; i++) children.push(source.doc.child(i))
+    const doc = source.doc.copy(Fragment.fromArray(children))
+    const mapping = new Mapping()
+    if (sourceTo < source.doc.content.size)
+      mapping.appendMap(new StepMap([sourceTo, source.doc.content.size - sourceTo, 0]))
+    if (sourceFrom > 0) mapping.appendMap(new StepMap([0, sourceFrom, 0]))
+    return { doc, sourceFrom, sourceTo, mapping }
+  }
+
+  return {
+    /** State-dependent CSS and decoration positions in window coordinates.
+     * Local typography depends only on the immutable children in this range.
+     * Widget factories can read outside the range and are not reusable. */
+    presentation(firstBlock: number, endBlock: number) {
+      const { doc, sourceFrom, sourceTo, mapping } = range(firstBlock, endBlock)
+      let hasWidget = false
+      const facts = (set: DecorationSet | undefined) => {
+        const spans = set?.find()
+        if (!spans?.length) return
+        return spans.map((span) => {
+          if (span.from === span.to) hasWidget = true
+          const local = span as Decoration & {
+            inline: boolean
+            type: { attrs?: Record<string, string> }
+          }
+          return { from: span.from, to: span.to, inline: local.inline, attrs: local.type.attrs }
+        })
+      }
+      const providers = externalPresentation.flatMap(({ project, ...props }) => {
+        const spans = facts(project?.(doc, sourceFrom, sourceTo, mapping))
+        // A provider that has decorations elsewhere does not change this
+        // range's presentation. Only effective props belong to its identity.
+        return props.attributes || props.nodeViews || props.markViews || spans
+          ? [{ ...props, spans }]
+          : []
+      })
+      const rows = facts(projectRows?.(doc, sourceFrom, sourceTo, mapping))
+      return hasWidget ? undefined : { providers, rows }
+    },
+    render(firstBlock: number, endBlock: number): MountedModelWindow {
+      const { doc, sourceFrom, sourceTo, mapping } = range(firstBlock, endBlock)
       for (const prepare of prepareDecorations) prepare(doc, sourceFrom, sourceTo, mapping)
       // Start from the owner revision's row fills, then let the solver replace
       // them in the window's own state without dispatching to the owner.
@@ -138,7 +189,7 @@ export function createModelMeasureWindow(
       view = new EditorView(host, {
         state,
         editable: () => false,
-        attributes: { inert: '', 'aria-hidden': 'true', spellcheck: 'false' },
+        attributes: { inert: '', 'aria-hidden': 'true', spellcheck: 'false', tabindex: '-1' },
         dispatchTransaction(this: EditorView, tr) {
           if (!tr.docChanged && !tr.selectionSet && !tr.storedMarksSet)
             this.updateState(this.state.apply(tr))

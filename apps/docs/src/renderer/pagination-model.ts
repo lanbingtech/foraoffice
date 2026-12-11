@@ -26,6 +26,12 @@ import type { BlockPlan } from './pagination-plan'
 import { blockInlineExtraPx } from './pagination-sections'
 import type { ModelRowFills } from './pagination-model-tables'
 import {
+  canRetainMeasurement,
+  rebaseBlockPaint,
+  type MeasurementRecords,
+  type NativeWindowRecord,
+} from './pagination-measurement-records'
+import {
   retainBlockGeometry,
   type BlockBox,
   type BlockMetaOf,
@@ -42,11 +48,15 @@ const OPENING_BLOCKS = 32
 
 export interface ModelFlowSource {
   doc: PmNode
-  window: ReturnType<typeof createModelMeasureWindow>
+  window: Omit<ReturnType<typeof createModelMeasureWindow>, 'presentation'> &
+    Partial<Pick<ReturnType<typeof createModelMeasureWindow>, 'presentation'>>
+  records?: MeasurementRecords
   signal: AbortSignal
   /** Apply this revision's typography, section width and natural measuring state
    * at 100% scale, and wait for any outstanding layout-affecting resources. */
-  prepare(window: MountedModelWindow, rowFills?: ModelRowFills): Promise<void>
+  prepare: ((window: MountedModelWindow, rowFills?: ModelRowFills) => Promise<void>) & {
+    sectionAt?(pos: number): number | undefined
+  }
   rowFills?: ModelRowFills
   marginTopPx: number
   hasVertical?: boolean
@@ -225,18 +235,26 @@ export async function readNaturalModelWindow(
   first: number,
   extendCoupledRange = false,
   opening = false,
+  resumeAt?: number,
 ) {
   const size = source.doc.childCount
-  let capacity = opening ? OPENING_BLOCKS : MAX_WINDOW_BLOCKS - 2
+  const standardCapacity = opening ? OPENING_BLOCKS : MAX_WINDOW_BLOCKS - 2
+  let capacity = resumeAt === undefined ? standardCapacity : resumeAt - first
+  if (capacity < 1 || capacity > standardCapacity + (first === 0 && !opening ? 1 : 0))
+    capacity = standardCapacity
   while (true) {
     let end = Math.min(size, first + capacity)
-    if (end + 1 === size) end = size
+    if (end + 1 === size && (resumeAt === undefined || capacity === standardCapacity)) end = size
     const window = await mount(source, first, end, opening)
     const mountedFirst = Math.max(0, first - 1)
     const nodes = windowElements(window, mountedFirst)
     const spans = measurementSpans(nodes, mountedFirst + window.view.state.doc.childCount)
     const crossing = spans.find((span) => span.first < end && span.end > end)
     if (crossing) {
+      if (capacity < standardCapacity && resumeAt !== undefined) {
+        capacity = standardCapacity
+        continue
+      }
       if (opening && crossing.first === first && capacity < MAX_WINDOW_BLOCKS - 2) {
         capacity = MAX_WINDOW_BLOCKS - 2
         continue
@@ -265,154 +283,234 @@ export interface PreparedModelWindow {
   mounted: MountedModelWindow
 }
 
+type WindowRead = Awaited<ReturnType<typeof readNaturalModelWindow>>
+
+/** Capture each native window in its own coordinate space. Composition owns
+ * flow offsets and the current PM positions, never the window's DOM. */
+function measureNativeWindow(
+  source: ModelFlowSource,
+  read: WindowRead,
+  first: number,
+  hasPrior: boolean,
+) {
+  const { window, end, mountedFirst, nodes, spans } = read
+  const pm = window.view.dom
+  const naturalLeft = source.paint && naturalLeftOf(window)
+  const origin = pm.getBoundingClientRect().top + source.marginTopPx
+  const measured = measureBlocks(
+    pm,
+    origin,
+    1,
+    (el) => {
+      const entry = nodes.get(el)
+      return entry && source.plans?.get(entry.node)
+    },
+    false,
+    undefined,
+    'window',
+  )
+  const positions: number[] = []
+  window.view.state.doc.forEach((_node, pos) => positions.push(window.sourceFrom + pos))
+  const from = positions[first - mountedFirst]
+  const to = positions[end - mountedFirst] ?? window.sourceTo
+  const edge = new Map<number, number>()
+  const trailingEdge = new Map<number, number>()
+  for (const { pos, visible, rect } of nodes.values()) if (visible) edge.set(pos, rect.top - origin)
+  for (const pos of positions.slice(Math.max(0, end - mountedFirst - 1), end - mountedFirst + 1)) {
+    const top = edge.get(pos)
+    if (top !== undefined) trailingEdge.set(pos, top)
+  }
+
+  const live: BlockBox[] = []
+  let extent = -Infinity
+  let firstIsTable = false
+  for (const block of measured.blocks) {
+    const el = block.el!
+    const entry = nodes.get(el)
+    if (!entry) throw new Error('Measured block has no source position')
+    const { pos, style, index: ordinal } = entry
+    if (pos < from || pos >= to) continue
+    block.marginAfterPx = parseFloat(style.marginBottom) || 0
+    if (source.hasVertical && !block.floated) block.inlineExtraPx = blockInlineExtraPx(el)
+    if (!hasPrior && !live.length) firstIsTable = el.matches('table') || !!el.querySelector('table')
+    else block.marginBeforePx ??= parseFloat(style.marginTop) || 0
+    block.sourcePos = pos
+    const span = spans.find((candidate) => candidate.first <= ordinal && candidate.end > ordinal)
+    if (span) block.measureSpan = span
+    extent = Math.max(extent, block.top + (block.floatShiftPx ?? 0) + block.height)
+    live.push(block)
+  }
+  const floats: MeasuredModelFlow['floats'] = []
+  for (const { el, ...box } of measured.floats) {
+    let owner: HTMLElement | null = el
+    while (owner && !nodes.has(owner)) owner = owner.parentElement
+    const pos = owner && nodes.get(owner)?.pos
+    if (pos != null && pos >= from && pos < to) floats.push({ ...box, sourcePos: pos })
+  }
+  applyBlockMeta(live, source.metaOf, 1)
+  const paint = source.paint && new Map<number, ModelBlockPaint>()
+  const blocks = live.map((block) => {
+    const record = retainBlockGeometry(block)
+    let tableInk: readonly DomLineRect[] | undefined
+    if (
+      record.sourceKind === 'body' &&
+      record.lineSampleKind !== 'atomic' &&
+      !block.el!.querySelector('tr')
+    ) {
+      const { node, pos } = nodes.get(block.el!)!
+      record.paragraphLines = measureParagraphLines(
+        block.el!,
+        1,
+        undefined,
+        node.isTextblock
+          ? (anchor) =>
+              window.view.posAtDOM(anchor.node, anchor.charOffset, -1) + window.sourceFrom - pos
+          : undefined,
+      )
+    }
+    record.height -= record.footnoteExtraPx ?? 0
+    if (
+      record.sourceKind === 'table' &&
+      !record.measureSpan &&
+      !record.floatTable &&
+      block.el!.matches('table')
+    ) {
+      record.tableLines = retainNativeTableLines(
+        record,
+        block.el!,
+        record.height,
+        source.metaOf,
+        paint &&
+          ((ink) => {
+            tableInk = ink
+          }),
+      )
+    }
+    if (paint && naturalLeft !== undefined && !record.measureSpan && !record.floated) {
+      const entry = nodes.get(block.el!)!
+      const facts = captureModelBlockPaint(window, entry.pos, naturalLeft, entry.rect, tableInk)
+      if (facts) paint.set(entry.pos, facts)
+    }
+    return record
+  })
+  const record: NativeWindowRecord = {
+    from,
+    to,
+    originIndex: first,
+    nextIndex: end,
+    mountedCount: positions.length,
+    edge,
+    trailingEdge,
+    blocks,
+    breakIndexes: measured.sectBreaks,
+    extent,
+    firstIsTable,
+    paint,
+  }
+  return {
+    record,
+    floats,
+    independent:
+      !spans.length &&
+      !measured.floats.length &&
+      !!blocks.length &&
+      !blocks.some((b) => b.floated || b.floatTable) &&
+      canRetainMeasurement(pm),
+  }
+}
+
 export async function measureModelFlow(
   source: ModelFlowSource,
   checkpoint?: (
     flow: MeasuredModelFlow,
     sourceTo: number,
-    prepared: PreparedModelWindow,
+    prepared?: PreparedModelWindow,
   ) => Promise<void>,
   { opening = false }: { opening?: boolean } = {},
 ): Promise<MeasuredModelFlow> {
   const blocks: BlockBox[] = []
-  const floats: Array<Omit<FloatBox, 'el'> & { sourcePos: number }> = []
+  const floats: MeasuredModelFlow['floats'] = []
   const sectBreaks = new Set<number>()
   const size = source.doc.childCount
+  const cache = !source.rowFills?.size ? source.records : undefined
+  const positions: number[] = []
+  source.doc.forEach((_node, pos) => positions.push(pos))
   let previousEdge = new Map<number, number>()
   let totalHeight = 0
   let firstIsTable = false
-  // Two regular windows before the first background update, then double the source range.
-  // Thus all cumulative snapshots together copy fewer than twice the document.
   let nextCheckpoint = 2 * (MAX_WINDOW_BLOCKS - 2)
   try {
     for (let first = 0; first < size;) {
+      source.signal.throwIfAborted()
       const firstPaper = !!checkpoint && opening && first === 0 && size > MAX_WINDOW_BLOCKS - 2
-      const { window, end, mountedFirst, nodes, spans } = await readNaturalModelWindow(
-        source,
-        first,
-        false,
-        firstPaper,
-      )
-      const pm = window.view.dom
-      const naturalLeft = source.paint && naturalLeftOf(window)
-      const origin = pm.getBoundingClientRect().top + source.marginTopPx
-      const measured = measureBlocks(
-        pm,
-        origin,
-        1,
-        (el) => {
-          const entry = nodes.get(el)
-          return entry && source.plans?.get(entry.node)
-        },
-        false,
-        undefined,
-        'window',
-      )
-      const positions: number[] = []
-      window.view.state.doc.forEach((_node, pos) => positions.push(window.sourceFrom + pos))
-      const from = positions[first - mountedFirst]
-      const to = positions[end - mountedFirst] ?? window.sourceTo
-      const edge = new Map<number, number>()
+      let record = !firstPaper ? cache?.naturalAt(source, first) : undefined
+      let read: WindowRead | undefined
+      let readFloats: MeasuredModelFlow['floats'] = []
+      if (!record) {
+        let resumeAt: number | undefined
+        if (cache && !firstPaper) {
+          // Keep a valid downstream window aligned to its unchanged children
+          // instead of shifting every boundary after an insertion or deletion.
+          for (
+            let next = first + 1;
+            next <= Math.min(first + MAX_WINDOW_BLOCKS - (first === 0 ? 1 : 2), size - 1);
+            next++
+          ) {
+            if (cache.naturalAt(source, next)) {
+              resumeAt = next
+              break
+            }
+          }
+        }
+        read = await readNaturalModelWindow(source, first, false, firstPaper, resumeAt)
+        const fresh = measureNativeWindow(source, read, first, blocks.length > 0)
+        record = fresh.record
+        readFloats = fresh.floats
+        if (cache && fresh.independent && (first === 0 || blocks.length > 0))
+          cache.rememberNatural(
+            source,
+            read.mountedFirst,
+            read.mountedFirst + record.mountedCount,
+            record,
+          )
+      }
+      const from = read ? record.from : positions[first]
+      const posDelta = from - record.from
+      const end = first + record.nextIndex - record.originIndex
+      const to = record.to + posDelta
       let offset: number | undefined = first === 0 ? 0 : undefined
-      // Stitch via an element measured by both windows. A hidden section mark
-      // has no client rect and cannot serve as a coordinate origin.
-      for (const { pos, visible, rect } of nodes.values()) {
-        if (!visible) continue
-        const top = rect.top - origin
-        edge.set(pos, top)
-        const previous = previousEdge.get(pos)
-        if (previous !== undefined && (offset === undefined || pos === from))
+      // A hidden section mark has no client rect and cannot be a flow origin.
+      for (const [pos, top] of record.edge) {
+        const here = pos + posDelta
+        const previous = previousEdge.get(here)
+        if (previous !== undefined && (offset === undefined || here === from))
           offset = previous - top
       }
       if (offset === undefined)
         throw new Error('No common layout position between measurement windows')
-      previousEdge = new Map()
-      for (const pos of positions.slice(
-        Math.max(0, end - mountedFirst - 1),
-        end - mountedFirst + 1,
-      )) {
-        const value = edge.get(pos)
-        if (value !== undefined) previousEdge.set(pos, value + offset)
-      }
-      for (const index of measured.sectBreaks) sectBreaks.add(index)
-      const live: BlockBox[] = []
-      for (const block of measured.blocks) {
-        const el = block.el!
-        const entry = nodes.get(el)
-        if (!entry) throw new Error('Measured block has no source position')
-        const { pos, style, index: ordinal } = entry
-        if (pos < from || pos >= to) continue
-        block.marginAfterPx = parseFloat(style.marginBottom) || 0
-        if (source.hasVertical && !block.floated) block.inlineExtraPx = blockInlineExtraPx(el)
-        if (!blocks.length && !live.length)
-          firstIsTable = el.matches('table') || !!el.querySelector('table')
-        else block.marginBeforePx ??= parseFloat(style.marginTop) || 0
-        block.sourcePos = pos
-        const span = spans.find(
-          (candidate) => candidate.first <= ordinal && candidate.end > ordinal,
-        )
-        if (span) block.measureSpan = span
-        block.top += offset
-        if (block.floatBottom !== undefined) block.floatBottom += offset
-        totalHeight = Math.max(totalHeight, block.top + (block.floatShiftPx ?? 0) + block.height)
-        live.push(block)
-      }
-      for (const { el, ...box } of measured.floats) {
-        let owner: HTMLElement | null = el
-        while (owner && !nodes.has(owner)) owner = owner.parentElement
-        const pos = owner && nodes.get(owner)?.pos
-        if (pos == null || pos < from || pos >= to) continue
-        floats.push({
-          ...box,
-          sourcePos: pos,
-          top: box.top + (box.pinned ? 0 : offset),
-          anchorTop: box.anchorTop + offset,
+      previousEdge = new Map(
+        [...record.trailingEdge].map(([pos, top]) => [pos + posDelta, top + offset]),
+      )
+      for (const index of record.breakIndexes) sectBreaks.add(index)
+      if (!blocks.length && record.blocks.length) firstIsTable = record.firstIsTable
+      if (record.blocks.length) totalHeight = Math.max(totalHeight, record.extent + offset)
+      for (const b of record.blocks) {
+        blocks.push({
+          ...b,
+          top: b.top + offset,
+          sourcePos: b.sourcePos! + posDelta,
+          ...(b.floatBottom !== undefined && { floatBottom: b.floatBottom + offset }),
         })
       }
-      // Metadata such as edited keep flags and footnote references must be read
-      // while this window still owns the DOM. Natural spacing is folded globally.
-      applyBlockMeta(live, source.metaOf, 1)
-      for (const block of live) {
-        const record = retainBlockGeometry(block)
-        let tableInk: readonly DomLineRect[] | undefined
-        // Protected bodies can contain nested tables and need native row reads.
-        if (
-          record.sourceKind === 'body' &&
-          record.lineSampleKind !== 'atomic' &&
-          !block.el!.querySelector('tr')
-        ) {
-          const { node, pos } = nodes.get(block.el!)!
-          record.paragraphLines = measureParagraphLines(
-            block.el!,
-            1,
-            undefined,
-            node.isTextblock
-              ? (anchor) =>
-                  window.view.posAtDOM(anchor.node, anchor.charOffset, -1) + window.sourceFrom - pos
-              : undefined,
-          )
-        }
-        record.height -= record.footnoteExtraPx ?? 0
-        if (
-          record.sourceKind === 'table' &&
-          !record.measureSpan &&
-          !record.floatTable &&
-          block.el!.matches('table')
-        )
-          record.tableLines = retainNativeTableLines(
-            record,
-            block.el!,
-            record.height,
-            source.metaOf,
-            source.paint && ((ink) => (tableInk = ink)),
-          )
-        if (source.paint && naturalLeft !== undefined && !record.measureSpan && !record.floated) {
-          const entry = nodes.get(block.el!)!
-          const paint = captureModelBlockPaint(window, entry.pos, naturalLeft, entry.rect, tableInk)
-          if (paint) source.paint.set(entry.pos, paint)
-        }
-        blocks.push(record)
-      }
+      for (const f of readFloats)
+        floats.push({
+          ...f,
+          top: f.top + (f.pinned ? 0 : offset),
+          anchorTop: f.anchorTop + offset,
+        })
+      if (source.paint && record.paint)
+        for (const [pos, facts] of record.paint)
+          source.paint.set(pos + posDelta, rebaseBlockPaint(facts, posDelta))
       first = end
       if (checkpoint && (firstPaper || end >= nextCheckpoint) && end < size) {
         if (!firstPaper || end >= nextCheckpoint) nextCheckpoint = end * 2
@@ -426,7 +524,7 @@ export async function measureModelFlow(
             sectBreaks: new Set(sectBreaks),
           },
           to,
-          { first: mountedFirst, mounted: window },
+          read && { first: read.mountedFirst, mounted: read.window },
         )
         source.signal.throwIfAborted()
       }

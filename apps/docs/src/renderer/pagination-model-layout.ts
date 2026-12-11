@@ -120,7 +120,7 @@ export async function paginateModelDocument(
           if (layout)
             await onProgress(
               { ...layout, document: source.doc },
-              prepared.mounted.view.isDestroyed ? undefined : prepared,
+              prepared?.mounted.view.isDestroyed ? undefined : prepared,
             )
         }),
       progress,

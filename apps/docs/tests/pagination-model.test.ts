@@ -1,5 +1,6 @@
 import { Schema } from '@tiptap/pm/model'
 import { EditorState } from '@tiptap/pm/state'
+import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { applyModelRowFills } from '../src/renderer/pagination-model-tables'
 import { createModelMeasureWindow } from '../src/renderer/editor/model-measure-window'
@@ -18,6 +19,7 @@ import {
 } from '../src/renderer/pagination-model-edit'
 import { buildBlockPlan } from '../src/renderer/pagination-plan'
 import { paginateModelDocument } from '../src/renderer/pagination-model-layout'
+import { MeasurementRecords } from '../src/renderer/pagination-measurement-records'
 
 const originalRects = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects')
 beforeEach(() => {
@@ -106,6 +108,83 @@ function setup(
 }
 
 describe('model-backed pagination', () => {
+  it('composes a split and join from preserved downstream windows and matches a fresh flow', async () => {
+    const { source, host, windows } = setup(274)
+    source.prepare.sectionAt = () => 0
+    source.records = new MeasurementRecords()
+    const baseline = await measureModelFlow(source)
+    expect(windows).toHaveLength(5)
+    const transaction = EditorState.create({ doc: source.doc }).tr.split(2)
+    const splitDoc = transaction.doc
+    const forDoc = (doc: typeof splitDoc) => ({
+      ...source,
+      doc,
+      window: createModelMeasureWindow(host, EditorState.create({ doc })),
+    })
+    const split = forDoc(splitDoc)
+    windows.length = 0
+    const composed = await measureModelFlow(split)
+    expect(windows).toEqual([66])
+    expect(composed).toEqual(await measureModelFlow({ ...split, records: undefined }))
+    const joined = forDoc(EditorState.create({ doc: splitDoc }).tr.join(3).doc)
+    expect(joined.doc.eq(source.doc)).toBe(true)
+    windows.length = 0
+    expect(await measureModelFlow(joined)).toEqual(baseline)
+    expect(windows.length).toBeLessThan(5)
+    expect(host.childElementCount).toBe(0)
+  })
+
+  it('distinguishes local decorations from presentation elsewhere', () => {
+    const { source, host } = setup(14)
+    const state = EditorState.create({ doc: source.doc })
+    const window = (decorations: Decoration[]) =>
+      createModelMeasureWindow(host, state, {
+        decorations: () => DecorationSet.create(state.doc, decorations),
+      })
+    const w = window([])
+    const clean = w.presentation(0, 3)
+    const anotherTabStop = createModelMeasureWindow(host, state, { attributes: { tabindex: '0' } })
+    expect(anotherTabStop.presentation(0, 3)).toEqual(clean)
+    expect(anotherTabStop.render(0, 3).view.dom.tabIndex).toBe(-1)
+    anotherTabStop.destroy()
+    expect(
+      window([Decoration.inline(19, 20, { style: 'font-size:28px' })]).presentation(0, 3),
+    ).toEqual(clean)
+    expect(
+      window([Decoration.inline(1, 2, { style: 'font-size:28px' })]).presentation(0, 3),
+    ).not.toEqual(clean)
+    expect(
+      window([Decoration.widget(1, () => document.createElement('span'))]).presentation(0, 3),
+    ).toBeUndefined()
+  })
+
+  it('retains independent completed windows when a revision is interrupted', async () => {
+    const { source, host, windows, controller } = setup(274)
+    source.prepare.sectionAt = () => 0
+    let fontEpoch: number | undefined = 1
+    source.records = new MeasurementRecords(() => fontEpoch)
+    await expect(measureModelFlow(source, async () => controller.abort())).rejects.toMatchObject({
+      name: 'AbortError',
+    })
+    expect(windows).toHaveLength(2)
+    windows.length = 0
+    const revised = {
+      ...source,
+      signal: new AbortController().signal,
+      window: createModelMeasureWindow(host, EditorState.create({ doc: source.doc })),
+    }
+    const after = await measureModelFlow(revised)
+    expect(windows).toHaveLength(3)
+    fontEpoch = 2
+    windows.length = 0
+    expect(await measureModelFlow(revised)).toEqual(after)
+    expect(windows).toHaveLength(5)
+    source.prepare.sectionAt = () => 1
+    windows.length = 0
+    expect(await measureModelFlow(revised)).toEqual(after)
+    expect(windows).toHaveLength(5)
+  })
+
   it('publishes growing measured prefixes without remounting or mutating earlier windows', async () => {
     const { source, windows } = setup(274)
     const settings = {

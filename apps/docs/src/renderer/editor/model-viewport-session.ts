@@ -17,6 +17,7 @@ import {
 import type { ModelFlowSource, PreparedModelWindow } from '../pagination-model'
 import { mapPlanElements, type PlanOf } from '../pagination-plan'
 import type { ModelRowFills } from '../pagination-model-tables'
+import { MeasurementRecords } from '../pagination-measurement-records'
 import {
   paginateModelDocument,
   sameModelPageSettings,
@@ -282,6 +283,15 @@ export function startModelViewport(options: ModelViewportOptions) {
         dpr: number
         width: number
         height: number
+      }
+    | undefined
+  let measurementCache:
+    | {
+        settings: ModelPageSettings
+        dpr: number
+        width: number
+        height: number
+        records: MeasurementRecords
       }
     | undefined
   const fonts = host.ownerDocument.fonts
@@ -940,6 +950,29 @@ export function startModelViewport(options: ModelViewportOptions) {
       try {
         const width = scroller.clientWidth
         const height = scroller.clientHeight
+        const dpr = win.devicePixelRatio
+        const measurementEpoch = () =>
+          fonts.status === 'loaded' &&
+          win.devicePixelRatio === dpr &&
+          scroller.clientWidth === width &&
+          scroller.clientHeight === height
+            ? fontEpoch
+            : undefined
+        if (
+          !measurementCache ||
+          measurementCache.settings !== settings ||
+          measurementCache.dpr !== dpr ||
+          measurementCache.width !== width ||
+          measurementCache.height !== height
+        )
+          measurementCache = {
+            settings,
+            dpr,
+            width,
+            height,
+            records: new MeasurementRecords(measurementEpoch),
+          }
+        source.records = measurementCache.records
         const compatibleEnvironment =
           previousLocal &&
           previousLocal.layout.document === seed?.document &&
@@ -1036,6 +1069,7 @@ export function startModelViewport(options: ModelViewportOptions) {
     foreground = remote ? undefined : measurementHost(host, scroller)
     seed = undefined
     previousLocal = undefined
+    measurementCache = undefined
     controller = undefined
     revision = -1
     refresh()

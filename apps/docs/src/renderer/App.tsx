@@ -4441,6 +4441,11 @@ export function App({
     },
     [modelOwner],
   )
+  const modelPresentation = useMemo(() => {
+    if (!editor) return
+    const { nodeViews, markViews } = editor.extensionManager
+    return { nodeViews, markViews }
+  }, [editor])
   useLayoutEffect(() => {
     const host = modelHost.current
     const scroller = scrollContainerRef.current
@@ -4492,11 +4497,7 @@ export function App({
           purpose === 'html-typography' || (purpose === 'output' && !modelOwner)
             ? withoutScreenTypography(state)
             : state,
-          {
-            attributes,
-            nodeViews: sourceEditor.extensionManager.nodeViews,
-            markViews: sourceEditor.extensionManager.markViews,
-          },
+          { attributes, ...modelPresentation },
         )
         const prepare = createModelMeasurePreparation({
           source: state,
@@ -4680,6 +4681,7 @@ export function App({
     scroller.addEventListener('scroll', locate, { passive: true })
     return () => scroller.removeEventListener('scroll', locate)
   }, [
+    modelPresentation,
     modelOwner,
     editor,
     showNativeBody,

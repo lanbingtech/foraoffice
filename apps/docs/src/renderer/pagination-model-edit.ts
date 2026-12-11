@@ -1,6 +1,8 @@
 import type { Node as PmNode } from '@tiptap/pm/model'
 import { measureModelFlow, type ModelFlowSource } from './pagination-model'
 import type { BlockBox } from './pagination-types'
+import { sameLayoutValue } from './pagination-value'
+export { sameLayoutValue } from './pagination-value'
 
 type Geometry = Awaited<ReturnType<typeof measureModelFlow>>
 
@@ -11,26 +13,6 @@ export interface ModelLayoutSeed {
   flow: Geometry
   /** All row fills were measured on independent tables with translated neighbors. */
   independentTableFills?: true
-}
-
-/** Pagination inputs contain scalar values, arrays and plain records. */
-export function sameLayoutValue(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true
-  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
-  } else if (
-    Object.prototype.toString.call(a) !== '[object Object]' ||
-    Object.prototype.toString.call(b) !== '[object Object]'
-  )
-    return false
-  const left = a as Record<string, unknown>,
-    right = b as Record<string, unknown>
-  const keys = Object.keys(left)
-  return (
-    keys.length === Object.keys(right).length &&
-    keys.every((key) => Object.hasOwn(right, key) && sameLayoutValue(left[key], right[key]))
-  )
 }
 
 export type LocalFlowInputs = Pick<
@@ -167,6 +149,7 @@ export async function remeasureModelEdit(source: ModelFlowSource, seed: ModelLay
   const sample = await measureModelFlow({
     ...source,
     doc: doc.cut(from, to),
+    records: undefined,
     window: {
       render: (a, b) => source.window.render(first + a, first + b),
       destroy: () => source.window.destroy(),

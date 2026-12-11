@@ -6,6 +6,7 @@ import { createModelMeasureWindow } from '../src/renderer/editor/model-measure-w
 import { rowFillPlugin, setRowFills } from '../src/renderer/editor/pagination-gaps'
 import type { PageCut } from '../src/renderer/pagination-cuts'
 import type { ModelFlowSource } from '../src/renderer/pagination-model'
+import { MeasurementRecords } from '../src/renderer/pagination-measurement-records'
 import {
   applyModelRowFills,
   changedRowFillTables,
@@ -173,6 +174,81 @@ it('remeasures a filled table once, shifts later geometry, and releases the view
   }
   expect(await remeasureModelRowFillTables(source, nonlocal, [pos])).toBeNull()
   expect(mounts).toBe(2)
+})
+
+it('reuses the exact filled table window after its PM position changes', async () => {
+  const { doc, p, table } = tableDoc()
+  const host = document.createElement('div')
+  const records = new MeasurementRecords()
+  let mounts = 0
+  const fills = [{ row: 1, targetPx: 22, extraPx: 10 }]
+  const make = (document: typeof doc, pos: number, top: number, addedPrefix: boolean) => {
+    const source: ModelFlowSource = {
+      doc: document,
+      signal: new AbortController().signal,
+      marginTopPx: 0,
+      records,
+      window: createModelMeasureWindow(host, EditorState.create({ doc: document })),
+      rowFills: new Map([[pos, fills]]),
+      prepare: Object.assign(
+        async (...[window, rowFills]: Parameters<ModelFlowSource['prepare']>) => {
+          mounts++
+          applyModelRowFills(window, rowFills!)
+          const el = window.view.nodeDOM(pos - window.sourceFrom) as HTMLTableElement
+          el.getBoundingClientRect = () =>
+            new DOMRect(0, 10, 250, 10 + parseFloat(el.rows[1].style.height))
+        },
+        { sectionAt: () => 0 },
+      ),
+    }
+    const blocks = [
+      ...(addedPrefix
+        ? [{ sourcePos: 0, sourceKind: 'body' as const, top: 0, height: 10, domHeight: 10 }]
+        : []),
+      {
+        sourcePos: pos - p.nodeSize,
+        sourceKind: 'body' as const,
+        top: top - 10,
+        height: 10,
+        domHeight: 10,
+      },
+      { sourcePos: pos, sourceKind: 'table' as const, top, height: 20, domHeight: 20 },
+      {
+        sourcePos: pos + table.nodeSize,
+        sourceKind: 'table' as const,
+        top: top + 20,
+        height: 20,
+        domHeight: 20,
+      },
+    ]
+    return {
+      source,
+      geometry: { blocks, totalHeight: top + 40, floats: [], sectBreaks: new Set<number>() },
+    }
+  }
+  const cold = make(doc, p.nodeSize, 10, false)
+  expect(
+    await remeasureModelRowFillTables(cold.source, cold.geometry, [p.nodeSize], new Map()),
+  ).not.toBeNull()
+  const prefixed = doc.copy(doc.content.cut(0, p.nodeSize).append(doc.content))
+  const pos = p.nodeSize * 2
+  const after = make(prefixed, pos, 20, true)
+  const warm = await remeasureModelRowFillTables(after.source, after.geometry, [pos], new Map())
+  expect(mounts).toBe(1)
+  expect(warm).toEqual(
+    await remeasureModelRowFillTables(
+      { ...after.source, records: undefined },
+      after.geometry,
+      [pos],
+      new Map(),
+    ),
+  )
+  const changeFill = {
+    ...after.source,
+    rowFills: new Map([[pos, [{ ...fills[0], targetPx: 24 }]]]),
+  }
+  await remeasureModelRowFillTables(changeFill, after.geometry, [pos], new Map())
+  expect(mounts).toBe(3)
 })
 
 it('accepts full-DOM pixel noise only with identical source rows and physical page cuts', () => {
