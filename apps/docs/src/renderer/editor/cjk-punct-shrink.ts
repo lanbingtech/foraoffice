@@ -1,9 +1,15 @@
+import { observeTypographyWidth } from './typography-width'
 import { Extension } from '@tiptap/core'
 import { isEastAsianChar, isEastAsianLangTag, isHangulChar } from '@genoffice/docx-engine'
 import { Plugin, PluginKey, type EditorState } from '@tiptap/pm/state'
 import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
-import { SettledParagraphCache, noteFloatTransaction } from './settled-measure'
+import {
+  SettledParagraphCache,
+  independentParagraphEdit,
+  noteFloatTransaction,
+} from './settled-measure'
+import { recordInlineEdit, appliedInlineEditIndex } from './pagination-fast-path'
 import { sameLine } from './justify-shrink'
 import { rangeSlot } from '../dom-range'
 import { PHASED_CONTENT_SETTLED_EVENT, isPhasedContentPending } from '../phased-content'
@@ -361,11 +367,15 @@ const charRange = rangeSlot()
 
 const candidateCache = new WeakMap<ProseMirrorNode, boolean>()
 /** CJK paragraph with something to compress, within the per-char measurement budget */
-function isCandidate(node: ProseMirrorNode): boolean {
+export function isCjkShrinkCandidate(node: ProseMirrorNode): boolean {
   let is = candidateCache.get(node)
   if (is === undefined) {
     const text = node.textContent
-    is = text.length <= PARA_CHAR_BUDGET && textHasCjkNoHangul(text)
+    // Inline atoms break the character model; hard breaks preserve its positions.
+    is =
+      text.length <= PARA_CHAR_BUDGET &&
+      textHasCjkNoHangul(text) &&
+      node.content.content.every((child) => child.isText || child.type.name === 'hardBreak')
     if (is) {
       is = false
       for (const ch of text) {
@@ -404,14 +414,15 @@ function charAdvancePx(font: string, ch: string): number {
 }
 
 class CjkPunctShrinkView {
+  private completeMeasurement = false
+  private localScope?: ReturnType<typeof independentParagraphEdit>
   private lastSig = ''
   private results = new SettledParagraphCache<MeasuredShrink[]>(shiftShrinks, (r) => r.length === 0)
   private seenSigs = new Set<string>()
   private frozen = false
   private retryRaf = 0
   private retries = 0
-  private resizeObserver?: ResizeObserver
-  private lastDomWidth = -1
+  private stopObservingWidth: () => void
   private onFontsLoaded = () => {
     // canvas advances measured before a @font-face finished loading are stale
     advanceCache.clear()
@@ -432,25 +443,21 @@ class CjkPunctShrinkView {
     private view: EditorView,
     private storage: CjkPunctShrinkStorage,
   ) {
-    this.measure()
+    this.stopObservingWidth = observeTypographyWidth(
+      view.dom,
+      () => this.measure(),
+      () => this.invalidate(),
+    )
     document.fonts?.addEventListener('loadingdone', this.onFontsLoaded)
     document.addEventListener(DOC_CSS_COMMITTED_EVENT, this.onDocCss)
     document.addEventListener(WRAP_WIDTHS_COMMITTED_EVENT, this.onDocCss)
     document.addEventListener(PHASED_CONTENT_SETTLED_EVENT, this.onPhasedSettled)
-    if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => {
-        const w = this.view.dom.offsetWidth
-        if (w === this.lastDomWidth) return
-        this.lastDomWidth = w
-        this.invalidate()
-        this.measure()
-      })
-      this.resizeObserver.observe(view.dom)
-    }
   }
 
   /** layout input changed (resize, fonts, stylesheet): every paragraph re-measures */
   private invalidate() {
+    this.completeMeasurement = false
+    this.localScope = undefined
     this.results.clear()
     this.restartConvergence()
   }
@@ -465,6 +472,19 @@ class CjkPunctShrinkView {
     if (view.state.doc !== prevState.doc) {
       // untouched paragraphs keep their settled results (keyed on node identity)
       this.restartConvergence()
+      const index = appliedInlineEditIndex(prevState, view.state)
+      this.localScope =
+        this.completeMeasurement && !this.retryRaf && index !== null
+          ? independentParagraphEdit(view, index)
+          : undefined
+      if (this.localScope && index !== null) this.results.forget(prevState.doc.child(index))
+      this.completeMeasurement = false
+      try {
+        this.measure()
+      } finally {
+        this.localScope = undefined
+      }
+      return
     } else if (
       cjkPunctShrinkPluginKey.getState(view.state) === cjkPunctShrinkPluginKey.getState(prevState)
     ) {
@@ -478,7 +498,7 @@ class CjkPunctShrinkView {
     document.removeEventListener(DOC_CSS_COMMITTED_EVENT, this.onDocCss)
     document.removeEventListener(WRAP_WIDTHS_COMMITTED_EVENT, this.onDocCss)
     document.removeEventListener(PHASED_CONTENT_SETTLED_EVENT, this.onPhasedSettled)
-    this.resizeObserver?.disconnect()
+    this.stopObservingWidth()
     if (this.retryRaf) cancelAnimationFrame(this.retryRaf)
   }
 
@@ -499,9 +519,9 @@ class CjkPunctShrinkView {
     const { view } = this
     // a streamed tail is still landing: measured once, when it has (settled event)
     if (isPhasedContentPending()) return
-    // PDF export parks the editor subtree (.app.pv-exporting); any layout
+    // PDF export parks the editor subtree (.app[data-pv-exporting]); any layout
     // read here would force the parked document to re-lay out per print chunk
-    if (view.dom.closest('.app.pv-exporting')) {
+    if (view.dom.closest('.app[data-pv-exporting]')) {
       this.retries = 0
       this.scheduleRetry()
       return
@@ -510,7 +530,9 @@ class CjkPunctShrinkView {
     if (!this.storage.enabled && !this.storage.hangPunct) {
       if (old && old !== DecorationSet.empty)
         view.dispatch(
-          view.state.tr.setMeta(cjkPunctShrinkPluginKey, []).setMeta('addToHistory', false),
+          view.state.tr
+            .setMeta(cjkPunctShrinkPluginKey, DecorationSet.empty)
+            .setMeta('addToHistory', false),
         )
       return
     }
@@ -520,30 +542,38 @@ class CjkPunctShrinkView {
     }
 
     const paras: Array<{ node: ProseMirrorNode; pos: number }> = []
-    view.state.doc.descendants((node, pos) => {
+    const scope = this.localScope
+    const addCandidate = (node: ProseMirrorNode, pos: number) => {
       if (!node.isTextblock) return true
       // justification usually comes from the paragraph style, not a direct
       // attr: filter on the rendered alignment in measureParagraph instead
-      if (isCandidate(node)) paras.push({ node, pos })
+      if (isCjkShrinkCandidate(node)) paras.push({ node, pos })
       return false
-    })
+    }
+    if (scope) addCandidate(scope.node, scope.from)
+    else view.state.doc.descendants(addCandidate)
 
     const shrinks: MeasuredShrink[] = []
     let measurable = paras.length === 0
-    this.results.beginPass(view)
-    const topLevel = SettledParagraphCache.topLevelDom(view)
+    if (!scope) this.results.beginPass(view)
+    const topLevel = scope ? undefined : SettledParagraphCache.topLevelDom(view)
+    let complete = true
     for (const para of paras) {
       const measured = this.results.measure(
         view,
         para.node,
         para.pos,
         (el) => this.measureParagraph(para.node, para.pos, el),
-        topLevel.get(para.node),
+        scope?.element ?? topLevel?.get(para.node),
       )
-      if (!measured) continue
+      if (!measured) {
+        complete = false
+        continue
+      }
       measurable = true
       shrinks.push(...measured)
     }
+    this.completeMeasurement = complete
     if (!measurable) {
       this.scheduleRetry()
       return
@@ -571,7 +601,14 @@ class CjkPunctShrinkView {
       ),
     )
     view.dispatch(
-      view.state.tr.setMeta(cjkPunctShrinkPluginKey, decos).setMeta('addToHistory', false),
+      view.state.tr
+        .setMeta(
+          cjkPunctShrinkPluginKey,
+          scope && old
+            ? old.remove(old.find(scope.from + 1, scope.to - 1)).add(view.state.doc, decos)
+            : DecorationSet.create(view.state.doc, decos),
+        )
+        .setMeta('addToHistory', false),
     )
   }
 
@@ -879,11 +916,11 @@ export const CjkPunctShrinkExtension = Extension.create({
         key: cjkPunctShrinkPluginKey,
         state: {
           init: () => DecorationSet.empty,
-          apply(tr, old) {
+          apply(tr, old, before, after) {
+            recordInlineEdit(tr, before, after)
             noteFloatTransaction(tr)
-            const meta = tr.getMeta(cjkPunctShrinkPluginKey) as Decoration[] | undefined
-            if (meta)
-              return meta.length > 0 ? DecorationSet.create(tr.doc, meta) : DecorationSet.empty
+            const meta = tr.getMeta(cjkPunctShrinkPluginKey) as DecorationSet | undefined
+            if (meta) return meta
             return old.map(tr.mapping, tr.doc)
           },
         },

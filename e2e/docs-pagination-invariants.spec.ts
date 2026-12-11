@@ -306,8 +306,8 @@ test.describe('pagination invariants (rendered)', () => {
         if (d.name === 'geo-float-table-split-boxes') {
           const own = await page.evaluate(() => {
             const pm = document.querySelector<HTMLElement>('.doc-page')!
-            const zoom =
-              parseFloat(getComputedStyle(pm.closest<HTMLElement>('.doc-zoom')!).zoom || '1') || 1
+            const paint = getComputedStyle(pm.closest<HTMLElement>('.doc-zoom')!)
+            const zoom = parseFloat(paint.scale) || parseFloat(paint.zoom) || 1
             const turns = [...document.querySelectorAll<HTMLElement>('.doc-page .page-gap')]
               .filter((g) => !g.classList.contains('page-gap-carry'))
               .map((g) => ({

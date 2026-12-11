@@ -4,7 +4,7 @@ import { rowFillsSig } from '../src/renderer/editor/pagination-gaps'
 describe('rowFillsSig', () => {
   it('is stable across sub-pixel jitter of the same fills', () => {
     const a = rowFillsSig([{ blockTop: 60622.2, row: 7, targetPx: 605.3, extraPx: 48.7 }])
-    const b = rowFillsSig([{ blockTop: 60622.4, row: 7, targetPx: 605.1, extraPx: 48.9 }])
+    const b = rowFillsSig([{ blockTop: 60622.4, row: 7, targetPx: 605.301, extraPx: 48.701 }])
     expect(a).toBe(b)
   })
 

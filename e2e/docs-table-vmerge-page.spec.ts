@@ -15,7 +15,7 @@
  * This drives the real editor with the issue's shape \u2014 rowspan-7 groups,
  * ordered-list description cells \u2014 and asserts what a reader would check:
  * every row stays at its content height, no page-tall row appears, and no
- * full-height gap band is inserted inside a merged table's cells.
+ * in-flow gap band is inserted inside a merged table's cells.
  */
 import { test, expect, type Page } from '@playwright/test'
 import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
@@ -195,20 +195,26 @@ test.describe('a vertically merged table crossing pages', () => {
       expect(pages).toBeGreaterThan(2)
       expect(pages).toBeLessThan(15)
 
-      // no full-height gap band inside any cell of a merged table: the bug
-      // anchored 220px bands between the spans of a list item
-      const bandsInMergedCells = await page.evaluate(() => {
-        let count = 0
-        for (const table of Array.from(document.querySelectorAll('.doc-table'))) {
-          const merged = Array.from(table.querySelectorAll('td')).some(
-            (td) => Number((td as HTMLTableCellElement).getAttribute('rowspan') || 1) > 1,
-          )
-          if (!merged) continue
-          count += table.querySelectorAll('td .page-gap:not(.page-gap-cut)').length
+      // Hiding the page bands inside merged cells must not change any real row height.
+      const largestHeightChange = await page.evaluate(() => {
+        const tables = Array.from(document.querySelectorAll<HTMLTableElement>('.doc-table')).filter(
+          (table) => Array.from(table.querySelectorAll('td')).some((cell) => cell.rowSpan > 1),
+        )
+        if (!tables.length) throw new Error('No vertically merged table rendered')
+        const rows = tables.flatMap((table) => Array.from(table.rows))
+        const heights = () => rows.map((row) => row.getBoundingClientRect().height)
+        const before = heights()
+        const hide = document.createElement('style')
+        hide.textContent =
+          '.doc-table:has(td[rowspan]:not([rowspan="1"])) td .page-gap { display: none !important }'
+        document.head.append(hide)
+        try {
+          return Math.max(0, ...heights().map((height, i) => Math.abs(height - before[i])))
+        } finally {
+          hide.remove()
         }
-        return count
       })
-      expect(bandsInMergedCells).toBe(0)
+      expect(largestHeightChange).toBeLessThan(1)
     } finally {
       await closeAndSaveVideo(app, 'docs-table-vmerge-page')
     }

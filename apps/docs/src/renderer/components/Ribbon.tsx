@@ -355,7 +355,7 @@ interface RibbonProps {
   zoteroNoteFields?: boolean
   onAddSource: (source: SourceInfo) => void
   /** TOC page-number backfill: docHeadings in document order → real page numbers (null when not computable) */
-  headingPages?: () => number[] | null
+  headingPages?: () => Array<number | undefined> | null
   zoom: number
   onZoom: (zoom: number) => void
   /** compute zoom from the current window size (Word: page width / whole page) */

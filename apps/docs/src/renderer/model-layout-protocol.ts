@@ -1,0 +1,92 @@
+import type { SectionSettings } from '@genoffice/docx-engine'
+import type { PmNode } from './editor/convert'
+import type { DocumentKeyboardBoundaries } from './editor/document-keyboard-boundary'
+import type { ModelViewportBody } from './editor/model-viewport-layout'
+import type { ModelLayoutEnvironment } from './model-layout-environment'
+import type { ModelPageSettings, paginateModelDocument } from './pagination-model-layout'
+import type { BlockPlan } from './pagination-plan'
+import type { BlockMeta } from './pagination-types'
+
+export interface LayoutAncestor {
+  tag: string
+  className: string
+  style: string
+  dir?: string
+  lang?: string
+  theme?: string
+  data?: Record<string, string>
+  id?: string
+}
+export interface LayoutAppearance {
+  html: LayoutAncestor
+  body: LayoutAncestor
+  ancestors: LayoutAncestor[]
+  css: string[]
+  pageAttributes: Record<string, string>
+}
+export type WirePageSettings = Omit<ModelPageSettings, 'cuts'> & {
+  evenOddHf?: boolean
+  titlePg: (boolean | undefined)[]
+  pageNumberFormats: (string | undefined)[]
+}
+export interface LayoutInputBlock {
+  node: PmNode
+  plan?: Omit<BlockPlan, 'node' | 'pos'>
+  meta?: BlockMeta
+}
+export type LayoutRequest =
+  | {
+      type: 'init'
+      environment: ModelLayoutEnvironment
+      appearance: LayoutAppearance
+      fallback: SectionSettings
+      mirrorMargins: boolean
+    }
+  | {
+      type: 'begin'
+      revision: number
+      from: number
+      remove: number
+      settings: WirePageSettings
+      marginTopPx: number
+      hasVertical: boolean
+      prefix: boolean
+    }
+  | { type: 'append'; revision: number; blocks: LayoutInputBlock[] }
+  | {
+      type: 'solve'
+      revision: number
+      following?: { index: number; plan: NonNullable<LayoutInputBlock['plan']> }
+    }
+  | { type: 'cancel'; revision: number }
+  | { type: 'page'; revision: number; publication: number; request: number; index: number }
+  | {
+      type: 'locate'
+      revision: number
+      publication: number
+      request: number
+      position: number
+      active?: number
+    }
+  | { type: 'close' }
+export type WireLayout = Omit<Awaited<ReturnType<typeof paginateModelDocument>>, 'document'> & {
+  keyboardBoundaries?: DocumentKeyboardBoundaries
+}
+export type LayoutResponse =
+  | { type: 'ready' }
+  | { type: 'layout'; revision: number; publication: number; partial: boolean; layout: WireLayout }
+  | {
+      type: 'page'
+      revision: number
+      publication: number
+      request: number
+      body: ModelViewportBody | { unavailable: string }
+    }
+  | {
+      type: 'locate'
+      revision: number
+      publication: number
+      request: number
+      target?: { index: number; y: number }
+    }
+  | { type: 'error'; revision?: number; request?: number; message: string; aborted?: boolean }

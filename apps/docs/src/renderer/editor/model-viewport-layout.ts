@@ -1,0 +1,551 @@
+import type { SectionSettings } from '@genoffice/docx-engine'
+import { pageMargins } from '../page-margins'
+import type { PageLead } from '../pagination-cuts'
+import { outerTableRows, rowSplitRulePage, rowSplitRuleStyle } from '../pagination-lines'
+import type { ModelFlowSource, PreparedModelWindow } from '../pagination-model'
+import type { ModelPageSettings, paginateModelDocument } from '../pagination-model-layout'
+import type { BlockBox } from '../pagination-types'
+import { isSkippedProtected } from '../pagination-plan'
+import {
+  effectiveBottomPx,
+  effectiveTopPx,
+  pageLeftPx,
+  paperWidthPx,
+  sectionPageBox,
+  sectionVertical,
+} from '../pagination-sections'
+import {
+  bodyWindowHeight,
+  pinnedFloatPage,
+  seamDecision,
+  seamWindow,
+  sliceStartsVisiblePage,
+  tableRowTops,
+} from '../pagination-slices'
+import type { MountedModelWindow } from './model-measure-window'
+import { locatePageLead } from './page-lead-anchor'
+import {
+  mappedRow,
+  naturalLeftOf,
+  paintSpans,
+  tocLeadersOf,
+  type CellChildren,
+  type ModelBlockPaint,
+  type SourceRange,
+  type Span,
+} from './model-paint-facts'
+import { GAP_BAND } from './pagination-gaps'
+
+type Publication = Awaited<ReturnType<typeof paginateModelDocument>>
+interface Box {
+  left: number
+  top: number
+  width: number
+  height: number
+}
+
+/** A front/behind picture whose anchor paragraph occupies its own page paints
+ * on that sheet even when its rectangle extends past the short body window. */
+function isStandalonePicture(
+  layout: Publication,
+  pageIndex: number,
+  f: Publication['floats'][number],
+) {
+  if (f.pinned || f.pageRelV) return false
+  const cut = layout.cuts[pageIndex]
+  const next = layout.cuts[pageIndex + 1]
+  const block = layout.blocks[cut.lead.block]
+  if (
+    cut.lead.kind !== 'block' ||
+    block?.sourcePos !== f.sourcePos ||
+    cut.regions ||
+    cut.repeatHeader
+  )
+    return false
+  if (
+    next
+      ? next.lead.kind !== 'block' || next.lead.block !== cut.lead.block + 1
+      : cut.lead.block + 1 !== layout.blocks.length
+  )
+    return false
+  const node = layout.document.nodeAt(f.sourcePos)
+  return (
+    node?.type.name === 'docProtected' &&
+    node.attrs.blockType === 'image' &&
+    (node.attrs.imageWrap === 'front' || node.attrs.imageWrap === 'behind')
+  )
+}
+
+export interface ModelViewportPage extends Box {
+  cutIndex: number
+  section: SectionSettings
+}
+
+/** Frames are in unscaled Docs canvas pixels, with paper centered on the widest section. */
+export function modelViewportPages(
+  layout: Publication,
+  settings: ModelPageSettings,
+  fallback: SectionSettings,
+): ModelViewportPage[] {
+  const width = paperWidthPx(settings.sections, fallback)
+  const pages: ModelViewportPage[] = []
+  let top = 0
+  layout.cuts.forEach((cut, cutIndex) => {
+    if (!sliceStartsVisiblePage(cut, layout.cuts[cutIndex - 1])) return
+    const section = settings.sections[cut.section]?.settings ?? fallback
+    const box = sectionPageBox(section)
+    pages.push({
+      cutIndex,
+      section,
+      left: pageLeftPx(section, width),
+      top,
+      width: box.width,
+      height: box.height,
+    })
+    top += box.height + GAP_BAND
+  })
+  return pages
+}
+
+interface Placement {
+  from: number
+  to: number
+  box: Box
+  hidden?: boolean
+  tocLeaders?: (number | null)[]
+}
+export interface ModelViewportBody {
+  clip: Box
+  content: { canvas: Box; blocks: Placement[]; decorations: Span[] }
+  /** A clipped presentation of the source header; this copy is not an editing target. */
+  repeatedHeader?: {
+    clip: Box
+    content: ModelViewportBody['content']
+    /** Page-specific body fragments do not change the source header's DOM. */
+    copyFromBody?: true
+  }
+}
+
+/** Resolve the preview's per-page cell-child rules to exact PM nodes in
+ * the owning native table. Anonymous DOM in a custom NodeView has no such
+ * position; the caller must retain its existing presentation. */
+function tableSpans(
+  layout: Publication,
+  page: number,
+  block: BlockBox,
+  getRow: (index: number) => CellChildren | undefined,
+): Span[] | string {
+  const styles = new Map<number, { to: number; css: string[] }>()
+  const add = (child: SourceRange | undefined, style: string) => {
+    if (!child) return false
+    const existing = styles.get(child.from)
+    if (existing) existing.css.push(style)
+    else styles.set(child.from, { to: child.to, css: [style] })
+    return true
+  }
+  for (const split of layout.out.rowSplits ?? []) {
+    if (Math.abs(split.blockTop - block.top) >= 0.5) continue
+    for (const rule of split.rules) {
+      if (rowSplitRulePage(layout.slices, rule.from) !== page) continue
+      const children = getRow(split.row)?.[rule.cell]
+      // The preview hides all siblings after a clipped child. At the final
+      // child that selector legitimately matches an empty range.
+      if (children && rule.tail && rule.child === children.length) continue
+      if (!children?.[rule.child]) return 'Split row has no matching cell child'
+      for (let i = rule.child; i < (rule.tail ? children.length : rule.child + 1); i++)
+        if (!add(children[i], rowSplitRuleStyle(rule)))
+          return 'Cell fragment belongs to a DOM-only child'
+    }
+  }
+  // Preview keeps the collapsed border at the next row seam while hiding
+  // the new row's ink from the page above it.
+  const cut = layout.cuts[page]
+  if (
+    layout.cuts[page + 1] &&
+    cut.end > block.top + 0.5 &&
+    cut.end < block.top + block.height - 0.5
+  ) {
+    const boundary = seamDecision(tableRowTops(block), cut.end)
+    if (boundary && boundary.row > 0)
+      for (const cell of getRow(boundary.row) ?? [])
+        for (const child of cell)
+          if (!add(child, 'visibility:hidden')) return 'Cell fragment belongs to a DOM-only child'
+  }
+  const spans: Span[] = []
+  for (const [from, { to, css }] of styles)
+    spans.push({ from, to, through: to, inline: false, attrs: { style: css.join(';') } })
+  return spans
+}
+
+/** At most one prepared native window for successive cuts through a table.
+ * Neither the document nor a different layout publication may share it. */
+export interface ModelViewportReadCache {
+  window?: {
+    layout: Publication
+    first: number
+    end: number
+    mounted: MountedModelWindow
+  }
+}
+
+/** Read one clipped foreground body from the prepared source revision. Full
+ * source paragraphs are laid out at their measured width; clipping a page
+ * through a line leaves its marks, inline atoms and surrounding context intact. */
+export function readModelViewportPage(
+  source: ModelFlowSource,
+  layout: Publication,
+  page: ModelViewportPage,
+  mirrorMargins: boolean,
+  cache?: ModelViewportReadCache,
+  useRetained = true,
+): Promise<ModelViewportBody | { unavailable: string }> {
+  const held = cache?.window
+  const body = readViewportPageWindow(
+    source,
+    layout,
+    page,
+    mirrorMargins,
+    cache,
+    undefined,
+    useRetained,
+  )
+  if (!cache || held?.layout !== layout) return body
+  return body.then((result) => {
+    if (!('unavailable' in result)) return result
+    // Neighbor-sensitive browser layout can make a wider retained window
+    // unusable. Retry the original, exact range before marking a page so.
+    cache.window = undefined
+    source.window.destroy()
+    return readViewportPageWindow(
+      source,
+      layout,
+      page,
+      mirrorMargins,
+      cache,
+      undefined,
+      useRetained,
+    )
+  })
+}
+
+/** Project a closed page while the solver still owns its natural measurement.
+ * No read here may remount or destroy the borrowed view. */
+export function readPreparedModelViewportPage(
+  source: ModelFlowSource,
+  layout: Publication,
+  page: ModelViewportPage,
+  mirrorMargins: boolean,
+  prepared: PreparedModelWindow,
+) {
+  return readViewportPageWindow(source, layout, page, mirrorMargins, undefined, prepared)
+}
+
+async function readViewportPageWindow(
+  source: ModelFlowSource,
+  layout: Publication,
+  page: ModelViewportPage,
+  mirrorMargins: boolean,
+  cache?: ModelViewportReadCache,
+  prepared?: PreparedModelWindow,
+  useRetained = true,
+): Promise<ModelViewportBody | { unavailable: string }> {
+  source.signal.throwIfAborted()
+  if (source.doc !== layout.document)
+    return { unavailable: 'Layout belongs to another document revision' }
+  const cut = layout.cuts[page.cutIndex]
+  const next = layout.cuts[page.cutIndex + 1]
+  if (!cut || cut.blank || cut.lead.kind === 'tail')
+    return { unavailable: 'Page contains no editable body lead' }
+  if (cut.regions || sectionVertical(page.section))
+    return { unavailable: 'Page needs column-region or vertical placements' }
+  if (cut.liftTop || cut.floats.length)
+    return { unavailable: 'Page needs lifted or floating table paint' }
+  const first = layout.blocks[cut.lead.block]
+  const last = next && next.lead.kind !== 'tail' ? layout.blocks[next.lead.block] : undefined
+  if (first?.sourcePos === undefined || (last && last.sourcePos === undefined))
+    return { unavailable: 'Page begins or ends in a virtual note or float block' }
+
+  const doc = source.doc
+  const firstIndex = doc.resolve(first.sourcePos).index(0)
+  const boundary = last ? doc.resolve(last.sourcePos!).index(0) : doc.childCount
+  const endIndex = boundary + (last && next.lead.kind !== 'block' ? 1 : 0)
+  if (endIndex <= firstIndex || endIndex - firstIndex > 64)
+    return { unavailable: 'Page exceeds one bounded editing window' }
+  const byPos = new Map(
+    layout.blocks
+      .slice(cut.lead.block, last ? next.lead.block + 1 : layout.blocks.length)
+      .map((b) => [b.sourcePos, b]),
+  )
+  if (byPos.has(undefined))
+    return { unavailable: 'Page needs virtual note or floating spill content' }
+  let picture: Publication['floats'][number] | undefined
+  for (const f of layout.floats) {
+    const owner = pinnedFloatPage(layout.slices, f.anchorTop)
+    if (isStandalonePicture(layout, owner, f)) {
+      if (owner === page.cutIndex) {
+        if (picture) return { unavailable: 'Picture page owns multiple floating objects' }
+        picture = f
+      }
+    } else if (
+      owner === page.cutIndex ||
+      (!f.pinned && !f.pageRelV && f.top < cut.end && f.top + f.height > cut.start)
+    )
+      return { unavailable: 'Page needs positioned floating paint' }
+  }
+  const mTop = effectiveTopPx(page.section, cut.hf.headerPx)
+  const contentH = page.height - mTop - effectiveBottomPx(page.section, cut.hf.footerPx)
+  const spare = Math.max(0, contentH - (cut.end - cut.start))
+  const offset =
+    page.section.vAlign === 'center' ? spare / 2 : page.section.vAlign === 'bottom' ? spare : 0
+  const bodyY = page.top + mTop + offset
+  const sides = pageMargins(page.section, cut.pageNo, mirrorMargins)
+  const left = page.left + sides.left / 15
+  const seam = seamWindow(cut, next)
+  const headerHeight = cut.repeatHeader?.height ?? 0
+  const bodyLift = cut.repeatHeader ? 0 : seam.lift
+  const openTop = page.cutIndex === 0 ? mTop : 0
+  const paper = { left: page.left, top: page.top, width: page.width, height: page.height }
+  const clip = picture
+    ? paper
+    : {
+        left: page.left,
+        width: page.width,
+        top: bodyY + headerHeight - openTop - bodyLift,
+        height:
+          openTop +
+          bodyLift +
+          bodyWindowHeight(cut, contentH, {
+            full: !next && offset <= 0.5,
+            hasNotes: false,
+            seamExtend: seam.extend,
+          }),
+      }
+  function project(
+    facts?: ReadonlyMap<number, ModelBlockPaint>,
+    mounted?: MountedModelWindow,
+  ): ModelViewportBody | { unavailable: string } {
+    const sourceFrom = mounted?.sourceFrom ?? 0
+    const view = mounted?.view
+    const naturalLeft = mounted ? naturalLeftOf(mounted) : 0
+    const hasLead = (lead: PageLead): boolean => {
+      const pos = layout.blocks[lead.block]?.sourcePos
+      if (pos === undefined) return false
+      if (facts) {
+        const block = facts.get(pos)
+        if (!block) return false
+        if (lead.kind === 'block') return true
+        if (lead.kind === 'row') return block.table?.rowLeads[lead.row ?? -1] !== undefined
+        if (lead.kind === 'cell')
+          return (
+            block.table?.lines.find((line) => line.offset >= (lead.lineOffset ?? 0) - 1.5)
+              ?.mapped === true
+          )
+        return false
+      }
+      const el = view!.nodeDOM(pos - sourceFrom)
+      return (
+        el instanceof HTMLElement &&
+        locatePageLead(view!, el, lead, 1, undefined, sourceFrom).pos !== undefined
+      )
+    }
+    if (!hasLead(cut.lead) || (next && next.lead.kind !== 'tail' && !hasLead(next.lead)))
+      return { unavailable: 'Page cut has no mapped source anchor' }
+    const blocks: Placement[] = []
+    let from = first.sourcePos!
+    for (let i = firstIndex; i < endIndex; i++) {
+      const node = doc.child(i)
+      const to = from + node.nodeSize
+      const b = byPos.get(from)
+      const measured = facts?.get(from)
+      const el = view?.nodeDOM(from - sourceFrom)
+      const rect =
+        measured?.box ?? (el instanceof HTMLElement ? el.getBoundingClientRect() : undefined)
+      if (!rect || (measured && measured.nodeSize !== node.nodeSize))
+        return { unavailable: 'Missing measured source block' }
+      if (picture && from === picture.sourcePos) {
+        const image = (el as HTMLElement | undefined)?.querySelector<HTMLElement>(
+          ':scope > .doc-img-wrap',
+        )
+        const bounds = image?.getBoundingClientRect()
+        const relativeTop = picture.top - picture.anchorTop
+        // A page-relative standalone picture still uses the native reader.
+        if (
+          !image ||
+          !bounds ||
+          !(el as HTMLElement).matches('.doc-img-float-line') ||
+          getComputedStyle(image).position !== 'absolute' ||
+          Math.abs(bounds.top - (rect as DOMRect).top - relativeTop) > 0.05 ||
+          Math.abs(bounds.height - picture.height) > 0.05 ||
+          bodyY - page.top + picture.top - cut.start < 0
+        )
+          return { unavailable: 'Picture requires a separate page-relative placement' }
+      }
+      if (!b && rect.height === 0 && el && (!el.firstChild || isSkippedProtected(node))) {
+        blocks.push({ from, to, box: { left, top: bodyY, width: 0, height: 0 }, hidden: true })
+        from = to
+        continue
+      }
+      if (
+        !b ||
+        b.measureSpan ||
+        b.floated ||
+        b.floatTable ||
+        b.floatBottom !== undefined ||
+        b.pageRelVyPx !== undefined ||
+        b.footnoteExtraPx ||
+        b.oversizeLineH ||
+        b.isEndnotes ||
+        b.isFloatSpill
+      )
+        return { unavailable: 'Page needs a joined, floating, note or clipped block presentation' }
+      if (
+        b.domHeight === undefined ||
+        Math.abs(rect.height - b.domHeight) > 0.05 ||
+        (b.widthPx ?? b.fixedWidthPx) === undefined ||
+        Math.abs(rect.width - (b.widthPx ?? b.fixedWidthPx!)) > 0.05
+      )
+        return { unavailable: 'Mounted block dimensions differ from published pagination' }
+      const box = {
+        left: left + (rect.left - naturalLeft),
+        top: bodyY + headerHeight + b.top + (b.leadFoldPx ?? 0) - cut.start,
+        width: rect.width,
+        height: rect.height,
+      }
+      const leaders = measured ? measured.tocLeaders : tocLeadersOf(el as HTMLElement)
+      blocks.push({ from, to, box, ...(leaders ? { tocLeaders: leaders } : {}) })
+      from = to
+    }
+    if (!blocks.length) return { unavailable: 'Page contains no editable source blocks' }
+    const decorations = facts
+      ? blocks.flatMap((b) => facts.get(b.from)!.spans.map((span) => ({ ...span })))
+      : paintSpans(mounted!, blocks[0].from - sourceFrom, blocks.at(-1)!.to - sourceFrom)
+    if (typeof decorations === 'string') return { unavailable: decorations }
+    const canvas = paper
+    let repeatedHeader: ModelViewportBody['repeatedHeader']
+    let sourceHeaderEnd: number | undefined
+    if (cut.repeatHeader) {
+      const table = blocks.find((b) => b.from === first.sourcePos)
+      if (
+        !table ||
+        first.sourceKind !== 'table' ||
+        Math.abs(first.top - cut.repeatHeader.top) > 0.5
+      )
+        return { unavailable: 'Repeated header belongs to another table' }
+      const tableNode = doc.nodeAt(table.from)
+      if (tableNode) {
+        let row = 0
+        let end = table.from + 1
+        while (row < tableNode.childCount && first.tableRows?.[row]?.isHeader)
+          end += tableNode.child(row++).nodeSize
+        if (row > 0) sourceHeaderEnd = end
+      }
+      const top = bodyY + first.top + (first.leadFoldPx ?? 0) - cut.repeatHeader.top
+      const headerLift = Math.max(0, seam.lift)
+      repeatedHeader = {
+        clip: {
+          left: page.left,
+          width: page.width,
+          top: bodyY - headerLift,
+          height: headerHeight + headerLift,
+        },
+        content: {
+          canvas,
+          blocks: [{ ...table, box: { ...table.box, top } }],
+          decorations: decorations.filter((s) => s.from >= table.from && s.to <= table.to),
+        },
+      }
+    }
+    for (const block of blocks) {
+      const record = byPos.get(block.from)
+      if (record?.sourceKind !== 'table') continue
+      let rowAt: (row: number) => CellChildren | undefined
+      if (facts) {
+        const table = facts.get(block.from)?.table
+        if (!table) return { unavailable: 'Missing measured native table' }
+        rowAt = (i) => table.rows[i]
+      } else {
+        const table = view!.nodeDOM(block.from - sourceFrom)
+        if (!(table instanceof HTMLTableElement))
+          return { unavailable: 'Split table has no native table view' }
+        const rows = outerTableRows(table)
+        const mapped = new Map<number, CellChildren>()
+        rowAt = (i) => {
+          if (!rows[i]) return
+          if (!mapped.has(i)) mapped.set(i, mappedRow(mounted!, rows[i]))
+          return mapped.get(i)
+        }
+      }
+      const cellSpans = tableSpans(layout, page.cutIndex, record, rowAt)
+      if (typeof cellSpans === 'string') return { unavailable: cellSpans }
+      const headerEnd = sourceHeaderEnd
+      if (
+        repeatedHeader &&
+        block.from === first.sourcePos &&
+        headerEnd !== undefined &&
+        !cellSpans.some(({ from }) => from < headerEnd)
+      )
+        repeatedHeader.copyFromBody = true
+      decorations.push(...cellSpans)
+    }
+    decorations.sort((a, b) => a.from - b.from)
+    for (let i = 1; i < decorations.length; i++)
+      decorations[i].through = Math.max(decorations[i].to, decorations[i - 1].through)
+    return {
+      clip,
+      ...(repeatedHeader ? { repeatedHeader } : {}),
+      content: {
+        canvas,
+        blocks,
+        decorations,
+      },
+    }
+  }
+  if (useRetained && layout.paint && !prepared && !picture) {
+    const body = project(layout.paint)
+    if (!('unavailable' in body)) return body
+  }
+
+  let retain = false
+  try {
+    const mountFirst = Math.max(0, firstIndex - 1)
+    const mountEnd = Math.min(doc.childCount, endIndex + 1)
+    let measured = prepared
+      ? {
+          layout,
+          ...prepared,
+          end:
+            prepared.first +
+            (prepared.mounted.view.isDestroyed ? 0 : prepared.mounted.view.state.doc.childCount),
+        }
+      : cache?.window
+    if (
+      measured?.layout !== layout ||
+      measured.first > mountFirst ||
+      measured.end < mountEnd ||
+      measured.mounted.view.isDestroyed
+    ) {
+      if (prepared) return { unavailable: 'Page needs a different measurement window' }
+      const mounted = source.window.render(mountFirst, mountEnd)
+      await source.prepare(mounted, layout.rowFills)
+      measured = { layout, first: mountFirst, end: mountEnd, mounted }
+    }
+    source.signal.throwIfAborted()
+    const body = project(undefined, measured.mounted)
+    if (
+      !('unavailable' in body) &&
+      cache &&
+      last?.sourceKind === 'table' &&
+      next &&
+      next.lead.kind !== 'block'
+    ) {
+      cache.window = measured
+      retain = true
+    }
+    return body
+  } finally {
+    if (!retain && !prepared) {
+      if (cache) cache.window = undefined
+      source.window.destroy()
+    }
+  }
+}

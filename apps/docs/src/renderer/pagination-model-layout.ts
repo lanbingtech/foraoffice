@@ -1,0 +1,252 @@
+import type { SectionInfo } from '@genoffice/docx-engine'
+import { buildPageCuts, type PageCutOptions } from './pagination-cuts'
+import { documentFlowExtent } from './pagination-flow'
+import { MAX_FOLLOW_UP_PASSES } from './pagination-loop'
+import {
+  measureModelFlow,
+  sliceModelFlow,
+  type MeasuredModelFlow,
+  type ModelFlowSource,
+  type PreparedModelWindow,
+} from './pagination-model'
+import { remeasureModelEdit, sameLayoutValue, type ModelLayoutSeed } from './pagination-model-edit'
+import {
+  changedRowFillTables,
+  modelRowFills,
+  remeasureModelRowFillTables,
+  type ModelRowFills,
+  type RowFillLayout,
+} from './pagination-model-tables'
+import { assignSections } from './pagination-sections'
+import type { PageNoteItem, SectionGeom, SectionHfHeights, SliceOutputs } from './pagination-types'
+
+export interface ModelPageSettings {
+  sections: SectionInfo[]
+  geoms: SectionGeom[]
+  hfHeights: SectionHfHeights[]
+  endnotes: PageNoteItem[]
+  noteSeparatorHeight: number
+  bottomOverhang: number
+  cuts: Omit<PageCutOptions, 'floatSplits'>
+}
+
+/** A new set of React callbacks is not a new paper. Compare the actual
+ * per-section values consumed by the solver, including the cut callbacks. */
+export function sameModelPageSettings(a: ModelPageSettings, b: ModelPageSettings) {
+  if (a === b) return true
+  const { cuts: ac, ...left } = a
+  const { cuts: bc, ...right } = b
+  if (ac.evenOddHf !== bc.evenOddHf || !sameLayoutValue(left, right)) return false
+  for (let i = 0; i < Math.max(1, a.sections.length, a.geoms.length); i++)
+    if (
+      ac.titlePgOf?.(i) !== bc.titlePgOf?.(i) ||
+      ac.pageNumberFmtOf?.(i) !== bc.pageNumberFmtOf?.(i)
+    )
+      return false
+  return true
+}
+
+type CompletedLayout = NonNullable<Awaited<ReturnType<typeof settleModelFlow>>>
+
+/** Each publication belongs to the immutable model and page settings supplied
+ * by the caller. Row fill targets are keyed by source position across passes:
+ * page coordinates of all later tables may shift after any fill. */
+export async function paginateModelDocument(
+  source: ModelFlowSource,
+  settings: ModelPageSettings,
+  reuse?: {
+    previous?: ModelLayoutSeed
+    /** The caller has verified the previous publication's paper, plans and metadata. */
+    completed?: CompletedLayout
+    remember(seed: ModelLayoutSeed): void
+  },
+  onProgress?: (
+    layout: NonNullable<Awaited<ReturnType<typeof settleModelFlow>>>,
+    prepared?: PreparedModelWindow,
+  ) => void | Promise<void>,
+  progress?: { opening?: boolean; retainPaint?: boolean },
+) {
+  const canRetain = reuse && !source.rowFills?.size
+  const edit =
+    canRetain && reuse.previous ? await remeasureModelEdit(source, reuse.previous) : undefined
+  if (
+    edit?.matching &&
+    reuse?.previous?.independentTableFills &&
+    reuse.completed?.document === reuse.previous.document &&
+    // An unequal-width tail also measures text at an alternative width.
+    !settings.geoms.some((geom) => geom.colWidths)
+  ) {
+    source.signal.throwIfAborted()
+    const layout = reuse.completed
+    const position = (n: number) => (n > edit.pos ? n + edit.sizeDelta : n)
+    const requests = layout.out.lineRequests
+    const lineRequests = new Set<CompletedLayout['blocks'][number]>()
+    const blocks = layout.blocks.map((block) => {
+      const pos = block.sourcePos
+      const next =
+        pos !== undefined && pos !== position(pos) ? { ...block, sourcePos: position(pos) } : block
+      if (requests?.has(block)) lineRequests.add(next)
+      return next
+    })
+    const floats = layout.floats.map((f) => ({ ...f, sourcePos: position(f.sourcePos) }))
+    const rowFills = new Map(
+      Array.from(layout.rowFills, ([pos, fills]) => [position(pos), fills] as const),
+    )
+    reuse.remember({ document: source.doc, flow: edit.flow, independentTableFills: true })
+    return {
+      ...layout,
+      document: source.doc,
+      paint: undefined,
+      blocks,
+      floats,
+      rowFills,
+      out: { ...layout.out, lineRequests, fillMs: 0, sliceRunMs: 0 },
+    }
+  }
+  if (!edit && progress?.retainPaint) source = { ...source, paint: new Map() }
+  const natural =
+    edit?.flow ??
+    (await measureModelFlow(
+      source,
+      onProgress &&
+        (async (snapshot, to, prepared) => {
+          // Provisional row tracks are local to this prefix. Natural paint
+          // remains the input to the final document composition.
+          const prefix = { ...source, doc: source.doc.cut(0, to), paint: undefined }
+          const layout = await settleModelFlow(
+            prefix,
+            { ...settings, endnotes: [] },
+            snapshot,
+            true,
+          )
+          if (layout)
+            await onProgress(
+              { ...layout, document: source.doc },
+              prepared?.mounted.view.isDestroyed ? undefined : prepared,
+            )
+        }),
+      progress,
+    ))
+  // The solver attaches capacity-specific samples and section attribution.
+  // Keep those mutable fields out of the unsliced seed for the next revision.
+  const flow = canRetain ? { ...natural, blocks: natural.blocks.map((b) => ({ ...b })) } : natural
+  let independentTableFills = true
+  // The caller already matched page geometry, typography, plans and metadata.
+  // A grid-only edit keeps source positions, so an unchanged measurement window
+  // may use the corresponding table's geometry from the completed revision.
+  const previousRowLayout =
+    edit?.tableGrid &&
+    edit.sizeDelta === 0 &&
+    reuse?.previous?.independentTableFills &&
+    reuse.completed?.document === reuse.previous.document &&
+    !settings.geoms.some((geom) => geom.colWidths)
+      ? reuse.completed
+      : undefined
+  const layout = await settleModelFlow(
+    source,
+    settings,
+    flow,
+    false,
+    () => {
+      independentTableFills = false
+    },
+    previousRowLayout,
+  )
+  if (!layout) throw new Error('Page table row heights did not converge')
+  if (canRetain)
+    reuse.remember({
+      document: source.doc,
+      flow: natural,
+      ...(independentTableFills && { independentTableFills: true }),
+    })
+  return layout
+}
+
+/** Apply the same line and table feedback to an already measured flow. A
+ * provisional checkpoint that would require another whole-prefix DOM scan is
+ * skipped; the in-progress full measurement keeps its original windows. */
+async function settleModelFlow(
+  source: ModelFlowSource,
+  settings: ModelPageSettings,
+  flow: MeasuredModelFlow,
+  partial: boolean,
+  onFullRemeasure?: () => void,
+  previousRowLayout?: RowFillLayout,
+) {
+  let previousFills: ModelRowFills = source.rowFills ?? new Map()
+  if (settings.sections.length) assignSections(flow.blocks, settings.sections)
+  for (let pass = 0; pass <= MAX_FOLLOW_UP_PASSES; pass++) {
+    const blocks = flow.blocks.slice()
+    const floats = flow.floats.map((box) => ({ ...box }))
+    const extent = documentFlowExtent(
+      blocks,
+      flow.totalHeight,
+      floats,
+      settings.endnotes,
+      settings.noteSeparatorHeight,
+      settings.bottomOverhang,
+    )
+    const out: SliceOutputs = {
+      rowFills: [],
+      rowSplits: [],
+      floatVShifts: [],
+      floatPullUps: [],
+      floatCarries: [],
+      floatFlows: [],
+      floatSplits: [],
+      oversizeClips: [],
+    }
+    const sample = (height: number) => sliceModelFlow(source, blocks, settings.geoms, height, out)
+    let slices = await sample(extent.height)
+    const reduced = extent.afterFirstSlice(out)
+    if (reduced !== undefined) {
+      slices = await sample(reduced)
+      extent.pull(out)
+    }
+    const nextFills = modelRowFills(blocks, out.rowFills ?? [])
+    const changed = changedRowFillTables(previousFills, nextFills)
+    // Only complete inputs are published. A provisional prefix can settle in
+    // the compositor, but never mounts a duplicate window for native geometry.
+    if (partial && changed.length && !source.tableTracks) return
+    source = { ...source, rowFills: nextFills }
+    const next = changed.length
+      ? await remeasureModelRowFillTables(
+          source,
+          flow,
+          changed,
+          previousFills,
+          previousRowLayout,
+          partial ? 'model' : 'native',
+        )
+      : flow
+    source.signal.throwIfAborted()
+    if (next === flow) {
+      if (out.iterationsCapped) {
+        if (partial) return
+        throw new Error('Page line sampling did not converge')
+      }
+      return {
+        document: source.doc,
+        blocks,
+        slices,
+        floats,
+        out,
+        rowFills: nextFills,
+        ...(!partial && source.paint && { paint: source.paint }),
+        cuts: buildPageCuts(blocks, slices, settings.geoms, settings.hfHeights, {
+          ...settings.cuts,
+          floatSplits: out.floatSplits,
+        }),
+      }
+    }
+    previousFills = nextFills
+    if (next) flow = next
+    else {
+      if (partial) return
+      onFullRemeasure?.()
+      source.paint?.clear()
+      flow = await measureModelFlow(source)
+      if (settings.sections.length) assignSections(flow.blocks, settings.sections)
+    }
+  }
+}

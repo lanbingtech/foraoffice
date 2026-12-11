@@ -56,10 +56,7 @@ async function settledPageCount(page: Page): Promise<number> {
   let stableSince = Date.now()
   while (Date.now() < deadline) {
     const cur = await page.evaluate(() => {
-      // pages open at gap widgets in ONE continuous flow (.doc-page is the single
-      // ProseMirror root). A zero-height .page-gap-cut marker also opens a page —
-      // an in-row cut in a multi-cell row renders as one; the paper layer is
-      // painted from exactly this set (pageFramesFromGaps), overlays excluded
+      // The native editor represents each new page with a gap or an overlay marker.
       const gaps = document.querySelectorAll(
         '.page-gap:not(.page-gap-carry):not(.page-cut-overlay), .page-gap-cut:not(.page-cut-overlay)',
       )
@@ -159,6 +156,43 @@ test.describe('page break inside a table cell', () => {
       expect(after, `the break must add a page — before=${before}, after=${after}`).toBeGreaterThan(
         before,
       )
+      // Re-sample with a previous band mounted in the first cell. Layout rules
+      // must still index the document's children after a text edit.
+      const first = page.locator('.doc-table td').first()
+      await first.locator('p').first().click()
+      await page.keyboard.press('Home')
+      await page.keyboard.insertText('Reflow ')
+      await expect(first).toContainText('Reflow ')
+      await settledPageCount(page)
+      const split = await page
+        .locator('.doc-table .page-gap-split-row')
+        .first()
+        .evaluate((band) => {
+          const gap = band.getBoundingClientRect()
+          const row = band.closest('tr')!
+          let above = 0
+          let below = 0
+          let obscured = 0
+          for (const cell of Array.from(row.cells)) {
+            const text = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT)
+            for (let node = text.nextNode(); node; node = text.nextNode()) {
+              if (band.contains(node) || !node.textContent?.trim()) continue
+              const range = document.createRange()
+              range.selectNodeContents(node)
+              for (const rect of range.getClientRects()) {
+                if (!rect.width || !rect.height) continue
+                if (rect.bottom <= gap.top + 1) above++
+                else if (rect.top >= gap.bottom - 1) below++
+                else obscured++
+              }
+            }
+          }
+          return { height: gap.height, above, below, obscured }
+        })
+      expect(split.height).toBeGreaterThan(20)
+      expect(split.above).toBeGreaterThan(0)
+      expect(split.below).toBeGreaterThan(0)
+      expect(split.obscured).toBe(0)
     } finally {
       await closeAndSaveVideo(app, 'docs-cell-page-break')
       rmSync(dir, { recursive: true, force: true })

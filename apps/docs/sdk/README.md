@@ -1122,8 +1122,9 @@ the supported image property operations. An edit that replaces the node may
 return a new ID. Query a fresh `target` before a write.
 `imageLayout.pageRect` reports the laid-out rectangle in CSS pixels from the
 physical page's top-left corner, with a one-based `pageNumber`. It is `null`
-when the current image has no settled page geometry. `imageLayout.position`
-continues to report the authored anchor and offsets.
+when the current image has no measurable, settled page geometry. The bounded
+editor measures rendered pages only. `imageLayout.position` continues to report
+the authored anchor and offsets even when the image is not mounted.
 
 Use the queried image item as `target: { engine: item.target }` in
 `apply_ops`. Check the item's `supportedOperations` first. Image layout

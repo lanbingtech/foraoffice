@@ -1,11 +1,13 @@
+import { displayedCanvasScale } from '../canvas-scale'
 import { Extension } from '@tiptap/core'
 import { NodeSelection, Plugin, PluginKey, type Transaction } from '@tiptap/pm/state'
 import type { EditorView } from '@tiptap/pm/view'
+import { tableNodePos } from './table-border-hover'
 import { TableMap } from '@tiptap/pm/tables'
 import { t } from '../i18n/locale'
-import { paintPreview, restorePreview, scaleTableGrid, startPreview } from './table-column-drag'
+import { scaleTableGrid, startPreview } from './table-column-drag'
 import { setTableGridAtCell, tableGridAtCell } from './table-sizing'
-import { previewRowHeights, rowChromePx } from './table-row-drag'
+import { previewRowHeights, rowChromePx, rowDragGeometry } from './table-row-drag'
 
 /**
  * Word-style table move handle: a small ⣿-cross button floating at the top-left
@@ -41,16 +43,7 @@ function tablePosFromTarget(view: EditorView, target: EventTarget | null): numbe
   const element = target instanceof Element ? target : null
   const table = element?.closest('table.doc-table')
   if (!(table instanceof HTMLElement) || !view.dom.contains(table)) return null
-  let found: number | null = null
-  view.state.doc.descendants((node, pos) => {
-    if (found !== null) return false
-    if (node.type.name === 'docTable' && view.nodeDOM(pos) === table) {
-      found = pos
-      return false
-    }
-    return true
-  })
-  return found
+  return tableNodePos(view, table, 'table')
 }
 
 const MOVE_SVG =
@@ -76,6 +69,7 @@ const MIN_ROW_PX = 4
 interface RowStart {
   pos: number
   cssHeight: number
+  extra: number
 }
 
 /** the table's model rows with their painted <tr> (paginated clones are not rows) */
@@ -88,8 +82,8 @@ function rowStarts(view: EditorView, tablePos: number): RowStart[] {
     const pos = tablePos + 1 + offset
     const tr = view.nodeDOM(pos)
     if (!(tr instanceof HTMLTableRowElement)) return
-    const cssHeight = tr.offsetHeight
-    if (cssHeight > 0) rows.push({ pos, cssHeight })
+    const { height, extra } = rowDragGeometry(tr)
+    if (height > 0) rows.push({ pos, cssHeight: height, extra })
   })
   return rows
 }
@@ -140,7 +134,7 @@ function tableHandlePlugin(): Plugin {
 
       let tablePos: number | null = null
       let suppressClick = false
-      let stopFloatDrag: (() => void) | null = null
+      let stopFloatDrag: ((destroying?: boolean) => void) | null = null
 
       const hideHandle = () => {
         handle.style.display = 'none'
@@ -242,7 +236,7 @@ function tableHandlePlugin(): Plugin {
         const visual = view.nodeDOM(dragPos)
         if (!(visual instanceof HTMLElement)) return
         const zoomEl = document.querySelector('.doc-zoom') as HTMLElement | null
-        const zoom = zoomEl ? parseFloat(getComputedStyle(zoomEl).zoom || '1') || 1 : 1
+        const zoom = displayedCanvasScale(zoomEl)
         const startX = event.clientX
         const startY = event.clientY
         const initialX = Number(node.attrs.tblFloatXTwips) || 0
@@ -295,6 +289,8 @@ function tableHandlePlugin(): Plugin {
       // render, so what the user sees while dragging is the result.
       const onResizeDown = (event: MouseEvent) => {
         if (event.button !== 0 || tablePos === null || !view.editable) return
+        stopFloatDrag?.()
+        const initialDoc = view.state.doc
         const node = view.state.doc.nodeAt(tablePos)
         if (!node || node.type.name !== 'docTable') return
         const tableStart = tablePos + 1
@@ -304,7 +300,7 @@ function tableHandlePlugin(): Plugin {
         const maxWidth = sectionContentWidth(view, table.parentElement?.clientWidth || 624)
         const grid = tableGridAtCell(view.state, cellPos, maxWidth)
         if (!grid) return
-        const preview = startPreview(table, grid.widths.length)
+        const preview = startPreview(view, tableStart - 1, table, grid.widths.length)
         if (!preview) return
         event.preventDefault()
         event.stopPropagation()
@@ -332,27 +328,36 @@ function tableHandlePlugin(): Plugin {
           if (rows.length) {
             previewRowHeights(
               view,
-              rows.map((row, index) => ({ pos: row.pos, heightPx: heights[index] })),
+              rows.map((row, index) => ({ pos: row.pos, heightPx: heights[index] + row.extra })),
             )
           }
-          paintPreview(preview, widths, total * cssPerModel)
-          placeResizer(table)
+          preview.paint(widths, total * cssPerModel)
+          placeResizer(preview.table)
         }
         const restore = () => {
-          restorePreview(preview)
           if (rows.length) previewRowHeights(view, null)
+          preview.restore()
         }
         const cleanup = () => {
           window.removeEventListener('mousemove', onMove)
           window.removeEventListener('mouseup', onUp)
           window.removeEventListener('keydown', onKey, true)
+          window.removeEventListener('blur', cancel)
+          window.removeEventListener('pointercancel', cancel)
           stopFloatDrag = null
         }
+        const cancel = () => {
+          cleanup()
+          restore()
+          hideHandle()
+        }
         const onMove = (e: MouseEvent) => {
+          if (!view.editable || view.state.doc !== initialDoc) return cancel()
           if (e.buttons === 0) return onUp(e)
           paint(widthsAt(e.clientX), heightsAt(e.clientY))
         }
         const onUp = (e: MouseEvent) => {
+          if (!view.editable || view.state.doc !== initialDoc) return cancel()
           cleanup()
           const widths = widthsAt(e.clientX)
           const heights = heightsAt(e.clientY)
@@ -367,28 +372,24 @@ function tableHandlePlugin(): Plugin {
           if (widthChanged) setTableGridAtCell(cellPos, widths)(view.state, (next) => (tr = next))
           tr ??= view.state.tr
           commitRowHeights(tr, rows, heightChanged ? heights : null)
+          preview.commitPaper(view.nodeDOM(tableStart - 1))
         }
         const onKey = (e: KeyboardEvent) => {
           if (e.key !== 'Escape') return
           e.preventDefault()
           e.stopPropagation()
-          cleanup()
-          restore()
-          hideHandle()
+          cancel()
         }
         // w:trHeight is a content floor under the cell margins and gridlines, so
         // the painted row is measured and the chrome taken back out (same undo step)
         const commitRowHeights = (tr: Transaction, rows: RowStart[], heights: number[] | null) => {
-          const twipsOf = (row: RowStart, cssHeight: number) => ({
-            ...view.state.doc.nodeAt(row.pos)!.attrs,
-            heightTwips: Math.round(Math.max(MIN_ROW_PX, cssHeight) * 15),
-            heightRule:
-              view.state.doc.nodeAt(row.pos)!.attrs.heightRule === 'exact' ? 'exact' : 'atLeast',
-          })
           if (heights) {
-            rows.forEach((row, index) =>
-              tr.setNodeMarkup(row.pos, undefined, twipsOf(row, heights[index])),
-            )
+            rows.forEach((row, index) => {
+              const rule = view.state.doc.nodeAt(row.pos)!.attrs.heightRule
+              const twips = Math.round(Math.max(MIN_ROW_PX, heights[index]) * 15)
+              tr.setNodeAttribute(row.pos, 'heightTwips', twips)
+              tr.setNodeAttribute(row.pos, 'heightRule', rule === 'exact' ? 'exact' : 'atLeast')
+            })
           }
           view.dispatch(tr)
           if (!heights) return
@@ -400,19 +401,19 @@ function tableHandlePlugin(): Plugin {
             const chrome = rowChromePx(painted, attrs.heightTwips)
             if (chrome <= 0.5) return
             fix ??= view.state.tr.setMeta('addToHistory', false)
-            fix.setNodeMarkup(row.pos, undefined, {
-              ...attrs,
-              heightTwips: Math.max(15, Math.round((heights[index] - chrome) * 15)),
-            })
+            const twips = Math.max(15, Math.round((heights[index] - chrome) * 15))
+            fix.setNodeAttribute(row.pos, 'heightTwips', twips)
           })
           if (fix) view.dispatch(fix)
         }
-        stopFloatDrag?.()
-        stopFloatDrag = () => {
+        stopFloatDrag = (destroying) => {
+          if (!destroying) return cancel()
           cleanup()
-          restore()
+          preview.dispose()
         }
         paint(start, rowHeights)
+        window.addEventListener('blur', cancel)
+        window.addEventListener('pointercancel', cancel)
         window.addEventListener('mousemove', onMove)
         window.addEventListener('mouseup', onUp)
         window.addEventListener('keydown', onKey, true)
@@ -454,10 +455,17 @@ function tableHandlePlugin(): Plugin {
       return {
         update(_view, prevState) {
           // any doc change invalidates the captured position; the next hover re-syncs
-          if (!prevState.doc.eq(view.state.doc)) hideHandle()
+          if (!view.editable || prevState.doc !== view.state.doc) {
+            const stop = stopFloatDrag
+            if (stop)
+              queueMicrotask(() => {
+                if (stopFloatDrag === stop) stop()
+              })
+            hideHandle()
+          }
         },
         destroy() {
-          stopFloatDrag?.()
+          stopFloatDrag?.(true)
           cancelHide()
           view.dom.removeEventListener('mousemove', onMouseMove)
           view.dom.removeEventListener('mouseleave', scheduleHide)
