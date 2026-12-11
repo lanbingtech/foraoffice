@@ -110,7 +110,9 @@ export async function paginateModelDocument(
       source,
       onProgress &&
         (async (snapshot, to, prepared) => {
-          const prefix = { ...source, doc: source.doc.cut(0, to) }
+          // Provisional row tracks are local to this prefix. Natural paint
+          // remains the input to the final document composition.
+          const prefix = { ...source, doc: source.doc.cut(0, to), paint: undefined }
           const layout = await settleModelFlow(
             prefix,
             { ...settings, endnotes: [] },
@@ -203,12 +205,19 @@ async function settleModelFlow(
     }
     const nextFills = modelRowFills(blocks, out.rowFills ?? [])
     const changed = changedRowFillTables(previousFills, nextFills)
-    // A provisional prefix must not remeasure the same tables that the full
-    // solver is about to measure. Publish only a prefix already valid as measured.
-    if (partial && changed.length) return
+    // Only complete inputs are published. A provisional prefix can settle in
+    // the compositor, but never mounts a duplicate window for native geometry.
+    if (partial && changed.length && !source.tableTracks) return
     source = { ...source, rowFills: nextFills }
     const next = changed.length
-      ? await remeasureModelRowFillTables(source, flow, changed, previousFills, previousRowLayout)
+      ? await remeasureModelRowFillTables(
+          source,
+          flow,
+          changed,
+          previousFills,
+          previousRowLayout,
+          partial ? 'model' : 'native',
+        )
       : flow
     source.signal.throwIfAborted()
     if (next === flow) {

@@ -49,15 +49,17 @@ export function retainTablePaintLeads(
   element: HTMLElement,
   rects: readonly DomLineRect[] = domLineRects(element, 1),
 ) {
-  return rects.map((line) => {
-    const lead = { node: line.node, charOffset: 0 }
-    return {
-      offset: line.offset,
-      mapped:
-        !anchorElement(lead)?.closest('.doc-nested-table') &&
-        positionOfAnchor(view, lead) !== undefined,
-    }
-  })
+  return rects.map((line) => ({
+    offset: line.offset,
+    mapped: hasRetainedTableAnchor(view, line.node),
+  }))
+}
+
+export function hasRetainedTableAnchor(view: EditorView, node: Text | Element) {
+  const lead = { node, charOffset: 0 }
+  return (
+    !anchorElement(lead)?.closest('.doc-nested-table') && positionOfAnchor(view, lead) !== undefined
+  )
 }
 
 export function modelTableRowPosition(view: EditorView, row: Element, sourceFrom: number) {

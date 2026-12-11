@@ -692,12 +692,13 @@ function tableLineRows(
   metaOf?: BlockMetaOf,
   signature?: string,
   captureInk?: (lines: readonly DomLineRect[]) => void,
+  captureTracks?: (tracks: readonly RowTrack[], ink?: readonly RowTrackInk[]) => void,
 ) {
   const entry = signature === undefined ? undefined : lineSampleCache.get(el)
   const cached = entry?.sig === signature ? entry?.rows : undefined
   const rows = cached
     ? cached.map((row) => ({ ...row }))
-    : domTableRows(el, textHeight, zoomFactor, captureInk)
+    : domTableRows(el, textHeight, zoomFactor, captureInk, captureTracks)
   if (!cached && signature !== undefined)
     lineSampleCache.set(el, { sig: signature, rows: rows.map((row) => ({ ...row })) })
   if (block.rowPlan) {
@@ -740,11 +741,12 @@ export function retainNativeTableLines(
   textHeight: number,
   metaOf?: BlockMetaOf,
   captureInk?: (lines: readonly DomLineRect[]) => void,
+  captureTracks?: (tracks: readonly RowTrack[], ink?: readonly RowTrackInk[]) => void,
 ): TableLineSample {
   return {
     textHeight,
     lead: lineLeadPx(el),
-    rows: tableLineRows(block, el, textHeight, 1, metaOf, undefined, captureInk),
+    rows: tableLineRows(block, el, textHeight, 1, metaOf, undefined, captureInk, captureTracks),
   }
 }
 
@@ -1021,11 +1023,26 @@ export function indexedRowBoxes(rowTops: number[], blockHeight: number): LineBox
   }))
 }
 
+export interface RowTrackInk {
+  row: number
+  top: number
+  bottom: number
+  node: Text | Element
+}
+
+export interface RowTrack {
+  borderHeight: number
+  cuts: readonly number[]
+}
+
+/** Read authored line geometry once. Track sizing is applied later by the
+ * document compositor and can request line cuts beyond the natural row edge. */
 function domTableRows(
   el: HTMLElement,
   blockHeight: number,
   zoomFactor: number,
   captureInk?: (lines: readonly DomLineRect[]) => void,
+  captureTracks?: (tracks: readonly RowTrack[], ink?: readonly RowTrackInk[]) => void,
 ): TableRowBox[] {
   const gaps = Array.from(el.querySelectorAll('.page-gap-inline')).map((g) =>
     g.getBoundingClientRect(),
@@ -1047,6 +1064,8 @@ function domTableRows(
     )
       ? []
       : undefined
+  const tracks: RowTrack[] | undefined = captureTracks && []
+  const trackInk: RowTrackInk[] | undefined = tracks && ink && []
   const measuredRows = indexedRowBoxes(tops, blockHeight).map((b, i) => {
     if (!trs[i]) return { height: b.height }
     const rect = rects[i]
@@ -1054,20 +1073,35 @@ function domTableRows(
       (sum, g) => sum + Math.max(0, Math.min(rect.bottom, g.bottom) - Math.max(rect.top, g.top)),
       0,
     )
+    const inkStart = ink?.length ?? 0
     const { cuts, contentBottom, cells, forcedCuts } = rowCutYs(
       trs[i],
       b.offsetInBlock,
-      b.height,
+      tracks ? Infinity : b.height,
       elTop,
       gapAbove,
       zoomFactor,
       el,
       ink,
     )
+    if (trackInk && ink) {
+      for (let j = inkStart; j < ink.length; j++) {
+        const { r, node } = ink[j]
+        trackInk.push({
+          row: i,
+          node,
+          top: (r.top - elTop - gapAbove(r.top)) / zoomFactor,
+          bottom: (r.bottom - elTop - gapAbove(r.top)) / zoomFactor,
+        })
+      }
+    }
+    const borderHeight = (rect.height - insideGaps) / zoomFactor
+    tracks?.push({ borderHeight, cuts })
+    const clipped = tracks ? cuts.filter((y) => y < b.height - 2) : cuts
     const splitExtra = parseFloat(trs[i].dataset.splitExtra ?? '')
     return {
       height: b.height,
-      outsideRowPx: b.height - (rect.height - insideGaps) / zoomFactor,
+      outsideRowPx: b.height - borderHeight,
       contentBottom,
       ...(trs[i].hasAttribute('data-repeat-header')
         ? { isHeader: trs[i].getAttribute('data-repeat-header') === '1' }
@@ -1075,13 +1109,14 @@ function domTableRows(
       ...(trs[i].hasAttribute('data-cant-split')
         ? { cantSplit: trs[i].getAttribute('data-cant-split') === '1' }
         : {}),
-      ...(cuts.length > 0 ? { cutYs: cuts } : {}),
+      ...(clipped.length > 0 ? { cutYs: clipped } : {}),
       ...(forcedCuts && forcedCuts.length > 0 ? { forcedCuts } : {}),
       ...(cells ? { cells } : {}),
       ...(splitExtra > 0 ? { splitExtra } : {}),
     }
   })
   if (ink) captureInk!(groupLineRects(ink, elTop, gapAbove, zoomFactor))
+  if (tracks && tracks.length === trs.length) captureTracks!(tracks, trackInk)
   return measuredRows
 }
 

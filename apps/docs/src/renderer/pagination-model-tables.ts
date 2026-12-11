@@ -14,6 +14,7 @@ import type { measureModelFlow, ModelFlowSource } from './pagination-model'
 import { captureModelBlockPaint } from './editor/model-paint-facts'
 import type { BlockBox, RowFillPatch } from './pagination-types'
 import { canRetainMeasurement, rebaseBlockPaint } from './pagination-measurement-records'
+import { layoutTableTracks } from './pagination-table-tracks'
 
 type ModelRowFill = Omit<RowFillPatch, 'blockTop'>
 /** Table positions belong to one immutable source document revision. */
@@ -201,6 +202,7 @@ export async function remeasureModelRowFillTables(
   changedPositions: readonly number[],
   previousFills?: ModelRowFills,
   previousLayout?: RowFillLayout,
+  provider: 'model' | 'native' = 'native',
 ): Promise<Geometry | null> {
   source.signal.throwIfAborted()
   if (!changedPositions.length) return previous
@@ -228,12 +230,31 @@ export async function remeasureModelRowFillTables(
     ),
   )
   const updates = new Map<number, BlockBox>()
+  let mounted = false
   try {
     for (const table of targets) {
       source.signal.throwIfAborted()
       const pos = table.sourcePos!
       const index = ordinals.get(pos)
       if (index === undefined) throw new Error('Table does not belong to the measured document')
+      const projected = layoutTableTracks(
+        table,
+        source.rowFills?.get(pos) ?? [],
+        source.doc.child(index),
+        !!source.paint,
+      )
+      if (projected) {
+        const updated = tableWithMeasuredHeight(table, projected.domHeight)
+        if (Math.abs(tableLineHeight(updated) - projected.lines.textHeight) < 0.01) {
+          updates.set(pos, { ...updated, tableLines: projected.lines })
+          if (source.paint) {
+            if (projected.projectPaint) source.paint.set(pos, projected.projectPaint)
+            else source.paint.delete(pos)
+          }
+          continue
+        }
+      }
+      if (provider === 'model') return null
       const first = Math.max(0, index - 1)
       const end = Math.min(source.doc.childCount, index + 2)
       const native = source.records?.filledAt(source, index, first, end)
@@ -273,6 +294,7 @@ export async function remeasureModelRowFillTables(
           continue
         }
       }
+      mounted = true
       const window = source.window.render(first, end)
       await source.prepare(window, source.rowFills)
       source.signal.throwIfAborted()
@@ -316,7 +338,7 @@ export async function remeasureModelRowFillTables(
         })
     }
   } finally {
-    source.window.destroy()
+    if (mounted) source.window.destroy()
   }
   if (!updates.size) return previous
 

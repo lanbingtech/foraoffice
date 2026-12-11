@@ -973,6 +973,7 @@ export function startModelViewport(options: ModelViewportOptions) {
             records: new MeasurementRecords(measurementEpoch),
           }
         source.records = measurementCache.records
+        source.tableTracks = true
         const compatibleEnvironment =
           previousLocal &&
           previousLocal.layout.document === seed?.document &&

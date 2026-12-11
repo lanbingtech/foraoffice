@@ -15,6 +15,8 @@ import {
   lineSplitPasses,
   sameWraps,
   type DomLineRect,
+  type RowTrack,
+  type RowTrackInk,
 } from './pagination-lines'
 import {
   alignJoinedParagraphs,
@@ -25,6 +27,7 @@ import {
 import type { BlockPlan } from './pagination-plan'
 import { blockInlineExtraPx } from './pagination-sections'
 import type { ModelRowFills } from './pagination-model-tables'
+import { hasIndependentTableTracks, retainTableTracks } from './pagination-table-tracks'
 import {
   canRetainMeasurement,
   rebaseBlockPaint,
@@ -51,6 +54,8 @@ export interface ModelFlowSource {
   window: Omit<ReturnType<typeof createModelMeasureWindow>, 'presentation'> &
     Partial<Pick<ReturnType<typeof createModelMeasureWindow>, 'presentation'>>
   records?: MeasurementRecords
+  /** Compose page-dependent row heights from retained intrinsic metrics. */
+  tableTracks?: boolean
   signal: AbortSignal
   /** Apply this revision's typography, section width and natural measuring state
    * at 100% scale, and wait for any outstanding layout-affecting resources. */
@@ -352,6 +357,8 @@ function measureNativeWindow(
   const blocks = live.map((block) => {
     const record = retainBlockGeometry(block)
     let tableInk: readonly DomLineRect[] | undefined
+    let tracks: readonly RowTrack[] | undefined
+    let trackInk: readonly RowTrackInk[] | undefined
     if (
       record.sourceKind === 'body' &&
       record.lineSampleKind !== 'atomic' &&
@@ -384,13 +391,22 @@ function measureNativeWindow(
           ((ink) => {
             tableInk = ink
           }),
+        source.tableTracks && !source.rowFills?.size && hasIndependentTableTracks(block.el!)
+          ? (value, ink) => {
+              trackInk = ink
+              tracks = value
+            }
+          : undefined,
       )
     }
+    let facts: ModelBlockPaint | undefined
     if (paint && naturalLeft !== undefined && !record.measureSpan && !record.floated) {
       const entry = nodes.get(block.el!)!
-      const facts = captureModelBlockPaint(window, entry.pos, naturalLeft, entry.rect, tableInk)
+      facts = captureModelBlockPaint(window, entry.pos, naturalLeft, entry.rect, tableInk)
       if (facts) paint.set(entry.pos, facts)
     }
+    if (tracks)
+      retainTableTracks(record, window.view, block.el as HTMLTableElement, tracks, trackInk, facts)
     return record
   })
   const record: NativeWindowRecord = {
