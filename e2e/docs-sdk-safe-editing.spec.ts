@@ -9,6 +9,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import JSZip from 'jszip'
 import { XMLParser } from 'fast-xml-parser'
+import { buildShapeParagraphXml } from '../packages/docx-engine/src/generate'
+import { GROUPED_DRAWING } from '../packages/docx-engine/tests/helpers/grouped-drawing'
 import type { DocsEditorHandle } from '../apps/docs/src/renderer/embedded'
 import type { DocsImagePageRect, DocsQueryResult } from '../apps/docs/src/shared/document-query'
 import type { DocsOperationResult } from '../apps/docs/src/shared/operation-result'
@@ -38,7 +40,9 @@ async function withHostedDocument(
     beforeNavigate?: (page: Page) => Promise<void>
   } = {},
 ) {
-  const root = resolve(__dirname, '../apps/docs/out/embedded')
+  const root = resolve(
+    process.env.FORAOFFICE_DRAG_SDK_DIR ?? resolve(__dirname, '../apps/docs/out/embedded'),
+  )
   const savePath = test.info().outputPath('hosted-saved.docx')
   const server = createServer(async (request, response) => {
     const path = new URL(request.url ?? '/', 'http://localhost').pathname
@@ -1900,7 +1904,7 @@ for (const allowOverlap of [false, true]) {
 
 const dragTable = (floating = false, rows = floating ? 2 : 36) => {
   const row = (i: number) =>
-    `<w:tr>${['North', 'South', 'West'].map(text => `<w:tc><w:p><w:r><w:t>${text} ${i}</w:t></w:r></w:p></w:tc>`).join('')}</w:tr>`
+    `<w:tr>${['North', 'South', 'West'].map((text) => `<w:tc><w:p><w:r><w:t>${text} ${i}</w:t></w:r></w:p></w:tc>`).join('')}</w:tr>`
   const position = floating
     ? '<w:tblpPr w:horzAnchor="margin" w:vertAnchor="text" w:tblpXSpec="center" w:tblpY="0"/>'
     : ''
@@ -1908,49 +1912,98 @@ const dragTable = (floating = false, rows = floating ? 2 : 36) => {
 }
 
 async function trackDragFrames(page: Page, selector: string, index = 0) {
-  await page.evaluate(({ selector, index }) => {
-    const frames: number[][] = []
-    let running = true
-    const read = () => {
-      const box = document.querySelectorAll(selector)[index]?.getBoundingClientRect()
-      if (box?.width && box.height) frames.push([box.x, box.y, box.width, box.height])
-    }
-    let sampled = 0
-    const frame = () => {
-      if (!running) return
-      read()
-      sampled++
-      requestAnimationFrame(frame)
-    }
-    window.addEventListener('mouseup', () => requestAnimationFrame(frame), { once: true })
-    Object.assign(window, { readDragFrames: async () => {
-      while (sampled < 24) await new Promise(requestAnimationFrame)
-      running = false
-      return frames
-    } })
-  }, { selector, index })
-  return () => page.evaluate(() =>
-    (window as Window & { readDragFrames: () => Promise<number[][]> }).readDragFrames(),
+  await page.evaluate(
+    ({ selector, index }) => {
+      const frames: number[][] = []
+      let running = true
+      const read = () => {
+        const box = document.querySelectorAll(selector)[index]?.getBoundingClientRect()
+        if (box?.width && box.height) frames.push([box.x, box.y, box.width, box.height])
+      }
+      let sampled = 0
+      const frame = () => {
+        if (!running) return
+        read()
+        sampled++
+        requestAnimationFrame(frame)
+      }
+      window.addEventListener('mouseup', () => requestAnimationFrame(frame), { once: true })
+      Object.assign(window, {
+        readDragFrames: async () => {
+          while (sampled < 24) await new Promise(requestAnimationFrame)
+          running = false
+          return frames
+        },
+      })
+    },
+    { selector, index },
   )
+  return () =>
+    page.evaluate(() =>
+      (window as Window & { readDragFrames: () => Promise<number[][]> }).readDragFrames(),
+    )
+}
+
+async function measureDragMotion(page: Page, x: number, y: number, dx: number, dy: number) {
+  const cdp =
+    process.env.FORAOFFICE_DRAG_MEASURE && !sdkHostIsElectron
+      ? await page.context().newCDPSession(page)
+      : null
+  await cdp?.send('Performance.enable')
+  const stats = async () =>
+    Object.fromEntries(
+      (await cdp?.send('Performance.getMetrics'))?.metrics.map(({ name, value }) => [
+        name,
+        value,
+      ]) ?? [],
+    )
+  try {
+    const before = await stats()
+    for (let step = 1; step <= 24; step++) {
+      await page.mouse.move(x + (dx * step) / 24, y + (dy * step) / 24)
+      await page.evaluate(() => new Promise(requestAnimationFrame))
+    }
+    if (!cdp) return
+    const during = await stats()
+    const measures = Object.fromEntries(
+      ['LayoutCount', 'RecalcStyleCount', 'LayoutDuration', 'TaskDuration'].map((key) => [
+        key,
+        during[key] - before[key],
+      ]),
+    )
+    await test.info().attach('pointer preview metrics', {
+      body: JSON.stringify(measures),
+      contentType: 'application/json',
+    })
+  } finally {
+    await cdp?.detach()
+  }
 }
 
 for (const grip of ['column', 'row', 'corner'] as const) {
   test(`table ${grip} resize previews a dashed guide and applies geometry on release`, async () => {
     const bytes = Buffer.from(await buildDocx({ bodyXml: dragTable() }))
-    await withHostedDocument(bytes, async page => {
+    await withHostedDocument(bytes, async (page) => {
       const table = page.locator('.editor-scroll table.doc-table').first()
       const first = table.locator('tr').first().locator('td').first()
-      const sizes = () => table.evaluate(el => {
-        const r = (el as HTMLTableElement).rows[0]
-        return [r.cells[0].getBoundingClientRect().width, r.getBoundingClientRect().height, el.getBoundingClientRect().width]
-      })
-      if (grip === 'corner') await table.locator('tr').last().locator('td').last().scrollIntoViewIfNeeded()
+      const sizes = () =>
+        table.evaluate((el) => {
+          const r = (el as HTMLTableElement).rows[0]
+          return [
+            r.cells[0].getBoundingClientRect().width,
+            r.getBoundingClientRect().height,
+            el.getBoundingClientRect().width,
+          ]
+        })
+      if (grip === 'corner')
+        await table.locator('tr').last().locator('td').last().scrollIntoViewIfNeeded()
       const hover = grip === 'corner' ? table.locator('tr').last().locator('td').last() : first
       await hover.hover()
       const cell = (await first.boundingBox())!
-      let at = grip === 'row'
-        ? { x: cell.x + cell.width / 2, y: cell.y + cell.height - 1 }
-        : { x: cell.x + cell.width - 1, y: cell.y + cell.height / 2 }
+      let at =
+        grip === 'row'
+          ? { x: cell.x + cell.width / 2, y: cell.y + cell.height - 1 }
+          : { x: cell.x + cell.width - 1, y: cell.y + cell.height / 2 }
       if (grip === 'corner') {
         const handle = page.locator('.doc-table-resize')
         await expect(handle).toBeVisible()
@@ -1962,13 +2015,23 @@ for (const grip of ['column', 'row', 'corner'] as const) {
       await page.mouse.move(at.x, at.y)
       await page.mouse.down()
       const before = await sizes()
-      for (let step = 1; step <= 8; step++) {
-        await page.mouse.move(at.x + step * dx / 8, at.y + step * dy / 8)
-        expect(await sizes()).toEqual(before)
-      }
       const guide = page.locator('.doc-drag-guide')
+      await measureDragMotion(page, at.x, at.y, dx, dy)
+      expect(await sizes()).toEqual(before)
       await expect(guide).toBeVisible()
-      await expect(guide).toHaveCSS(grip === 'column' ? 'border-left-style' : 'border-top-style', 'dashed')
+      await expect(guide).toHaveCSS(
+        grip === 'column' ? 'border-left-style' : 'border-top-style',
+        'dashed',
+      )
+      await page.keyboard.press('Escape')
+      await page.mouse.up()
+      await expect(guide).toHaveCount(0)
+      expect(await sizes()).toEqual(before)
+      await hover.hover()
+      await page.mouse.move(at.x, at.y)
+      await page.mouse.down()
+      await page.mouse.move(at.x + dx, at.y + dy, { steps: 8 })
+      await expect(guide).toBeVisible()
       await page.mouse.up()
       await expect(guide).toHaveCount(0)
       const metric = grip === 'column' ? 0 : grip === 'row' ? 1 : 2
@@ -1981,7 +2044,7 @@ for (const grip of ['column', 'row', 'corner'] as const) {
 test('floating table uses an outline while moving and lands horizontally without a jump', async () => {
   const before = '<w:p><w:r><w:t>Table placement check</w:t></w:r></w:p>'
   const bytes = Buffer.from(await buildDocx({ bodyXml: before + dragTable(true) + before }))
-  await withHostedDocument(bytes, async page => {
+  await withHostedDocument(bytes, async (page) => {
     const selector = '.editor-scroll table.doc-table'
     const table = page.locator(selector).first()
     await table.locator('td').first().hover()
@@ -1993,7 +2056,7 @@ test('floating table uses an outline while moving and lands horizontally without
     const y = box.y + box.height / 2
     await page.mouse.move(x, y)
     await page.mouse.down()
-    await page.mouse.move(x + 36, y + 30, { steps: 10 })
+    await measureDragMotion(page, x, y, 36, 30)
     expect(await table.boundingBox()).toEqual(start)
     await expect(page.locator('.doc-drag-guide')).toHaveCSS('border-top-style', 'dashed')
     const frames = await trackDragFrames(page, selector)
@@ -2010,13 +2073,59 @@ test('floating table uses an outline while moving and lands horizontally without
     await expect(page.locator('.doc-drag-guide')).toHaveCount(0)
   })
 })
+test('drag matrix: floating table lands at the guide after scrolling', async () => {
+  const note = (i: number) => `<w:p><w:r><w:t>Morrow station log ${i}</w:t></w:r></w:p>`
+  const bytes = Buffer.from(
+    await buildDocx({
+      bodyXml:
+        note(0) + dragTable(true) + Array.from({ length: 64 }, (_, i) => note(i + 1)).join(''),
+    }),
+  )
+  await withHostedDocument(bytes, async (page) => {
+    const scroller = page.locator('.editor-scroll')
+    const table = scroller.locator('table.doc-table').first()
+    await table.locator('td').first().hover()
+    const handle = page.locator('.doc-table-handle')
+    await expect(handle).toBeVisible()
+    const box = (await handle.boundingBox())!
+    const x = box.x + box.width / 2
+    const y = box.y + box.height / 2
+    const initialScroll = await scroller.evaluate((el) => el.scrollTop)
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    await page.mouse.move(x + 36, y + 24, { steps: 6 })
+    const guide = page.locator('.doc-drag-guide')
+    await expect(guide).toBeVisible()
+    const target = (await guide.boundingBox())!
+    await page.mouse.wheel(0, 96)
+    await expect
+      .poll(() => scroller.evaluate((el) => el.scrollTop))
+      .toBeGreaterThan(initialScroll + 70)
+    expect(await guide.boundingBox()).toEqual(target)
+    const frames = await trackDragFrames(page, '.editor-scroll table.doc-table')
+    await page.mouse.up()
+    await expect(guide).toHaveCount(0)
+    const painted = await frames()
+    expect(painted).toHaveLength(24)
+    for (const [left, top] of painted) {
+      expect(Math.abs(left - target.x)).toBeLessThanOrEqual(2)
+      expect(Math.abs(top - target.y)).toBeLessThanOrEqual(2)
+    }
+  })
+})
+
 test('an in-flow table moves through the native drop target using the same outline', async () => {
   const paragraph = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`
-  const bytes = Buffer.from(await buildDocx({
-    bodyXml: paragraph('First paragraph') + dragTable(false, 2) +
-      paragraph('Between') + paragraph('Destination'),
-  }))
-  await withHostedDocument(bytes, async page => {
+  const bytes = Buffer.from(
+    await buildDocx({
+      bodyXml:
+        paragraph('First paragraph') +
+        dragTable(false, 2) +
+        paragraph('Between') +
+        paragraph('Destination'),
+    }),
+  )
+  await withHostedDocument(bytes, async (page) => {
     const table = page.locator('.editor-scroll table.doc-table').first()
     await table.locator('td').first().hover()
     const handle = await page.locator('.doc-table-handle').boundingBox()
@@ -2029,16 +2138,88 @@ test('an in-flow table moves through the native drop target using the same outli
     const endY = destination!.y + destination!.height / 2
     await page.mouse.move(x, y)
     await page.mouse.down()
-    await page.mouse.move(endX, endY, { steps: 10 })
+    await measureDragMotion(page, x, y, endX - x, endY - y)
     await page.mouse.move(endX + 2, endY)
     expect(await table.boundingBox()).toEqual(start)
     await expect(page.locator('.doc-drag-guide')).toBeVisible()
     await page.mouse.up()
     await expect(page.locator('.doc-drag-guide')).toHaveCount(0)
-    const blocks = await page.locator('.editor-scroll .ProseMirror').first().evaluate(el =>
-      [...el.children].filter(child => child.matches('p,table')).map(child => child.tagName === 'TABLE' ? 'table' : child.textContent),
-    )
+    const blocks = await page
+      .locator('.editor-scroll .ProseMirror')
+      .first()
+      .evaluate((el) =>
+        [...el.children]
+          .filter((child) => child.matches('p,table'))
+          .map((child) => (child.tagName === 'TABLE' ? 'table' : child.textContent)),
+      )
     expect(blocks).toEqual(['First paragraph', 'Between', 'table', 'Destination'])
+  })
+})
+
+test('drag matrix: inline table moves across a section break and reopens in the new section', async () => {
+  const portrait = '<w:pgSz w:w="9000" w:h="4500"/>'
+  const wide = '<w:pgSz w:w="10500" w:h="4500" w:orient="landscape"/>'
+  const margins = '<w:pgMar w:top="480" w:right="720" w:bottom="480" w:left="720"/>'
+  const original = Buffer.from(
+    await buildDocx({
+      bodyXml:
+        '<w:p><w:r><w:t>Juniper dispatch</w:t></w:r></w:p>' +
+        dragTable(false, 2) +
+        `<w:p><w:pPr><w:sectPr>${portrait}${margins}</w:sectPr></w:pPr></w:p>` +
+        '<w:p><w:r><w:t>Alder dispatch</w:t></w:r></w:p>' +
+        '<w:p><w:r><w:t>Alder destination</w:t></w:r></w:p>',
+      sectPrXml: `<w:sectPr>${wide}${margins}</w:sectPr>`,
+    }),
+  )
+  let saved: Buffer | undefined
+  const relatedBlocks = (page: Page) =>
+    page
+      .locator('.editor-scroll .ProseMirror')
+      .first()
+      .evaluate((el) =>
+        [...el.children].flatMap((child) => {
+          if (child.matches('table.doc-table')) return ['table']
+          if (
+            child.textContent === 'Juniper dispatch' ||
+            child.textContent === 'Alder dispatch' ||
+            child.textContent === 'Alder destination'
+          )
+            return [child.textContent]
+          return []
+        }),
+      )
+  await withHostedDocument(original, async (page) => {
+    const table = page.locator('.editor-scroll table.doc-table').first()
+    await table.locator('td').first().hover()
+    const grip = page.locator('.doc-table-handle')
+    const destination = page.getByText('Alder destination', { exact: true })
+    await expect(grip).toBeVisible()
+    await expect(destination).toBeInViewport()
+    const handle = (await grip.boundingBox())!
+    const finish = (await destination.boundingBox())!
+    const x = handle.x + handle.width / 2
+    const y = handle.y + handle.height / 2
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    await measureDragMotion(page, x, y, finish.x + 5 - x, finish.y + finish.height / 2 - y)
+    await page.mouse.move(finish.x + 7, finish.y + finish.height / 2)
+    await expect(page.locator('.doc-drag-guide')).toBeVisible()
+    await page.mouse.up()
+    await expect
+      .poll(() => relatedBlocks(page))
+      .toEqual(['Juniper dispatch', 'Alder dispatch', 'table', 'Alder destination'])
+    saved = Buffer.from(
+      await page.evaluate(async () => {
+        const { editor, fixture } = window as unknown as FixtureWindow
+        if (!(await editor.documents.save())) throw new Error('Unable to save moved table')
+        return fixture.saved
+      }),
+    )
+  })
+  await withHostedDocument(saved!, async (page) => {
+    await expect
+      .poll(() => relatedBlocks(page))
+      .toEqual(['Juniper dispatch', 'Alder dispatch', 'table', 'Alder destination'])
   })
 })
 
@@ -2250,7 +2431,7 @@ for (const { basis, direction, dropY } of [
         }
         await page.mouse.move(...pointer)
         await page.mouse.down()
-        await page.mouse.move(...target, { steps: 12 })
+        await measureDragMotion(page, ...pointer, target[0] - pointer[0], target[1] - pointer[1])
         const readFrames = await trackDragFrames(page, selector)
         await page.mouse.up()
         const frames = await readFrames()
@@ -2492,3 +2673,296 @@ for (const { basis, direction, zoomPct } of [
     })
   })
 }
+
+const gestureFixtures = [
+  { kind: 'block move', run: false, resize: false },
+  { kind: 'block resize', run: false, resize: true },
+  { kind: 'floating run move', run: true, resize: false },
+  { kind: 'floating run resize', run: true, resize: true },
+  { kind: 'inline run resize', run: true, resize: true, inline: true },
+] as const
+
+for (const gesture of gestureFixtures) {
+  const { kind, run, resize } = gesture
+  const inline = 'inline' in gesture
+  test(`drag matrix: picture ${kind} previews, cancels, commits and reopens`, async () => {
+    const note = '<w:r><w:t>Fictional layout notes for the Morrow observatory</w:t></w:r>'
+    const anchored = squareRightPicture(0, 300, 30, 96)
+    const picture = inline ? IMAGE_PARAGRAPH_XML : anchored
+    const bodyXml =
+      (run ? picture.replace('<w:p>', '<w:p>' + note) : picture + '<w:p>' + note + '</w:p>') +
+      Array.from(
+        { length: 24 },
+        (_, i) => '<w:p><w:r><w:t>Observatory log ' + i + '</w:t></w:r></w:p>',
+      ).join('')
+    const bytes = Buffer.from(await buildDocx({ withImage: true, bodyXml }))
+    const selector = run ? 'img.doc-inline-img' : resize ? '.doc-img-wrap' : 'img.doc-protected-img'
+    let savedBytes: number[] = []
+    let committed: number[] = []
+    await withHostedDocument(bytes, async (page) => {
+      const visual = page.locator('.editor-scroll').locator(selector).first()
+      await expect(visual).toBeVisible()
+      const box = (await visual.boundingBox())!
+      const bounds = async () => {
+        const { x, y, width, height } = (await visual.boundingBox())!
+        return [x, y, width, height].map(Math.round)
+      }
+      if (resize) await visual.click()
+      const grip =
+        run && !inline
+          ? page.locator('.doc-run-pic-frame .img-resize-handle-se')
+          : inline
+            ? page.locator('.doc-inline-pic .img-resize-handle-se')
+            : page.locator('.doc-img-wrap .img-resize-handle-se')
+      if (resize) await expect(grip.first()).toBeVisible()
+      const handle = resize ? (await grip.first().boundingBox())! : box
+      const x = handle.x + handle.width / 2
+      const y = handle.y + handle.height / 2
+      const start = await bounds()
+      const begin = async () => {
+        await page.mouse.move(x, y)
+        await page.mouse.down()
+        await page.evaluate(() => new Promise(requestAnimationFrame))
+      }
+      await begin()
+      await measureDragMotion(page, x, y, 48, 48)
+      const guide = page.locator('.doc-drag-guide')
+      if (resize) {
+        await expect(guide).toBeVisible({ timeout: 2000 })
+        expect(await bounds()).toEqual(start)
+      } else {
+        const enlargedOrMoved = (await bounds())[resize ? 2 : 0] - start[resize ? 2 : 0]
+        expect(enlargedOrMoved).toBeGreaterThan(25)
+      }
+      await page.keyboard.press('Escape')
+      await page.mouse.up()
+      await expect(guide).toHaveCount(0)
+      await expect.poll(bounds, { timeout: 1000 }).toEqual(start)
+
+      await begin()
+      await page.mouse.move(x + 48, y + 48, { steps: 8 })
+      await page.mouse.up()
+      const index = resize ? 2 : 0
+      await expect.poll(async () => (await bounds())[index] - start[index]).toBeGreaterThan(25)
+      committed = await bounds()
+      savedBytes = await page.evaluate(async () => {
+        const { editor, fixture } = window as unknown as FixtureWindow
+        if (!(await editor.documents.save())) throw new Error('Unable to save dragged picture')
+        return fixture.saved
+      })
+    })
+    await withHostedDocument(Buffer.from(savedBytes), async (page) => {
+      const visual = page.locator('.editor-scroll').locator(selector).first()
+      await expect(visual).toBeVisible()
+      await expect
+        .poll(async () => {
+          const { x, y, width, height } = (await visual.boundingBox())!
+          const actual = resize ? [width, height] : [x, y]
+          const expected = resize ? committed.slice(2) : committed.slice(0, 2)
+          return Math.max(...actual.map((value, i) => Math.abs(value - expected[i])))
+        })
+        .toBeLessThanOrEqual(2)
+    })
+  })
+}
+
+for (const { kind, grouped } of [false, true].flatMap((grouped) =>
+  (['move', 'resize', 'rotate'] as const).map((kind) => ({ kind, grouped })),
+)) {
+  test(`drag matrix: ${grouped ? 'grouped ' : ''}shape ${kind} cancels, commits and reopens`, async () => {
+    const shape = grouped
+      ? GROUPED_DRAWING
+      : buildShapeParagraphXml({ prst: 'roundRect', withTextbox: true, id: 42 }).replace(
+          '<wp:positionH relativeFrom="column"><wp:align>center</wp:align></wp:positionH>',
+          '<wp:positionH relativeFrom="column"><wp:posOffset>500000</wp:posOffset></wp:positionH>',
+        )
+    const bodyXml = shape + '<w:p><w:r><w:t>Model of a fictional weather shelter.</w:t></w:r></w:p>'
+    const bytes = Buffer.from(await buildDocx({ bodyXml }))
+    let saved: Buffer | undefined
+    let after: number[] = []
+    let afterAngle = ''
+    await withHostedDocument(bytes, async (page) => {
+      const visual = page.locator('.editor-scroll .doc-textbox').first()
+      await visual.click({ position: { x: 20, y: 20 } })
+      await expect(
+        visual.locator('xpath=ancestor::*[contains(@class, "doc-protected-textboxes")]'),
+      ).toHaveClass(/ProseMirror-selectednode/)
+      const turns = page.locator('.editor-scroll .box-rotator').first()
+      const locator = kind === 'move' ? visual : page.locator(`.box-${kind}-handle`).first()
+      await expect(locator).toBeVisible()
+      if (kind !== 'move')
+        await expect(locator).toHaveCSS('pointer-events', 'auto', { timeout: 2000 })
+      const bounds = async () => {
+        const box = (await visual.boundingBox())!
+        return [box.x, box.y, box.width, box.height].map(Math.round)
+      }
+      const start = await bounds()
+      const angle = () => turns.evaluate((el) => (el as HTMLElement).style.transform)
+      const originalAngle = await angle()
+      const grip = (await locator.boundingBox())!
+      const x = grip.x + (kind === 'move' ? 20 : grip.width / 2)
+      const y = grip.y + (kind === 'move' ? 20 : grip.height / 2)
+      const dx = kind === 'rotate' ? 120 : 48
+      const begin = async () => {
+        if (grouped && kind !== 'move') await visual.hover()
+        await page.mouse.move(x, y)
+        await page.mouse.down()
+        await page.evaluate(() => new Promise(requestAnimationFrame))
+      }
+      await begin()
+      await measureDragMotion(page, x, y, dx, 48)
+      if (kind === 'rotate') expect(await angle()).not.toEqual(originalAngle)
+      else if (kind === 'resize') {
+        await expect(page.locator('.doc-drag-guide')).toBeVisible({ timeout: 2000 })
+        expect(await bounds()).toEqual(start)
+      } else expect(await bounds()).not.toEqual(start)
+      await page.keyboard.press('Escape')
+      await page.mouse.up()
+      await expect.poll(bounds, { timeout: 1000 }).toEqual(start)
+      expect(await angle()).toEqual(originalAngle)
+      await expect(page.locator('.doc-drag-guide')).toHaveCount(0)
+      await begin()
+      await page.mouse.move(x + dx, y + 48, { steps: 8 })
+      await page.mouse.up()
+      if (kind === 'rotate') await expect.poll(angle).not.toEqual(originalAngle)
+      else await expect.poll(bounds).not.toEqual(start)
+      after = await bounds()
+      afterAngle = await angle()
+      if (kind === 'move') {
+        expect(Math.abs(after[0] - start[0] - dx)).toBeLessThanOrEqual(2)
+        expect(Math.abs(after[1] - start[1] - 48)).toBeLessThanOrEqual(2)
+      }
+      saved = Buffer.from(
+        await page.evaluate(async () => {
+          const { editor, fixture } = window as unknown as FixtureWindow
+          if (!(await editor.documents.save())) throw new Error('Unable to save dragged shape')
+          return fixture.saved
+        }),
+      )
+    })
+    await withHostedDocument(saved!, async (page) => {
+      const visual = page.locator('.editor-scroll .doc-textbox').first()
+      const turn = page.locator('.editor-scroll .box-rotator').first()
+      await expect(visual).toBeVisible()
+      await expect.poll(() => turn.evaluate((el) => el.style.transform)).toEqual(afterAngle)
+      await expect
+        .poll(async () => {
+          const box = (await visual.boundingBox())!
+          return Math.max(
+            ...[box.x, box.y, box.width, box.height].map((value, i) => Math.abs(value - after[i])),
+          )
+        })
+        .toBeLessThanOrEqual(2)
+    })
+  })
+}
+
+for (const kind of ['move', 'resize'] as const) {
+  test(`drag matrix: floating header picture ${kind} cancels and commits`, async () => {
+    const headerXml = squareRightPicture(0, 180, 22, 48)
+      .replaceAll('relativeFrom="margin"', 'relativeFrom="page"')
+      .replace('<wp:wrapSquare wrapText="left"/>', '<wp:wrapNone/>')
+    const zip = await JSZip.loadAsync(await buildDocx({ withImage: true, headerXml }))
+    zip.file(
+      'word/_rels/header1.xml.rels',
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId10" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/></Relationships>',
+    )
+    const bytes = await zip.generateAsync({ type: 'nodebuffer' })
+    let saved: Buffer | undefined
+    let after: number[] = []
+    await withHostedDocument(bytes, async (page) => {
+      const visual = page.locator('.page-hf-float-img').first()
+      await expect(visual).toBeVisible()
+      const box = (await visual.boundingBox())!
+      await page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2)
+      const frame = page.locator('.hf-float-frame')
+      await expect(frame).toBeVisible()
+      const locator = kind === 'resize' ? frame.locator('.img-resize-handle-se') : visual
+      const handle = (await locator.boundingBox())!
+      const x = handle.x + handle.width / 2
+      const y = handle.y + handle.height / 2
+      const bounds = async () => {
+        const rect = (await visual.boundingBox())!
+        return [rect.x, rect.y, rect.width, rect.height].map(Math.round)
+      }
+      const start = await bounds()
+      const begin = async () => {
+        await page.mouse.move(x, y)
+        await page.mouse.down()
+        await page.evaluate(() => new Promise(requestAnimationFrame))
+      }
+      await begin()
+      await measureDragMotion(page, x, y, 48, 48)
+      if (kind === 'resize') {
+        await expect(page.locator('.doc-drag-guide')).toBeVisible({ timeout: 2000 })
+        expect(await bounds()).toEqual(start)
+      }
+      await page.keyboard.press('Escape')
+      await page.mouse.up()
+      await expect.poll(bounds, { timeout: 1000 }).toEqual(start)
+      await begin()
+      await page.mouse.move(x + 48, y + 48, { steps: 8 })
+      await page.mouse.up()
+      const i = kind === 'resize' ? 2 : 0
+      await expect.poll(async () => (await bounds())[i] - start[i]).toBeGreaterThan(25)
+      after = await bounds()
+      saved = Buffer.from(
+        await page.evaluate(async () => {
+          const { editor, fixture } = window as unknown as FixtureWindow
+          if (!(await editor.documents.save())) throw new Error('Unable to save edited header')
+          return fixture.saved
+        }),
+      )
+    })
+    await withHostedDocument(saved!, async (page) => {
+      const visual = page.locator('.page-hf-float-img').first()
+      await expect(visual).toBeVisible()
+      const box = (await visual.boundingBox())!
+      for (const [i, value] of [box.x, box.y, box.width, box.height].entries()) {
+        expect(Math.abs(value - after[i])).toBeLessThanOrEqual(2)
+      }
+    })
+  })
+}
+
+test('drag matrix: floating run picture follows the pointer during scrolling and lands there', async () => {
+  const picture = squareRightPicture(0, 300, 32, 96).replace(
+    '<w:p>',
+    '<w:p><w:r><w:t>Fictional observatory records</w:t></w:r>',
+  )
+  const bodyXml =
+    picture +
+    Array.from(
+      { length: 65 },
+      (_, i) => `<w:p><w:r><w:t>Morrow station observation ${i}</w:t></w:r></w:p>`,
+    ).join('')
+  const bytes = Buffer.from(await buildDocx({ bodyXml, withImage: true }))
+  await withHostedDocument(bytes, async (page) => {
+    const scroller = page.locator('.editor-scroll')
+    const selector = '.editor-scroll img.doc-inline-img'
+    const visual = page.locator(selector).first()
+    const old = (await visual.boundingBox())!
+    const x = old.x + old.width / 2
+    const y = old.y + old.height / 2
+    const initialScroll = await scroller.evaluate((el) => el.scrollTop)
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    await page.mouse.move(x + 38, y + 22, { steps: 6 })
+    const target = (await visual.boundingBox())!
+    await page.mouse.wheel(0, 96)
+    await expect
+      .poll(() => scroller.evaluate((el) => el.scrollTop))
+      .toBeGreaterThan(initialScroll + 70)
+    const distance = async () => {
+      const box = (await visual.boundingBox())!
+      return Math.max(Math.abs(box.x - target.x), Math.abs(box.y - target.y))
+    }
+    await expect.poll(distance, { timeout: 1000 }).toBeLessThanOrEqual(2)
+    const after = await trackDragFrames(page, selector)
+    await page.mouse.up()
+    for (const [left, top] of await after()) {
+      expect(Math.abs(left - target.x)).toBeLessThanOrEqual(2)
+      expect(Math.abs(top - target.y)).toBeLessThanOrEqual(2)
+    }
+  })
+})

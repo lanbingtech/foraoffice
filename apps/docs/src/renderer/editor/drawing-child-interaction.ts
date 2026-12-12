@@ -4,6 +4,8 @@ import { Plugin } from '@tiptap/pm/state'
 import type { TextboxDisplay } from '@genoffice/docx-engine'
 import { selectBoxAt } from './selected-box'
 import { drawingLineSize } from './drawing-line'
+import { createDragGuide } from './drag-guide'
+import { trackMouseGesture } from './mouse-gesture'
 
 export function drawingChildInteraction(): Plugin {
   let cancelActive: (() => void) | null = null
@@ -57,8 +59,16 @@ export function drawingChildInteraction(): Plugin {
             Math.PI
           const startAngle = angle(event)
           const transform = rotator.style.transform
-          const originalWidth = el.style.width
-          const originalHeight = el.style.height
+          const guide = resize
+            ? createDragGuide(
+                el.ownerDocument,
+                'outline',
+                rect.left,
+                rect.top,
+                rect.width,
+                rect.height,
+              )
+            : null
           let changed = false
           let patch: Partial<TextboxDisplay> = {}
           const onMove = (e: MouseEvent) => {
@@ -83,8 +93,7 @@ export function drawingChildInteraction(): Plugin {
               const h = box.heightPx === 0 ? 0 : Math.max(8, (box.heightPx ?? 113) + localY)
               patch = { widthPx: w, heightPx: h, minHeightPx: h }
               const size = box.lineStyle ? drawingLineSize({ ...box, ...patch }) : { w, h }
-              el.style.width = `${Math.max(8, size.w)}px`
-              el.style.height = `${Math.max(8, size.h)}px`
+              guide?.show(0, 0, Math.max(8, size.w) * zoom, Math.max(8, size.h) * zoom)
             } else {
               patch = {
                 offsetXEmu: (box.offsetXEmu ?? 0) + Math.round(dx * 9525),
@@ -94,10 +103,7 @@ export function drawingChildInteraction(): Plugin {
             }
           }
           const onUp = (e: MouseEvent) => {
-            if (view.state.doc !== gestureDoc || !view.editable) {
-              cancelActive?.()
-              return
-            }
+            if (view.state.doc !== gestureDoc || !view.editable) return cleanup()
             onMove(e)
             cleanup()
             if (!changed) return
@@ -116,20 +122,11 @@ export function drawingChildInteraction(): Plugin {
             )
           }
           const cleanup = () => {
-            window.removeEventListener('mousemove', onMove)
-            window.removeEventListener('mouseup', onUp)
-            window.removeEventListener('blur', cleanup)
             rotator.style.transform = transform
-            if (view.state.doc === gestureDoc) {
-              el.style.width = originalWidth
-              el.style.height = originalHeight
-            }
+            guide?.remove()
             cancelActive = null
           }
-          cancelActive = cleanup
-          window.addEventListener('mousemove', onMove)
-          window.addEventListener('mouseup', onUp)
-          window.addEventListener('blur', cleanup)
+          cancelActive = trackMouseGesture(window, { move: onMove, commit: onUp, cancel: cleanup })
           return true
         },
       },

@@ -136,3 +136,26 @@ A/B alone never declares a performance win or regression.
 ```sh
 node --test benchmarks/docs/*.test.mjs
 ```
+
+## Drag interaction checks
+
+The table `selection` and `resize` cases above use the frozen `fixture-v1.docx`.
+The SDK suite also exercises short synthetic documents that isolate the actual
+pointer gestures for tables, pictures and shapes. It checks cancellation,
+drop geometry, persisted edits, and selected cross-page and scroll paths.
+Use the same cases and three repetitions for each build.
+
+```sh
+FORAOFFICE_DRAG_MEASURE=1 FORAOFFICE_DRAG_SDK_DIR=/path/to/embedded \
+  npx playwright test --config e2e/playwright.config.ts e2e/docs-sdk-safe-editing.spec.ts \
+  --grep 'drag matrix:|table (column|row|corner) resize previews|floating table uses|an in-flow table moves|cross-page picture drag|picture drag with wheel|mouse and MCP position' \
+  --repeat-each=3 --reporter=json
+```
+
+Run without `FORAOFFICE_DRAG_MEASURE` with `FORAOFFICE_SDK_TEST_HOST=electron`
+to exercise the same functional checks in an Electron host. Chromium CDP
+attachments record layout count, style recalculation count, layout CPU
+time and task CPU time over 24 pointer moves with one animation frame per
+move. Release checks observe the table or picture in subsequent frames or
+inspect the saved and reopened document. Keep per-case samples and ranges
+when comparing builds.

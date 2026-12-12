@@ -17,6 +17,8 @@ import { Editor, Extension, Node } from '@tiptap/core'
 import { SHAPE_INLINE_WRAP } from './floating-z-order'
 import { standalonePictureOffsetPatch } from './picture-layout'
 import { COMMIT_GEOMETRY, dragPaperAt } from './geometry-edit'
+import { captureDragScroll, trackMouseGesture } from './mouse-gesture'
+import { createDragGuide } from './drag-guide'
 import { selectBoxAt, selectedBoxPlugin } from './selected-box'
 import { drawingChildInteraction } from './drawing-child-interaction'
 import { drawingLineSize } from './drawing-line'
@@ -5882,8 +5884,8 @@ function canvasZoomOf(el: Element): number {
 /**
  * Word-style handle drag on a run picture: corners keep the aspect ratio,
  * edges free one side. A floating picture placed by offsets also shifts on a
- * west / north drag, so the opposite edge stays put. onPreview runs after
- * every live frame (the floating picture's handle overlay follows it).
+ * west / north drag, so the opposite edge stays put. The guide stays out
+ * of the text flow until the new extent is committed.
  */
 function startRunPictureResize(
   view: EditorView,
@@ -5891,7 +5893,6 @@ function startRunPictureResize(
   img: HTMLImageElement,
   direction: ImageResizeHandle,
   event: MouseEvent,
-  onPreview?: () => void,
 ): boolean {
   const zoom = canvasZoomOf(img)
   const attrs = view.state.doc.nodeAt(pos)?.attrs ?? {}
@@ -5917,19 +5918,23 @@ function startRunPictureResize(
     if (west || east) return { w: Math.max(12, startW + (west ? -dx : dx)), h: startH }
     return { w: startW, h: Math.max(12, startH + (north ? -dy : dy)) }
   }
-  const priorStyle = img.getAttribute('style')
+  const rect = img.getBoundingClientRect()
+  const guide = createDragGuide(
+    img.ownerDocument,
+    'outline',
+    rect.left,
+    rect.top,
+    rect.width,
+    rect.height,
+  )
+  const dragDocument = view.state.doc
   const onMove = (e: MouseEvent) => {
     const { w, h } = sizeAt(e)
-    img.style.width = `${w}px`
-    img.style.height = `${h}px`
-    img.style.maxWidth = 'none'
-    onPreview?.()
+    guide.show(west ? (startW - w) * zoom : 0, north ? (startH - h) * zoom : 0, w * zoom, h * zoom)
   }
   const onUp = (e: MouseEvent) => {
-    window.removeEventListener('mousemove', onMove)
-    window.removeEventListener('mouseup', onUp)
-    if (priorStyle == null) img.removeAttribute('style')
-    else img.setAttribute('style', priorStyle)
+    guide.remove()
+    if (view.isDestroyed || view.state.doc !== dragDocument) return
     const { w, h } = sizeAt(e)
     const node = view.state.doc.nodeAt(pos)
     if (!node || node.type.name !== 'docInlineImage') return
@@ -5948,8 +5953,7 @@ function startRunPictureResize(
     const tr = view.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, ...next })
     view.dispatch(tr.setSelection(NodeSelection.create(tr.doc, pos)))
   }
-  window.addEventListener('mousemove', onMove)
-  window.addEventListener('mouseup', onUp)
+  trackMouseGesture(window, { move: onMove, commit: onUp, cancel: guide.remove })
   return true
 }
 
@@ -6042,26 +6046,44 @@ function startRunPictureDrag(view: EditorView, event: MouseEvent): boolean {
   // rot/flip (and a front/behind picture's own offset) live on the transform:
   // the drag translate composes in front of it and it comes back on drop
   const baseTransform = img.style.transform
+  const dragDocument = view.state.doc
+  const { scroller, scrollOffset } = captureDragScroll(img)
   let dragging = false
-  const onMove = (e: MouseEvent) => {
-    const dx = (e.clientX - startX) / zoom
-    const dy = (e.clientY - startY) / zoom
+  let pointerX = startX
+  let pointerY = startY
+  const paint = () => {
+    if (view.isDestroyed || view.state.doc !== dragDocument || !view.dom.contains(img))
+      return cancel()
+    const dx = (pointerX - startX) / zoom
+    const dy = (pointerY - startY) / zoom
     if (!dragging && Math.abs(dx) < 3 && Math.abs(dy) < 3) return
     dragging = true
+    const scroll = scrollOffset()
     document.body.classList.add('docs-run-pic-dragging')
-    img.style.transform = `translate(${dx}px, ${dy}px)${baseTransform ? ` ${baseTransform}` : ''}`
+    img.style.transform = `translate(${dx + scroll.x / zoom}px, ${dy + scroll.y / zoom}px)${baseTransform ? ` ${baseTransform}` : ''}`
   }
-  const onUp = (e: MouseEvent) => {
-    window.removeEventListener('mousemove', onMove)
-    window.removeEventListener('mouseup', onUp)
+  const onMove = (e: MouseEvent) => {
+    pointerX = e.clientX
+    pointerY = e.clientY
+    paint()
+  }
+  const onScroll = () => {
+    if (dragging) paint()
+  }
+  const cleanup = () => {
+    scroller?.removeEventListener('scroll', onScroll)
     img.style.transform = baseTransform
     document.body.classList.remove('docs-run-pic-dragging')
-    if (!dragging) return
+  }
+  const onUp = (e: MouseEvent) => {
+    cleanup()
+    if (!dragging || view.isDestroyed || view.state.doc !== dragDocument) return
     const current = view.state.doc.nodeAt(pos)
     if (current?.type.name !== 'docInlineImage' || !current.attrs.wrap) return
     const attrs = current.attrs
-    const dx = (e.clientX - startX) / zoom
-    const dy = (e.clientY - startY) / zoom
+    const scroll = scrollOffset()
+    const dx = (e.clientX - startX + scroll.x) / zoom
+    const dy = (e.clientY - startY + scroll.y) / zoom
     const dropLeft = startRect.left + (e.clientX - startX)
     const dropTop = startRect.top + (e.clientY - startY)
     const wrap = String(attrs.wrap)
@@ -6099,8 +6121,8 @@ function startRunPictureDrag(view: EditorView, event: MouseEvent): boolean {
     view.dispatch(tr.setSelection(NodeSelection.create(tr.doc, pos)))
     settleDroppedImage(view, pos, dropLeft, dropTop, zoom)
   }
-  window.addEventListener('mousemove', onMove)
-  window.addEventListener('mouseup', onUp)
+  const cancel = trackMouseGesture(window, { move: onMove, commit: onUp, cancel: cleanup })
+  scroller?.addEventListener('scroll', onScroll, { passive: true })
   return true
 }
 
@@ -6168,7 +6190,7 @@ function floatingRunPicturePlugin(): Plugin {
         // keeps the focus (and so the selection) in the editor
         event.preventDefault()
         event.stopPropagation()
-        startRunPictureResize(view, hit.pos, hit.img, direction, event, place)
+        startRunPictureResize(view, hit.pos, hit.img, direction, event)
       }
       window.addEventListener('scroll', schedule, true)
       window.addEventListener('resize', schedule)
@@ -6246,14 +6268,22 @@ function imageResizePlugin(): Plugin {
               w: Math.min(maxW, Math.max(minW, startW + (e.clientX - startX) / zoom)),
               h: lockH ? startH : Math.max(minH, startH + (e.clientY - startY) / zoom),
             })
+            const guide = createDragGuide(
+              boxEl.ownerDocument,
+              'outline',
+              startRect.left,
+              startRect.top,
+              startRect.width,
+              startRect.height,
+            )
+            const dragDocument = view.state.doc
             const onMove = (e: MouseEvent) => {
               const { w, h } = sizeAt(e)
-              boxEl.style.width = `${w}px`
-              boxEl.style.height = `${h}px`
+              guide.show(0, 0, w * zoom, h * zoom)
             }
             const onUp = (e: MouseEvent) => {
-              window.removeEventListener('mousemove', onMove)
-              window.removeEventListener('mouseup', onUp)
+              guide.remove()
+              if (view.isDestroyed || view.state.doc !== dragDocument) return
               const { w, h } = sizeAt(e)
               const node = view.state.doc.nodeAt(boxPos)
               if (!node) return
@@ -6291,8 +6321,7 @@ function imageResizePlugin(): Plugin {
                 }),
               )
             }
-            window.addEventListener('mousemove', onMove)
-            window.addEventListener('mouseup', onUp)
+            trackMouseGesture(window, { move: onMove, commit: onUp, cancel: guide.remove })
             return true
           }
           const handle = target.closest('.img-resize-handle') as HTMLElement | null
@@ -6327,20 +6356,16 @@ function imageResizePlugin(): Plugin {
           const startW = modelW > 0 ? modelW : imageBox.offsetWidth || img.offsetWidth
           const startH = modelH > 0 ? modelH : imageBox.offsetHeight || img.offsetHeight
           if (!(startW > 0) || !(startH > 0)) return false
-          const priorBoxStyle = imageBox.getAttribute('style')
-          const priorImgStyle = img.getAttribute('style')
-          const cropped = imageBox.classList.contains('doc-img-crop')
-          const startImgW = parseFloat(img.style.width) || img.offsetWidth || startW
-          const startImgH = parseFloat(img.style.height) || img.offsetHeight || startH
-          const startImgLeft = parseFloat(img.style.left) || 0
-          const startImgTop = parseFloat(img.style.top) || 0
-          const pxLeft = /^-?\d+(?:\.\d+)?px$/.test(imageBox.style.left)
-            ? parseFloat(imageBox.style.left)
-            : null
-          const pxTop = /^-?\d+(?:\.\d+)?px$/.test(imageBox.style.top)
-            ? parseFloat(imageBox.style.top)
-            : null
-          const shiftsInFlow = imageBox.style.position !== 'absolute'
+          const rect = imageBox.getBoundingClientRect()
+          const guide = createDragGuide(
+            imageBox.ownerDocument,
+            'outline',
+            rect.left,
+            rect.top,
+            rect.width,
+            rect.height,
+          )
+          const dragDocument = view.state.doc
           const startX = event.clientX
           const startY = event.clientY
           const west = direction.includes('w')
@@ -6378,45 +6403,17 @@ function imageResizePlugin(): Plugin {
             }
           }
 
-          const restorePreview = () => {
-            if (priorBoxStyle === null) imageBox.removeAttribute('style')
-            else imageBox.setAttribute('style', priorBoxStyle)
-            if (priorImgStyle === null) img.removeAttribute('style')
-            else img.setAttribute('style', priorImgStyle)
-          }
           const onMove = (e: MouseEvent) => {
             const { w, h, shiftX, shiftY } = geometryAt(e)
-            imageBox.style.width = `${w}px`
-            imageBox.style.height = `${h}px`
-            if (pxLeft !== null) imageBox.style.left = `${pxLeft + shiftX}px`
-            else if (west && shiftsInFlow) imageBox.style.left = `${shiftX}px`
-            if (pxTop !== null) imageBox.style.top = `${pxTop + shiftY}px`
-            else if (north && shiftsInFlow) imageBox.style.top = `${shiftY}px`
-            if (cropped) {
-              const sx = w / startW
-              const sy = h / startH
-              img.style.left = `${startImgLeft * sx}px`
-              img.style.top = `${startImgTop * sy}px`
-              img.style.width = `${startImgW * sx}px`
-              img.style.height = `${startImgH * sy}px`
-            } else {
-              img.style.width = `${w}px`
-              img.style.height = `${h}px`
-            }
+            guide.show(shiftX * zoom, shiftY * zoom, w * zoom, h * zoom)
           }
           const onUp = (e: MouseEvent) => {
-            window.removeEventListener('mousemove', onMove)
-            window.removeEventListener('mouseup', onUp)
-            // A plain click on the handle must not rewrite the stored size
-            if (Math.abs(e.clientX - startX) < 2 && Math.abs(e.clientY - startY) < 2) {
-              restorePreview()
-              return
-            }
+            guide.remove()
+            if (view.isDestroyed || view.state.doc !== dragDocument) return
+            // A plain click on the handle must not rewrite the stored size.
+            if (Math.abs(e.clientX - startX) < 2 && Math.abs(e.clientY - startY) < 2) return
             const node = view.state.doc.nodeAt(pos)
-            if (!node) {
-              restorePreview()
-              return
-            }
+            if (!node) return
             const geometry = geometryAt(e)
             const w = Math.round(geometry.w)
             const h = Math.round(geometry.h)
@@ -6435,8 +6432,7 @@ function imageResizePlugin(): Plugin {
             }
             view.dispatch(view.state.tr.setNodeMarkup(pos, undefined, attrs))
           }
-          window.addEventListener('mousemove', onMove)
-          window.addEventListener('mouseup', onUp)
+          trackMouseGesture(window, { move: onMove, commit: onUp, cancel: guide.remove })
           return true
         },
       },
@@ -6500,18 +6496,17 @@ function shapeRotatePlugin(): Plugin {
             return e.shiftKey ? (Math.round(deg / 15) * 15) % 360 : deg
           }
           const baseTransform = turnEl.style.transform
-          let deg = startRot
+          const dragDocument = view.state.doc
+          const cleanup = () => {
+            turnEl.style.transform = baseTransform
+          }
           const onMove = (e: MouseEvent) => {
-            deg = angleAt(e)
-            turnEl.style.transform = `rotate(${deg}deg)`
+            turnEl.style.transform = `rotate(${angleAt(e)}deg)`
           }
           const onUp = (e: MouseEvent) => {
-            window.removeEventListener('mousemove', onMove)
-            window.removeEventListener('mouseup', onUp)
-            deg = angleAt(e)
-            // drop the drag preview; a real turn is re-rendered from the model
-            // attrs by the node view, a click without a turn restores the box
-            turnEl.style.transform = baseTransform
+            cleanup()
+            if (view.isDestroyed || view.state.doc !== dragDocument) return
+            const deg = angleAt(e)
             if (deg === startRot) return
             const currentNode = view.state.doc.nodeAt(pos)
             const currentBoxes = currentNode?.attrs.textboxes as TextboxDisplay[] | null
@@ -6526,8 +6521,7 @@ function shapeRotatePlugin(): Plugin {
             // keep the shape selected so the handles stay reachable
             view.dispatch(tr.setSelection(NodeSelection.create(tr.doc, pos)))
           }
-          window.addEventListener('mousemove', onMove)
-          window.addEventListener('mouseup', onUp)
+          trackMouseGesture(window, { move: onMove, commit: onUp, cancel: cleanup })
           return true
         },
       },
@@ -7011,13 +7005,7 @@ function floatingObjectDragPlugin(): Plugin {
           if (isPictureBox && boxes.length > 1) return true
 
           const zoom = displayedCanvasScale(wrapper.closest<HTMLElement>('.doc-zoom'))
-          const scroller = isImage ? wrapper.closest<HTMLElement>('.editor-scroll') : null
-          const startScrollX = scroller?.scrollLeft ?? 0
-          const startScrollY = scroller?.scrollTop ?? 0
-          const scrollOffset = () => ({
-            x: (scroller?.scrollLeft ?? 0) - startScrollX,
-            y: (scroller?.scrollTop ?? 0) - startScrollY,
-          })
+          const { scroller, scrollOffset } = captureDragScroll(wrapper)
           const dragDocument = view.state.doc
           const startX = event.clientX
           const startY = event.clientY
@@ -7141,7 +7129,7 @@ function floatingObjectDragPlugin(): Plugin {
               view.state.doc !== dragDocument ||
               !view.dom.contains(wrapper)
             ) {
-              return cleanup()
+              return cancel()
             }
             const dx = pointerX - startX
             const dy = pointerY - startY
@@ -7189,9 +7177,6 @@ function floatingObjectDragPlugin(): Plugin {
             if (dragging) paintDrag()
           }
           const cleanup = () => {
-            window.removeEventListener('mousemove', onMove)
-            window.removeEventListener('mouseup', onUp)
-            window.removeEventListener('blur', cleanup)
             scroller?.removeEventListener('scroll', onScroll)
             if (visual) visual.style.transform = baseTransform
             if (anchorMarker) {
@@ -7280,15 +7265,47 @@ function floatingObjectDragPlugin(): Plugin {
             )
 
             if (isTextbox) {
+              const box = boxes.length === 1 ? boxes[0] : null
+              // A wrapped shape is positioned by its carrier, not by the
+              // paragraph transform used by shapes in the text flow.
+              const ownsPosition = box && (box.wrapSide || box.floating)
+              const shapeX = ownsPosition
+                ? (box.offsetXEmu ??
+                    attrX ??
+                    Math.round(
+                      ((startVisualRect.left - wrapperStartRect.left) / zoom) * EMU_PER_PX,
+                    )) + Math.round(dx * EMU_PER_PX)
+                : newX
+              const movedY = (box?.offsetYEmu ?? attrY ?? 0) + Math.round(dy * EMU_PER_PX)
+              const shapeY = ownsPosition ? (box.wrapSide ? Math.max(0, movedY) : movedY) : newY
+              const shapeBoxes = ownsPosition
+                ? [
+                    {
+                      ...box,
+                      offsetXEmu: shapeX,
+                      offsetYEmu: shapeY,
+                      wrapEdgePx: box.wrapSide
+                        ? (box.wrapEdgePx ?? 0) + (box.wrapSide === 'right' ? -dx : dx)
+                        : box.wrapEdgePx,
+                      bandTopPx: box.bandTopPx === undefined ? undefined : box.bandTopPx + dy,
+                      bandBottomPx:
+                        box.bandBottomPx === undefined ? undefined : box.bandBottomPx + dy,
+                    },
+                  ]
+                : currentNode.attrs.textboxes
               view.dispatch(
-                view.state.tr.setNodeMarkup(pos, undefined, {
-                  ...currentNode.attrs,
-                  imageWrap:
-                    currentNode.attrs.imageWrap && currentNode.attrs.imageWrap !== SHAPE_INLINE_WRAP
-                      ? currentNode.attrs.imageWrap
-                      : 'square-left',
-                  ...standalonePictureOffsetPatch(newX, newY),
-                }),
+                view.state.tr
+                  .setNodeMarkup(pos, undefined, {
+                    ...currentNode.attrs,
+                    textboxes: shapeBoxes,
+                    imageWrap:
+                      currentNode.attrs.imageWrap &&
+                      currentNode.attrs.imageWrap !== SHAPE_INLINE_WRAP
+                        ? currentNode.attrs.imageWrap
+                        : 'square-left',
+                    ...standalonePictureOffsetPatch(shapeX, shapeY),
+                  })
+                  .setMeta(COMMIT_GEOMETRY, true),
               )
             } else {
               // pictures keep their wrap kind, but square/tight/through (and
@@ -7370,9 +7387,7 @@ function floatingObjectDragPlugin(): Plugin {
             }
           }
 
-          window.addEventListener('mousemove', onMove)
-          window.addEventListener('mouseup', onUp)
-          window.addEventListener('blur', cleanup)
+          const cancel = trackMouseGesture(window, { move: onMove, commit: onUp, cancel: cleanup })
           scroller?.addEventListener('scroll', onScroll, { passive: true })
           return true
         },

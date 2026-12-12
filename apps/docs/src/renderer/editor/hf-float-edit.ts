@@ -6,6 +6,8 @@
  * paint over it), so presses are hit-tested against the pictures' boxes.
  */
 import { displayedCanvasScale } from '../canvas-scale'
+import { createDragGuide } from './drag-guide'
+import { trackMouseGesture } from './mouse-gesture'
 import type { HfPictureEdit } from '@genoffice/docx-engine'
 import type { HfView } from '../doc-state'
 
@@ -84,6 +86,7 @@ export function installHfFloatEdit(opts: {
   let awaitingOpen = false
   let frame: HTMLDivElement | null = null
   let raf = 0
+  let cancelGesture: (() => void) | null = null
   let swallowDblClick = false
   /** a committed edit drawn on its element until pagination replaces the element */
   let shown: {
@@ -204,13 +207,13 @@ export function installHfFloatEdit(opts: {
     schedule()
   }
 
-  /** drag (move or resize) with a live preview on the element itself */
+  /** Move by translation and preview new extents outside the page. */
   const track = (
     e: MouseEvent,
     el: HTMLElement,
     target: HfFloatTarget,
     next: (start: HfBox, dx: number, dy: number) => HfBox,
-    threshold: number,
+    resizing: boolean,
   ) => {
     // where the element is laid out, and where the picture shows: an edit
     // committed a moment ago is still a preview until the pass re-places it
@@ -221,7 +224,11 @@ export function installHfFloatEdit(opts: {
     const zoom = zoomOf(el)
     const x0 = e.clientX
     const y0 = e.clientY
-    let active = threshold === 0
+    let active = resizing
+    const rect = el.getBoundingClientRect()
+    const guide = resizing
+      ? createDragGuide(el.ownerDocument, 'outline', rect.left, rect.top, rect.width, rect.height)
+      : null
     const prior = { translate: el.style.translate, width: el.style.width, height: el.style.height }
     const restore =
       pending?.restore ??
@@ -238,18 +245,40 @@ export function installHfFloatEdit(opts: {
     }
     const editAt = (ev: MouseEvent) =>
       next(start, (ev.clientX - x0) / zoom, (ev.clientY - y0) / zoom)
+    const cleanup = () => {
+      document.body.classList.remove('docs-run-pic-dragging')
+      guide?.remove()
+      cancelGesture = null
+    }
+    const cancel = () => {
+      cleanup()
+      if (pending) {
+        draw(start)
+        shown = pending
+      } else restore()
+    }
     const onMove = (ev: MouseEvent) => {
+      if (!el.isConnected || !opts.editing() || !opts.editable()) return cancelGesture?.()
       if (!active) {
-        if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < threshold) return
+        if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < DRAG_THRESHOLD_PX) return
         active = true
       }
       document.body.classList.add('docs-run-pic-dragging')
-      draw(editAt(ev))
+      const box = editAt(ev)
+      if (guide) {
+        guide.show(
+          (box.posXPx - start.posXPx) * zoom,
+          (box.posYPx - start.posYPx) * zoom,
+          box.widthPx * zoom,
+          box.heightPx * zoom,
+        )
+      } else {
+        el.style.translate = `${box.posXPx - laid.posXPx}px ${box.posYPx - laid.posYPx}px`
+      }
     }
     const onUp = (ev: MouseEvent) => {
-      window.removeEventListener('mousemove', onMove, true)
-      window.removeEventListener('mouseup', onUp, true)
-      document.body.classList.remove('docs-run-pic-dragging')
+      if (!el.isConnected || !opts.editing() || !opts.editable()) return cancel()
+      cleanup()
       const box = active ? editAt(ev) : null
       const movedX = box != null && Math.abs(box.posXPx - start.posXPx) >= 0.5
       const movedY = box != null && Math.abs(box.posYPx - start.posYPx) >= 0.5
@@ -274,12 +303,12 @@ export function installHfFloatEdit(opts: {
         restore()
         return
       }
-      // the preview stays until pagination swaps in the re-placed element
+      // The committed box stays visible until pagination replaces the element.
+      draw(box)
       shown = { el, target, box, restore }
       watch()
     }
-    window.addEventListener('mousemove', onMove, true)
-    window.addEventListener('mouseup', onUp, true)
+    cancelGesture = trackMouseGesture(window, { move: onMove, commit: onUp, cancel, capture: true })
   }
 
   const startMove = (e: MouseEvent, el: HTMLElement, target: HfFloatTarget) =>
@@ -288,7 +317,7 @@ export function installHfFloatEdit(opts: {
       el,
       target,
       (s, dx, dy) => ({ ...s, posXPx: s.posXPx + dx, posYPx: s.posYPx + dy }),
-      DRAG_THRESHOLD_PX,
+      false,
     )
 
   function onHandleDown(e: MouseEvent) {
@@ -328,7 +357,7 @@ export function installHfFloatEdit(opts: {
           heightPx: h,
         }
       },
-      0,
+      true,
     )
   }
 
@@ -373,7 +402,7 @@ export function installHfFloatEdit(opts: {
     root.classList.toggle('hf-float-hover', over)
   }
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === 'Escape' && selected) select(null)
+    if (e.key === 'Escape' && selected && !cancelGesture) select(null)
   }
 
   root.addEventListener('mousedown', onMouseDown, true)
@@ -382,7 +411,9 @@ export function installHfFloatEdit(opts: {
   window.addEventListener('keydown', onKey, true)
   return () => {
     cancelAnimationFrame(raf)
+    cancelGesture?.()
     selected = null
+    shown?.restore()
     shown = null
     watch()
     root.removeEventListener('mousedown', onMouseDown, true)

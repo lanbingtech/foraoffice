@@ -6594,11 +6594,12 @@ body.docs-crop-active .doc-protected[data-doc-protected='image'] .doc-img-wrap {
   max-width: 100%;
 }
 
-.doc-protected-textboxes:hover > .box-rotator > .box-resize-handle,
-.ProseMirror-focused
-  .doc-protected-textboxes.ProseMirror-selectednode
-  > .box-rotator
-  > .box-resize-handle {
+:is(
+    .doc-protected-textboxes:hover,
+    .ProseMirror-focused .doc-protected-textboxes.ProseMirror-selectednode
+  )
+  > :is(.box-rotator, .doc-textbox-side)
+  .box-resize-handle {
   opacity: 1;
   pointer-events: auto;
 }
@@ -6610,7 +6611,7 @@ body.docs-crop-active .doc-protected[data-doc-protected='image'] .doc-img-wrap {
   pointer-events: auto;
 }
 
-.doc-content-editing > .box-rotator > .box-resize-handle,
+.doc-content-editing > :is(.box-rotator, .doc-textbox-side) .box-resize-handle,
 .doc-content-editing > .box-resize-handle {
   opacity: 0;
   pointer-events: none;
@@ -6634,16 +6635,17 @@ body.docs-crop-active .doc-protected[data-doc-protected='image'] .doc-img-wrap {
   pointer-events: none;
 }
 
-.doc-protected-textboxes:hover > .box-rotator > .box-rotate-handle,
-.ProseMirror-focused
-  .doc-protected-textboxes.ProseMirror-selectednode
-  > .box-rotator
-  > .box-rotate-handle {
+:is(
+    .doc-protected-textboxes:hover,
+    .ProseMirror-focused .doc-protected-textboxes.ProseMirror-selectednode
+  )
+  > :is(.box-rotator, .doc-textbox-side)
+  .box-rotate-handle {
   opacity: 1;
   pointer-events: auto;
 }
 
-.doc-content-editing > .box-rotator > .box-rotate-handle {
+.doc-content-editing > :is(.box-rotator, .doc-textbox-side) .box-rotate-handle {
   opacity: 0;
   pointer-events: none;
 }

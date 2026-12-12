@@ -2976,16 +2976,6 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
         const textboxTexts = textboxParasPatch(node, original)
         const textboxSizes = textboxSizesPatch(node, original)
         const textboxStyles = textboxStylesPatch(node, original)
-        const drawingXml =
-          original.originalXml && node.attrs?.textboxes && original.textboxes
-            ? patchDrawingShapes(
-                original.originalXml,
-                original.textboxes,
-                node.attrs.textboxes as TextboxDisplay[],
-              )
-            : original.originalXml
-        const drawingChanged = drawingXml !== original.originalXml
-        const shapeWrapChanges = shapeWrapPatchOf(node, original)
         const textboxOffsetX =
           node.attrs?.imageOffsetXEmu != null ? Number(node.attrs.imageOffsetXEmu) : undefined
         const textboxOffsetY =
@@ -2996,6 +2986,26 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
           textboxOffsetY !== undefined &&
           (textboxOffsetX !== original.imageOffsetXEmu ||
             textboxOffsetY !== original.imageOffsetYEmu)
+        const drawingXml =
+          original.originalXml && node.attrs?.textboxes && original.textboxes
+            ? patchDrawingShapes(
+                original.originalXml,
+                original.textboxes,
+                (node.attrs.textboxes as TextboxDisplay[]).map((box, index) =>
+                  textboxPositionChanged &&
+                  original.textboxes?.length === 1 &&
+                  !box.drawingSource?.grouped
+                    ? {
+                        ...box,
+                        offsetXEmu: original.textboxes[index].offsetXEmu,
+                        offsetYEmu: original.textboxes[index].offsetYEmu,
+                      }
+                    : box,
+                ),
+              )
+            : original.originalXml
+        const drawingChanged = drawingXml !== original.originalXml
+        const shapeWrapChanges = shapeWrapPatchOf(node, original)
         const fieldText = fieldTextPatch(node, original)
         const formulaTokens = formulaTokensPatch(node, original)
         // chart data edits live in the chart's own part; the body block stays original
@@ -3121,13 +3131,18 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
                 : node.attrs?.imageZOrder != null
                   ? Number(node.attrs.imageZOrder)
                   : undefined
-            xml = applyImageWrap(
-              xml,
-              wrap,
-              { x: textboxOffsetX!, y: textboxOffsetY! },
-              undefined,
-              rank,
-            )
+            xml = /<wp:anchor[\s>]/.test(xml)
+              ? patchImageParagraphXml(xml, {
+                  posOffsetX: textboxOffsetX,
+                  posOffsetY: textboxOffsetY,
+                })
+              : applyImageWrap(
+                  xml,
+                  wrap,
+                  { x: textboxOffsetX!, y: textboxOffsetY! },
+                  undefined,
+                  rank,
+                )
           }
           pushBlock({ kind: 'xml', xml })
         } else if (fieldText && original.originalXml) {

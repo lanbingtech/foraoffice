@@ -7,6 +7,7 @@ import { TableMap } from '@tiptap/pm/tables'
 import { t } from '../i18n/locale'
 import { scaleTableGrid } from './table-column-drag'
 import { createDragGuide } from './drag-guide'
+import { captureDragScroll, trackMouseGesture } from './mouse-gesture'
 import { COMMIT_GEOMETRY, dragPaperAt } from './geometry-edit'
 import { setTableGridAtCell, tableGridAtCell } from './table-sizing'
 import { rowChromePx, rowDragGeometry } from './table-row-drag'
@@ -281,6 +282,7 @@ function tableHandlePlugin(): Plugin {
         )
         const startX = event.clientX
         const startY = event.clientY
+        const { scrollOffset } = captureDragScroll(visual)
         const style = getComputedStyle(visual)
         const contentWidth =
           Number.parseFloat(style.getPropertyValue('--doc-content-w')) ||
@@ -310,22 +312,18 @@ function tableHandlePlugin(): Plugin {
           : (Number(node.attrs.tblFloatYTwips) || 0) / 15
         const cleanup = () => {
           guide.remove()
-          window.removeEventListener('mousemove', onMove, true)
-          window.removeEventListener('mouseup', onUp)
-          window.removeEventListener('keydown', onKey, true)
-          window.removeEventListener('blur', cleanup)
-          window.removeEventListener('pointercancel', cleanup)
           stopDrag = null
         }
         const onMove = (e: MouseEvent) => {
-          if (view.state.doc !== initialDoc || !view.editable) return cleanup()
+          if (view.state.doc !== initialDoc || !view.editable) return cancel()
           e.stopPropagation()
           guide.show(e.clientX - startX, e.clientY - startY)
         }
         const onUp = (e: MouseEvent) => {
           cleanup()
-          const x = (e.clientX - startX) / zoom
-          const y = (e.clientY - startY) / zoom
+          const scroll = scrollOffset()
+          const x = (e.clientX - startX + scroll.x) / zoom
+          const y = (e.clientY - startY + scroll.y) / zoom
           if (!view.editable || view.state.doc !== initialDoc || Math.hypot(x, y) < 3) return
           suppressClick = true
           window.setTimeout(() => {
@@ -354,18 +352,13 @@ function tableHandlePlugin(): Plugin {
               .setMeta(COMMIT_GEOMETRY, true),
           )
         }
-        const onKey = (e: KeyboardEvent) => {
-          if (e.key !== 'Escape') return
-          e.preventDefault()
-          e.stopPropagation()
-          cleanup()
-        }
-        stopDrag = cleanup
-        window.addEventListener('mousemove', onMove, true)
-        window.addEventListener('mouseup', onUp)
-        window.addEventListener('keydown', onKey, true)
-        window.addEventListener('blur', cleanup)
-        window.addEventListener('pointercancel', cleanup)
+        const cancel = trackMouseGesture(window, {
+          move: onMove,
+          commit: onUp,
+          cancel: cleanup,
+          capture: true,
+        })
+        stopDrag = cancel
       }
 
       // Word's corner handle: the pointer's horizontal travel scales every
