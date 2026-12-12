@@ -3,6 +3,13 @@ import { pageFramesFromGaps, paperTopsOf } from './pagination-gaps'
 /** A direct layout gesture needs its final paper geometry before the next paint. */
 export const COMMIT_GEOMETRY = 'commitDocumentGeometry'
 
+/** Pin this paper to the same client position across the committed layout. */
+export interface GeometryPaperAnchor {
+  index: number
+  left: number
+  top: number
+}
+
 /** The actual paper and margin origins for a visible object, in client pixels. */
 export function dragPaperAt(pm: HTMLElement, top: number, zoom: number) {
   const wrap = pm.closest<HTMLElement>('.page-wrap')

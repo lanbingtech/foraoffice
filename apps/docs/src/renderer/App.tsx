@@ -337,7 +337,7 @@ import {
   type PageFrame,
 } from './editor/pagination-gaps'
 import { changesTableGrid } from './editor/table-sizing'
-import { COMMIT_GEOMETRY } from './editor/geometry-edit'
+import { COMMIT_GEOMETRY, type GeometryPaperAnchor } from './editor/geometry-edit'
 import { syncWrapObstacles } from './editor/wrap-obstacles'
 import { newObstacleShadow, obstaclePlanDiffs } from './editor/obstacle-plan'
 import { MultipageGrid, snapshotCanvas, type CanvasSnapshot } from './components/MultipageGrid'
@@ -5034,19 +5034,23 @@ export function App({
       return blocksKeepSlicing(items, slices, factor) || reject('geometry')
     }
     let geometryCommitQueued = false
-    const settleGeometry = () => {
+    let geometryPaper: GeometryPaperAnchor | undefined
+    const settleGeometry = (paper?: GeometryPaperAnchor) => {
+      geometryPaper = paper ?? geometryPaper
       if (geometryCommitQueued) return
       geometryCommitQueued = true
       queueMicrotask(() => {
         geometryCommitQueued = false
+        const paper = geometryPaper
+        geometryPaper = undefined
         if (disposed) return
         if (timer !== null) window.clearTimeout(timer)
         fastEdits = null
         selfScheduled = false
-        remeasure()
+        remeasure(false, paper)
       })
     }
-    const remeasure = (force = false) => {
+    const remeasure = (force = false, paperAnchor?: GeometryPaperAnchor) => {
       if (disposed) return
       timer = null
       // Only a finished print snapshot parks the live canvas. Keep edit/flow
@@ -5095,6 +5099,22 @@ export function App({
         // Measure screen anchors and page capacity only in that final display
         // state, including fast passes that keep the existing pagination.
         const pm = pmEl()
+        const wrap = pm?.closest<HTMLElement>('.page-wrap')
+        if (wrap && paperAnchor) {
+          // Reflow can move a whole paper when the old anchor line leaves the
+          // preceding page. Keep the destination paper under the release point.
+          const frame = pageFramesFromGaps(
+            wrap,
+            liveZoom,
+            annotationFirstPageRef.current,
+            pageCuts,
+          )[paperAnchor.index]
+          if (frame) {
+            const origin = wrap.getBoundingClientRect()
+            scroller.scrollLeft += origin.left + frame.left * liveZoom - paperAnchor.left
+            scroller.scrollTop += origin.top + frame.top * liveZoom - paperAnchor.top
+          }
+        }
         if (pm) {
           syncMarginAnnotations(
             (pm.closest('.page-wrap') as HTMLElement) ?? pm,
@@ -5108,7 +5128,6 @@ export function App({
             annotationFirstPageRef.current,
           )
         }
-        const wrap = pm?.closest<HTMLElement>('.page-wrap')
         if (
           wrap &&
           pm === editor.view.dom &&
@@ -6660,8 +6679,11 @@ export function App({
     const onDocUpdate = ({ transaction }: { transaction: Transaction }) => {
       resetWidthPassHistory(colWidthPass)
       onUpdate(singleInlineEditIndex(transaction), firstChangedTopLevelIndex(transaction))
-      if (viewMode === 'print' && !readMode &&
-        (transaction.getMeta(COMMIT_GEOMETRY) || changesTableGrid(transaction))) settleGeometry()
+      const geometry = transaction.getMeta(COMMIT_GEOMETRY) as
+        true | GeometryPaperAnchor | undefined
+      if (viewMode === 'print' && !readMode && (geometry || changesTableGrid(transaction))) {
+        settleGeometry(typeof geometry === 'object' ? geometry : undefined)
+      }
     }
     editor?.on('update', onDocUpdate)
     // justify-shrink re-decides via decoration-only transactions that move the

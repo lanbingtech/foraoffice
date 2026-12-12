@@ -6880,10 +6880,8 @@ function settleDroppedImage(
 
 /** Client coordinates of the bases an existing page-positioned picture uses. */
 function pictureDragPage(
-  pm: HTMLElement,
+  paper: ReturnType<typeof dragPaperAt>,
   attrs: Record<string, unknown>,
-  startTop: number,
-  zoom: number,
 ): { top: number; bottom: number; xOrigin: number; yOrigin: number } | undefined {
   const h = attrs.imageRelH
   const v = attrs.imageRelV
@@ -6894,7 +6892,6 @@ function pictureDragPage(
     Number(attrs.imageRotDeg ?? 0) !== 0
   )
     return undefined
-  const paper = dragPaperAt(pm, startTop, zoom)
   if (!paper) return
   return {
     top: paper.top,
@@ -7013,8 +7010,15 @@ function floatingObjectDragPlugin(): Plugin {
           // paragraph offsets without moving the photo: select only
           if (isPictureBox && boxes.length > 1) return true
 
-          const zoomEl = document.querySelector('.doc-zoom') as HTMLElement | null
-          const zoom = displayedCanvasScale(zoomEl)
+          const zoom = displayedCanvasScale(wrapper.closest<HTMLElement>('.doc-zoom'))
+          const scroller = isImage ? wrapper.closest<HTMLElement>('.editor-scroll') : null
+          const startScrollX = scroller?.scrollLeft ?? 0
+          const startScrollY = scroller?.scrollTop ?? 0
+          const scrollOffset = () => ({
+            x: (scroller?.scrollLeft ?? 0) - startScrollX,
+            y: (scroller?.scrollTop ?? 0) - startScrollY,
+          })
+          const dragDocument = view.state.doc
           const startX = event.clientX
           const startY = event.clientY
           // Start position of the picture in its offset space (px). When the
@@ -7025,21 +7029,39 @@ function floatingObjectDragPlugin(): Plugin {
           const startVisualRect = (innerWrap ?? wrapper).getBoundingClientRect()
           const wrapperStartRect = wrapper.getBoundingClientRect()
           const anchorLocked = !!node.attrs.imageAnchorLocked
-          // measured once a real drag starts, so a plain click forces no layout
-          let paragraphAnchors: ImageParagraphAnchor[] | null = null
-          let dropPages: ImageDropPage[] = []
-          const dropAnchors = (): ImageParagraphAnchor[] => {
-            if (paragraphAnchors) return paragraphAnchors
-            // the real layout first: the anchor pass takes the picture out of it
-            if (isImage && !anchorLocked) dropPages = imageDropPages(view.dom, zoom)
-            return (paragraphAnchors =
-              isImage && !anchorLocked
-                ? imageParagraphAnchors(view, pos, wrapper, dropPages, zoom)
-                : [])
+          // Paragraph and paper geometry is measured once, in the viewport
+          // coordinates at that moment. Direct pointer and scroll events share it.
+          let dropSnapshot:
+            | {
+                anchors: ImageParagraphAnchor[]
+                pages: ImageDropPage[]
+                scroll: { x: number; y: number }
+              }
+            | undefined
+          const placeAt = (left: number, top: number, scroll: { x: number; y: number }) => {
+            if (!dropSnapshot) {
+              const pages = isImage && !anchorLocked ? imageDropPages(view.dom, zoom) : []
+              dropSnapshot = {
+                pages,
+                anchors:
+                  isImage && !anchorLocked
+                    ? imageParagraphAnchors(view, pos, wrapper, pages, zoom)
+                    : [],
+                scroll,
+              }
+            }
+            const x = scroll.x - dropSnapshot.scroll.x
+            const y = scroll.y - dropSnapshot.scroll.y
+            const placed = placeImageDrop(
+              dropSnapshot.anchors,
+              left + x,
+              top + y,
+              startVisualRect.height,
+              dropSnapshot.pages,
+              zoom,
+            )
+            return { ...placed, top: placed.top - y, anchorDx: x, anchorDy: y }
           }
-          /** where the picture let go at (left, top) rests and its anchor, client px */
-          const placeAt = (left: number, top: number) =>
-            placeImageDrop(dropAnchors(), left, top, startVisualRect.height, dropPages, zoom)
           let paragraphAnchor: ImageParagraphAnchor | null = null
           const wrapMode = (node.attrs.imageWrap as string | null) ?? null
           const isSideFloat = !!wrapMode && /^(?:square|tight|through)-/.test(wrapMode)
@@ -7102,78 +7124,115 @@ function floatingObjectDragPlugin(): Plugin {
           const anchorMarkerTransform = anchorMarker?.style.transform ?? ''
           const anchorMarkerLeft = anchorMarker?.style.left ?? ''
 
+          let sourcePage: ReturnType<typeof dragPaperAt>
           let fixedPage: ReturnType<typeof pictureDragPage>
+          let sourceScroll = { x: 0, y: 0 }
           const onOriginalPage = (top: number) =>
             fixedPage && top >= fixedPage.top - 0.5 && top < fixedPage.bottom
 
-          // 3px threshold keeps plain clicks (select, first click of a
-          // double-click-to-edit) from nudging the object
+          // The pointer stays in screen space. The preview is painted inside
+          // the scrolling editor and must also cancel the canvas displacement.
           let dragging = false
-          const onMove = (e: MouseEvent) => {
-            const dx = (e.clientX - startX) / zoom
-            const dy = (e.clientY - startY) / zoom
-            if (!dragging && Math.abs(dx) < 3 && Math.abs(dy) < 3) return
-            // Measure before the drag transform below touches the layout.
-            if (!dragging && isImage)
-              fixedPage = pictureDragPage(view.dom, node.attrs, startVisualRect.top, zoom)
-            const previewTop = startVisualRect.top + (e.clientY - startY)
-            const keepAnchor = onOriginalPage(previewTop)
-            if (isImage && !keepAnchor) dropAnchors()
+          let pointerX = startX
+          let pointerY = startY
+          const paintDrag = () => {
+            if (
+              view.isDestroyed ||
+              view.state.doc !== dragDocument ||
+              !view.dom.contains(wrapper)
+            ) {
+              return cleanup()
+            }
+            const dx = pointerX - startX
+            const dy = pointerY - startY
+            if (!dragging && Math.abs(dx / zoom) < 3 && Math.abs(dy / zoom) < 3) return
+            const scroll = scrollOffset()
+            if (!dragging && isImage) {
+              sourceScroll = scroll
+              sourcePage = dragPaperAt(view.dom, startVisualRect.top - scroll.y, zoom)
+              fixedPage = pictureDragPage(sourcePage, node.attrs)
+            }
             dragging = true
+            const previewTop = startVisualRect.top + dy
+            const keepAnchor = onOriginalPage(previewTop + scroll.y - sourceScroll.y)
+            const placed =
+              isImage && !keepAnchor
+                ? placeAt(startVisualRect.left + dx, previewTop, scroll)
+                : undefined
             if (visual) {
               visual.style.transform =
-                `translate(${dx}px, ${dy}px)` + (baseTransform ? ` ${baseTransform}` : '')
+                `translate(${(dx + scroll.x) / zoom}px, ${(dy + scroll.y) / zoom}px)` +
+                (baseTransform ? ` ${baseTransform}` : '')
             }
-            if (keepAnchor && anchorMarker?.dataset.anchorTargetPos !== undefined) {
+            if (!anchorMarker) return
+            const anchor = placed?.anchor
+            if (anchor) {
+              const markerY =
+                (anchor.rect.top - placed.anchorDy + scroll.y - wrapperStartRect.top) / zoom
+              const markerX =
+                (anchor.rect.left - placed.anchorDx + scroll.x - wrapperStartRect.left) / zoom - 32
+              anchorMarker.style.transform = `translateY(${markerY.toFixed(1)}px)`
+              anchorMarker.style.left = `${markerX.toFixed(1)}px`
+              anchorMarker.dataset.anchorTargetPos = String(anchor.pos)
+            } else {
               anchorMarker.style.transform = anchorMarkerTransform
               anchorMarker.style.left = anchorMarkerLeft
               delete anchorMarker.dataset.anchorTargetPos
             }
-            if (isImage && !keepAnchor) {
-              paragraphAnchor = placeAt(
-                startVisualRect.left + (e.clientX - startX),
-                previewTop,
-              ).anchor
-              if (anchorMarker && paragraphAnchor) {
-                const markerY = (paragraphAnchor.rect.top - wrapperStartRect.top) / zoom
-                const markerX = (paragraphAnchor.rect.left - wrapperStartRect.left) / zoom - 32
-                anchorMarker.style.transform = `translateY(${markerY.toFixed(1)}px)`
-                anchorMarker.style.left = `${markerX.toFixed(1)}px`
-                anchorMarker.dataset.anchorTargetPos = String(paragraphAnchor.pos)
-              }
-            }
           }
-
-          const onUp = (e: MouseEvent) => {
+          const onMove = (e: MouseEvent) => {
+            pointerX = e.clientX
+            pointerY = e.clientY
+            paintDrag()
+          }
+          const onScroll = () => {
+            if (dragging) paintDrag()
+          }
+          const cleanup = () => {
             window.removeEventListener('mousemove', onMove)
             window.removeEventListener('mouseup', onUp)
+            window.removeEventListener('blur', cleanup)
+            scroller?.removeEventListener('scroll', onScroll)
             if (visual) visual.style.transform = baseTransform
             if (anchorMarker) {
               anchorMarker.style.transform = anchorMarkerTransform
               anchorMarker.style.left = anchorMarkerLeft
               delete anchorMarker.dataset.anchorTargetPos
             }
+          }
+          const onUp = (e: MouseEvent) => {
+            cleanup()
+            if (
+              !dragging ||
+              view.isDestroyed ||
+              view.state.doc !== dragDocument ||
+              !view.dom.contains(wrapper)
+            ) {
+              return
+            }
 
-            const dx = (e.clientX - startX) / zoom
-            const dy = (e.clientY - startY) / zoom
-            // Only commit a real drag (past the threshold)
-            if (!dragging) return
-
-            // Word allows negative offsets (into the page margin / above the
-            // anchor paragraph): no clamping
+            const scroll = scrollOffset()
+            const rawDx = e.clientX - startX
+            const rawDy = e.clientY - startY
+            const dx = (rawDx + scroll.x) / zoom
+            const dy = (rawDy + scroll.y) / zoom
+            // Word allows negative offsets (into the page margin / above the anchor).
             const newX = Math.round((startPxX + dx) * EMU_PER_PX)
-            // where the picture was let go (client px)
-            const dropLeft = startVisualRect.left + (e.clientX - startX)
-            let dropTop = startVisualRect.top + (e.clientY - startY)
+            const dropLeft = startVisualRect.left + rawDx
+            let dropTop = startVisualRect.top + rawDy
             const currentNode = view.state.doc.nodeAt(pos)
             if (!currentNode) return
-            if (isImage && fixedPage && onOriginalPage(dropTop)) {
+            if (isImage && fixedPage && onOriginalPage(dropTop + scroll.y - sourceScroll.y)) {
               // The same positioning patch as setImagePosition. Moving on the
               // anchor's page does not change the anchor, bases or wrap side.
               // A DOM rect read before repagination still has the old float
               // shift, so do not apply settleDroppedImage to these coordinates.
-              const x = Math.round(((dropLeft - fixedPage.xOrigin) / zoom) * EMU_PER_PX)
-              const y = Math.round(((dropTop - fixedPage.yOrigin) / zoom) * EMU_PER_PX)
+              const x = Math.round(
+                ((dropLeft + scroll.x - sourceScroll.x - fixedPage.xOrigin) / zoom) * EMU_PER_PX,
+              )
+              const y = Math.round(
+                ((dropTop + scroll.y - sourceScroll.y - fixedPage.yOrigin) / zoom) * EMU_PER_PX,
+              )
               view.dispatch(
                 view.state.tr
                   .setNodeMarkup(pos, undefined, {
@@ -7185,10 +7244,12 @@ function floatingObjectDragPlugin(): Plugin {
               return
             }
             let restDy = dy
+            let anchorDy = 0
             let crossPage: ReturnType<typeof dragPaperAt>
             if (isImage) {
-              const placed = placeAt(dropLeft, dropTop)
+              const placed = placeAt(dropLeft, dropTop, scroll)
               paragraphAnchor = placed.anchor
+              anchorDy = placed.anchorDy
               restDy += (placed.top - dropTop) / zoom
               dropTop = placed.top
               if (
@@ -7197,15 +7258,16 @@ function floatingObjectDragPlugin(): Plugin {
                 !currentNode.attrs.blockRevision &&
                 Number(currentNode.attrs.imageRotDeg ?? 0) === 0
               ) {
-                const source = dragPaperAt(view.dom, startVisualRect.top, zoom)
                 const target = dragPaperAt(view.dom, dropTop, zoom)
-                if (source && target && source.top !== target.top) crossPage = target
+                if (sourcePage && target && sourcePage.index !== target.index) crossPage = target
               }
             }
             // The transaction inserts before the chosen paragraph. A forced
             // opener stays first on its paper and the picture goes after it.
             const afterOpener = !!crossPage && paragraphAnchor?.node.attrs.pageBreakBefore === true
-            const anchorY = afterOpener ? paragraphAnchor?.rect.bottom : paragraphAnchor?.rect.top
+            const anchorY = paragraphAnchor
+              ? (afterOpener ? paragraphAnchor.rect.bottom : paragraphAnchor.rect.top) - anchorDy
+              : undefined
             const relV = currentNode.attrs.imageRelV
             const yOrigin =
               crossPage && relV === 'page'
@@ -7298,7 +7360,7 @@ function floatingObjectDragPlugin(): Plugin {
                 )
                 tr.insert(insertPos, movedNode)
                 tr.setSelection(NodeSelection.create(tr.doc, insertPos))
-                if (crossPage) tr.setMeta(COMMIT_GEOMETRY, true)
+                if (crossPage) tr.setMeta(COMMIT_GEOMETRY, crossPage)
                 view.dispatch(tr)
                 if (!crossPage) settleDroppedImage(view, insertPos, dropLeft, dropTop, zoom)
               } else {
@@ -7310,6 +7372,8 @@ function floatingObjectDragPlugin(): Plugin {
 
           window.addEventListener('mousemove', onMove)
           window.addEventListener('mouseup', onUp)
+          window.addEventListener('blur', cleanup)
+          scroller?.addEventListener('scroll', onScroll, { passive: true })
           return true
         },
       },

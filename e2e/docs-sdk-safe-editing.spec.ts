@@ -2321,3 +2321,174 @@ for (const { basis, direction, dropY } of [
     })
   })
 }
+
+for (const { basis, direction, zoomPct } of [
+  { basis: 'page', direction: 'down', zoomPct: 100 },
+  { basis: 'page', direction: 'down', zoomPct: 120 },
+  { basis: 'margin', direction: 'up', zoomPct: 100 },
+  { basis: 'paragraph', direction: 'down', zoomPct: 100 },
+] as const) {
+  test(`picture drag with wheel scrolling ${direction} with ${basis} placement at ${zoomPct}% tracks the pointer and keeps the destination in view`, async () => {
+    const paragraph = (text: string, startsPage = false) =>
+      `<w:p>${startsPage ? '<w:pPr><w:pageBreakBefore/></w:pPr>' : ''}<w:r><w:t>${text}</w:t></w:r></w:p>`
+    const paragraphBased = basis === 'paragraph'
+    const image = squareRightPicture(0, 325, paragraphBased ? 35 : 225, 64)
+      .replace('relativeFrom="margin"', `relativeFrom="${basis === 'page' ? 'page' : 'margin'}"`)
+      .replace('<wp:positionV relativeFrom="margin">', `<wp:positionV relativeFrom="${basis}">`)
+    const source = direction === 'down' ? 1 : 2
+    const destination = direction === 'down' ? 2 : 1
+    const note = (name: string, index: number) =>
+      paragraph(`${name} notes for the sample document ${index}`)
+    const fixture = Buffer.from(
+      await buildDocx({
+        withImage: true,
+        bodyXml: ['Juniper', 'Alder', 'Birch']
+          .map(
+            (name, index) =>
+              paragraph(`${name} opening`, index > 0) +
+              (index + 1 === source && !paragraphBased ? image : '') +
+              Array.from({ length: paragraphBased ? 3 : 8 }, (_, row) => note(name, row)).join('') +
+              (index + 1 === source && paragraphBased ? image : ''),
+          )
+          .join(''),
+        sectPrXml:
+          `<w:sectPr><w:pgSz w:w="10320" w:h="${paragraphBased ? 9000 : 11700}"/>` +
+          '<w:pgMar w:top="480" w:right="720" w:bottom="480" w:left="720" w:header="0" w:footer="0" w:gutter="0"/></w:sectPr>',
+      }),
+    )
+    const selector = '.editor-scroll .doc-protected[data-doc-protected=image] img.doc-protected-img'
+    let saved: Buffer | undefined
+    let settled: DocsImagePageRect | undefined
+    await withHostedDocument(fixture, async (page) => {
+      const mcp = await connectHostedMcp(page)
+      try {
+        const layout = async () => (await mcp.query('images')).items[0]?.imageLayout?.pageRect
+        if (zoomPct !== 100) {
+          await page.locator('.zoom-slider').evaluate((input: HTMLInputElement, value) => {
+            const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+            set.call(input, String(value))
+            input.dispatchEvent(new Event('input', { bubbles: true }))
+            input.dispatchEvent(new Event('change', { bubbles: true }))
+          }, zoomPct)
+        }
+        const scale = zoomPct / 100
+        await expect.poll(async () => (await layout())?.pageNumber).toBe(source)
+        const visibleImage = page.locator(selector)
+        await visibleImage.scrollIntoViewIfNeeded()
+        const rails = page.locator('.editor-scroll').first()
+        const state = () =>
+          rails.evaluate((el, scale) => {
+            const root =
+              el.querySelector('.page-wrap > .doc-page') ?? el.querySelector('.doc-page')!
+            const paper = root.getBoundingClientRect()
+            const gaps = Array.from(
+              root.querySelectorAll<HTMLElement>('.page-gap:not(.page-gap-carry)'),
+            )
+            return {
+              left: paper.left,
+              tops: [
+                paper.top,
+                ...gaps.map(
+                  (gap) =>
+                    gap.getBoundingClientRect().bottom -
+                    (parseFloat(gap.style.getPropertyValue('--gap-mt')) || 0) * scale,
+                ),
+              ],
+              scroll: el.scrollTop,
+            }
+          }, scale)
+        await expect
+          .poll(async () => ((await visibleImage.boundingBox())?.width ?? 0) / 64)
+          .toBeCloseTo(scale, 2)
+        const oldBox = (await visibleImage.boundingBox())!
+        const viewport = (await rails.boundingBox())!
+        const start = [oldBox.x + oldBox.width / 2, oldBox.y + oldBox.height / 2] as const
+        const pointer = [
+          start[0] + 20,
+          Math.max(viewport.y + 100, Math.min(viewport.y + 210, start[1])),
+        ] as const
+        await page.mouse.move(...start)
+        await page.mouse.down()
+        await page.mouse.move(...pointer, { steps: 5 })
+        const before = await state()
+        const wheel = Math.round(
+          before.tops[destination - 1] + 100 * scale + oldBox.height / 2 - pointer[1],
+        )
+        const expectedX = pointer[0] - oldBox.width / 2
+        const expectedY = pointer[1] - oldBox.height / 2
+        const wheelSamples = []
+        let scrolled = before
+        let sent = 0
+        for (let step = 1; step <= 3; step++) {
+          const next = Math.round((wheel * step) / 3)
+          await page.mouse.wheel(0, next - sent)
+          sent = next
+          const previous = scrolled.scroll
+          await expect.poll(async () => (await state()).scroll).not.toBe(previous)
+          // The pointer stays still while the scrolling canvas moves.
+          await page.evaluate(
+            () =>
+              new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+          )
+          scrolled = await state()
+          wheelSamples.push({ scroll: scrolled.scroll, image: (await visibleImage.boundingBox())! })
+        }
+        expect(Math.abs(scrolled.scroll - before.scroll)).toBeGreaterThan(250)
+        const readFrames = await trackDragFrames(page, selector)
+        await page.mouse.up()
+        const frames = await readFrames()
+        await expect.poll(async () => Boolean(await layout())).toBe(true)
+        settled = await layout()
+        const final = await state()
+        await test.info().attach('scrolling picture positions', {
+          body: JSON.stringify(
+            { before, scrolled, final, wheelSamples, expectedX, expectedY, frames, settled },
+            null,
+            2,
+          ),
+          contentType: 'application/json',
+        })
+        for (const { image } of wheelSamples) {
+          expect(Math.abs(image.x - expectedX)).toBeLessThanOrEqual(2)
+          expect(Math.abs(image.y - expectedY)).toBeLessThanOrEqual(2)
+        }
+        expect(
+          Math.abs(final.tops[destination - 1] - scrolled.tops[destination - 1]),
+        ).toBeLessThanOrEqual(1)
+        expect(settled?.pageNumber).toBe(destination)
+        expect(Math.abs(settled!.leftPx - (expectedX - scrolled.left) / scale)).toBeLessThanOrEqual(
+          3,
+        )
+        expect(
+          Math.abs(settled!.topPx - (expectedY - scrolled.tops[destination - 1]) / scale),
+        ).toBeLessThanOrEqual(3)
+        expect(frames).toHaveLength(24)
+        for (const [x, y] of frames) {
+          expect(Math.abs(x - expectedX)).toBeLessThanOrEqual(3)
+          expect(Math.abs(y - expectedY)).toBeLessThanOrEqual(3)
+        }
+        const savedResult = await page.evaluate(async () => {
+          const { editor, fixture } = window as unknown as FixtureWindow
+          return { ok: await editor.documents.save(), bytes: fixture.saved }
+        })
+        expect(savedResult.ok).toBe(true)
+        saved = Buffer.from(savedResult.bytes)
+      } finally {
+        await mcp.close()
+      }
+    })
+    await withHostedDocument(saved!, async (page) => {
+      const mcp = await connectHostedMcp(page)
+      try {
+        await expect(async () => {
+          const rect = (await mcp.query('images')).items[0]?.imageLayout?.pageRect
+          expect(rect?.pageNumber).toBe(destination)
+          expect(Math.abs(rect!.leftPx - settled!.leftPx)).toBeLessThanOrEqual(2)
+          expect(Math.abs(rect!.topPx - settled!.topPx)).toBeLessThanOrEqual(2)
+        }).toPass({ timeout: 4000 })
+      } finally {
+        await mcp.close()
+      }
+    })
+  })
+}
