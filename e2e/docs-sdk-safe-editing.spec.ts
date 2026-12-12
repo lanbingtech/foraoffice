@@ -10,7 +10,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import JSZip from 'jszip'
 import { XMLParser } from 'fast-xml-parser'
 import type { DocsEditorHandle } from '../apps/docs/src/renderer/embedded'
-import type { DocsQueryResult } from '../apps/docs/src/shared/document-query'
+import type { DocsImagePageRect, DocsQueryResult } from '../apps/docs/src/shared/document-query'
 import type { DocsOperationResult } from '../apps/docs/src/shared/operation-result'
 import { launchSdkTestHost, sdkHostIsElectron, type SdkTestHost } from './sdk-host'
 import { buildDocx, IMAGE_PARAGRAPH_XML } from '../packages/docx-engine/tests/helpers/build-docx'
@@ -2177,5 +2177,147 @@ for (const { basis, locked, x, y, pageX, pageY } of pictureMoves) {
         }
       })
     }
+  })
+}
+
+for (const { basis, direction, dropY } of [
+  { basis: 'page', direction: 'down', dropY: 100 },
+  { basis: 'page', direction: 'down', dropY: 50 },
+  { basis: 'margin', direction: 'up', dropY: 100 },
+  { basis: 'paragraph', direction: 'down', dropY: 100 },
+] as const) {
+  test(`cross-page picture drag ${direction} preserves ${basis} placement at ${dropY}px from release through reopen`, async () => {
+    const paragraph = (text: string, pageBreak = false) =>
+      `<w:p>${pageBreak ? '<w:pPr><w:pageBreakBefore/></w:pPr>' : ''}<w:r><w:t>${text}</w:t></w:r></w:p>`
+    const first = ['Juniper opening', 'Juniper note', 'Juniper end']
+    const second = ['Alder opening', 'Alder note', 'Alder end']
+    const picture = squareRightPicture(0, 240, 35, 48)
+      .replace('relativeFrom="margin"', `relativeFrom="${basis === 'page' ? 'page' : 'margin'}"`)
+      .replace('<wp:positionV relativeFrom="margin">', `<wp:positionV relativeFrom="${basis}">`)
+    const body =
+      first.map((text) => paragraph(text)).join('') +
+      (direction === 'down' ? picture : '') +
+      second.map((text, i) => paragraph(text, i === 0)).join('') +
+      (direction === 'up' ? picture : '')
+    const original = Buffer.from(
+      await buildDocx({
+        bodyXml: body,
+        withImage: true,
+        sectPrXml:
+          '<w:sectPr><w:pgSz w:w="10320" w:h="4500"/>' +
+          '<w:pgMar w:top="480" w:right="720" w:bottom="480" w:left="720" w:header="0" w:footer="0" w:gutter="0"/></w:sectPr>',
+      }),
+    )
+    const source = direction === 'down' ? 1 : 2
+    const destination = direction === 'down' ? 2 : 1
+    const selector = '.editor-scroll .doc-protected[data-doc-protected=image] .doc-img-wrap'
+    let saved: Buffer | undefined
+    let savedRect: DocsImagePageRect | undefined
+    await withHostedDocument(original, async (page) => {
+      const mcp = await connectHostedMcp(page)
+      try {
+        const layout = async () => (await mcp.query('images')).items[0]?.imageLayout
+        await expect.poll(async () => (await layout())?.pageRect?.pageNumber).toBe(source)
+        const image = page.locator(selector)
+        const box = (await image.boundingBox())!
+        const readPaper = () =>
+          page
+            .locator('.editor-scroll .doc-page')
+            .first()
+            .evaluate((el) => {
+              const r = el.getBoundingClientRect()
+              const gap = el.querySelector<HTMLElement>('.page-gap')!
+              return {
+                x: r.left,
+                tops: [
+                  r.top,
+                  gap.getBoundingClientRect().bottom -
+                    parseFloat(gap.style.getPropertyValue('--gap-mt')),
+                ],
+              }
+            })
+        const paper = await readPaper()
+        const x = paper.x + 350
+        const y = paper.tops[destination - 1] + dropY
+        const pointer = [box.x + box.width / 2, box.y + box.height / 2] as const
+        const target = [x + box.width / 2, y + box.height / 2] as const
+        const viewport = page.viewportSize() ?? { width: 1280, height: 800 }
+        for (const [cx, cy] of [pointer, target]) {
+          expect(cx).toBeGreaterThan(0)
+          expect(cx).toBeLessThan(viewport.width)
+          expect(cy).toBeGreaterThan(0)
+          expect(cy).toBeLessThan(viewport.height)
+        }
+        await page.mouse.move(...pointer)
+        await page.mouse.down()
+        await page.mouse.move(...target, { steps: 12 })
+        const readFrames = await trackDragFrames(page, selector)
+        await page.mouse.up()
+        const frames = await readFrames()
+        await expect.poll(async () => Boolean((await layout())?.pageRect)).toBe(true)
+        const settled = await layout()
+        const finalPaper = await readPaper()
+        const capture = await page.evaluate(async () => {
+          const { editor, fixture } = window as unknown as FixtureWindow
+          return { ok: await editor.documents.save(), data: fixture.saved }
+        })
+        expect(capture.ok).toBe(true)
+        saved = Buffer.from(capture.data)
+        const xml = await (await JSZip.loadAsync(saved)).file('word/document.xml')!.async('string')
+        await test.info().attach('cross-page positions', {
+          body: JSON.stringify(
+            {
+              paper,
+              finalPaper,
+              box,
+              target: [x, y],
+              frames,
+              settled,
+              drawing: xml.match(/<wp:positionH[\s\S]*?<\/wp:positionV>/)?.[0],
+            },
+            null,
+            2,
+          ),
+          contentType: 'application/json',
+        })
+        let after = -1
+        for (const line of [...first, ...second]) {
+          expect(xml.indexOf(line)).toBeGreaterThan(after)
+          after = xml.indexOf(line)
+        }
+        expect(xml.match(/<wp:anchor\b/g)).toHaveLength(1)
+        expect(xml.match(/<w:pageBreakBefore\b/g)).toHaveLength(1)
+        expect(xml).toContain(`<wp:positionV relativeFrom="${basis}">`)
+        expect(xml).toContain(
+          `<wp:positionH relativeFrom="${basis === 'page' ? 'page' : 'margin'}">`,
+        )
+        expect(xml).toContain('<wp:wrapSquare wrapText="left"/>')
+        expect(settled?.pageRect?.pageNumber).toBe(destination)
+        savedRect = settled!.pageRect!
+        expect(Math.abs(savedRect.leftPx - 350)).toBeLessThanOrEqual(3)
+        expect(Math.abs(savedRect.topPx - dropY)).toBeLessThanOrEqual(3)
+        expect(frames).toHaveLength(24)
+        const [finalX, finalY] = frames.at(-1)!
+        for (const [fx, fy] of frames) {
+          expect(Math.abs(fx - finalX)).toBeLessThan(1)
+          expect(Math.abs(fy - finalY)).toBeLessThan(1)
+        }
+      } finally {
+        await mcp.close()
+      }
+    })
+    await withHostedDocument(saved!, async (page) => {
+      const mcp = await connectHostedMcp(page)
+      try {
+        await expect(async () => {
+          const rect = (await mcp.query('images')).items[0]?.imageLayout?.pageRect
+          expect(rect?.pageNumber).toBe(destination)
+          expect(Math.abs(rect!.leftPx - savedRect!.leftPx)).toBeLessThanOrEqual(2)
+          expect(Math.abs(rect!.topPx - savedRect!.topPx)).toBeLessThanOrEqual(2)
+        }).toPass({ timeout: 4000 })
+      } finally {
+        await mcp.close()
+      }
+    })
   })
 }

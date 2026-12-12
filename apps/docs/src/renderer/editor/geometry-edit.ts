@@ -21,6 +21,7 @@ export function dragPaperAt(pm: HTMLElement, top: number, zoom: number) {
   const left = origin.left + frame.left * zoom
   const paperTop = origin.top + frame.top * zoom
   return {
+    index,
     left,
     top: paperTop,
     bottom: origin.top + frame.bottom * zoom,

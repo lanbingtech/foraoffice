@@ -2177,6 +2177,14 @@ export function anchorLineSpec(line: Record<string, unknown>): DomSpec {
   return ['p', attrs, ['br']]
 }
 
+const pictureAnchorWidgetPositions = new WeakMap<Element, () => number | undefined>()
+
+function floatingPictureAnchorLine(node: PmNode): Record<string, unknown> | null {
+  return !node.attrs.invisibleMarker && /-(?:left|right)$/.test(String(node.attrs.imageWrap ?? ''))
+    ? (node.attrs.anchorLine as Record<string, unknown> | null)
+    : null
+}
+
 /**
  * Word keeps the anchor paragraph's own (empty) line beside a side-wrapped
  * picture. The image block is the CSS float itself, so the line is a
@@ -2189,16 +2197,19 @@ export const AnchorLineExtension = Extension.create({
       const decos: Decoration[] = []
       doc.descendants((node, pos) => {
         if (node.type.name !== 'docProtected') return true
-        const line = node.attrs.anchorLine as Record<string, unknown> | null
-        if (
-          line &&
-          !node.attrs.invisibleMarker &&
-          /-(?:left|right)$/.test(String(node.attrs.imageWrap ?? ''))
-        ) {
+        const line = floatingPictureAnchorLine(node)
+        if (line) {
           decos.push(
             Decoration.widget(
               pos + node.nodeSize,
-              () => DOMSerializer.renderSpec(document, anchorLineSpec(line) as never).dom,
+              (view, getPos) => {
+                const { dom } = DOMSerializer.renderSpec(
+                  view.dom.ownerDocument,
+                  anchorLineSpec(line) as never,
+                )
+                if (dom instanceof Element) pictureAnchorWidgetPositions.set(dom, getPos)
+                return dom
+              },
               { side: -1, key: `anchor-line-${String(node.attrs.docxIndex)}` },
             ),
           )
@@ -6595,6 +6606,34 @@ export interface ImageParagraphAnchor {
   rect: DOMRect
 }
 
+/** A wrapping picture and its companion anchor line occupy one authored slot.
+ * Gap widgets can sit between the two DOM nodes, so identify the companion by
+ * its ProseMirror position instead of looking at the picture's next sibling. */
+function withoutPictureSlot<T>(
+  view: EditorView,
+  picture: HTMLElement,
+  end: number,
+  read: () => T,
+): T {
+  const line = Array.from(
+    view.dom.querySelectorAll<HTMLElement>('.doc-anchor-line.ProseMirror-widget'),
+  ).find((widget) => pictureAnchorWidgetPositions.get(widget)?.() === end)
+  const observer = (view as unknown as { domObserver?: { stop(): void; start(): void } })
+    .domObserver
+  const display = picture.style.display
+  const lineDisplay = line?.style.display
+  observer?.stop()
+  try {
+    picture.style.display = 'none'
+    if (line) line.style.display = 'none'
+    return read()
+  } finally {
+    picture.style.display = display
+    if (line) line.style.display = lineDisplay ?? ''
+    observer?.start()
+  }
+}
+
 const IMAGE_ANCHOR_NODE_TYPES = new Set(['docParagraph', 'docHeading', 'docListItem'])
 
 /**
@@ -6608,21 +6647,39 @@ function imageParagraphAnchors(
   view: EditorView,
   imagePos: number,
   imageDom: HTMLElement,
+  displayedPages: ImageDropPage[],
+  zoom: number,
 ): ImageParagraphAnchor[] {
-  const anchors: ImageParagraphAnchor[] = []
-  const priorDisplay = imageDom.style.display
-  imageDom.style.display = 'none'
-  try {
-    view.state.doc.forEach((node, pos) => {
-      if (pos === imagePos || !IMAGE_ANCHOR_NODE_TYPES.has(node.type.name)) return
-      const dom = view.nodeDOM(pos)
-      if (!(dom instanceof HTMLElement)) return
-      anchors.push({ pos, node, dom, rect: dom.getBoundingClientRect() })
+  const blocks: Array<Omit<ImageParagraphAnchor, 'rect'> & { page: number }> = []
+  view.state.doc.forEach((node, pos) => {
+    if (pos === imagePos || !IMAGE_ANCHOR_NODE_TYPES.has(node.type.name)) return
+    const dom = view.nodeDOM(pos)
+    if (!(dom instanceof HTMLElement)) return
+    const top = dom.getBoundingClientRect().top
+    const page = displayedPages.findIndex(
+      (sheet) => top >= sheet.bodyTop - 1 && top <= sheet.bodyBottom,
+    )
+    blocks.push({ pos, node, dom, page })
+  })
+  const end = imagePos + (view.state.doc.nodeAt(imagePos)?.nodeSize ?? 0)
+  return withoutPictureSlot(view, imageDom, end, () => {
+    const projectedPages = imageDropPages(view.dom, zoom)
+    return blocks.map(({ page, ...block }) => {
+      const rect = block.dom.getBoundingClientRect()
+      const displayed = displayedPages[page]
+      const projected = projectedPages[page]
+      // The old gap widgets travel when the source slot is removed. Keep the
+      // candidate on its original paper and compare paper-local coordinates.
+      const dy = displayed && projected ? displayed.bodyTop - projected.bodyTop : 0
+      return {
+        ...block,
+        rect:
+          Number.isFinite(dy) && dy !== 0
+            ? new DOMRect(rect.left, rect.top + dy, rect.width, rect.height)
+            : rect,
+      }
     })
-  } finally {
-    imageDom.style.display = priorDisplay
-  }
-  return anchors
+  })
 }
 
 /** a page as a drop sees it (client px): its paper and its text area */
@@ -6847,6 +6904,46 @@ function pictureDragPage(
   }
 }
 
+/**
+ * Read the insertion slot with the renderer's zero-offset picture box.
+ * The following paragraph's top is not the slot of a float inserted before
+ * it: its margin and the float exclusion affect the two boxes differently.
+ * Measure before committing the edit, in the destination paper's space.
+ */
+function pictureParagraphOrigin(
+  view: EditorView,
+  original: HTMLElement,
+  originalEnd: number,
+  anchor: ImageParagraphAnchor,
+  afterOpener: boolean,
+  node: PmNode,
+  page: NonNullable<ReturnType<typeof dragPaperAt>>,
+  zoom: number,
+): number | undefined {
+  const zero = node.type.create({ ...node.attrs, imageOffsetYEmu: 0 }, node.content, node.marks)
+  const { dom } = DOMSerializer.renderSpec(original.ownerDocument, protectedDomSpec(zero) as never)
+  if (!(dom instanceof HTMLElement)) return undefined
+  const line = floatingPictureAnchorLine(zero)
+  const companion = line
+    ? DOMSerializer.renderSpec(original.ownerDocument, anchorLineSpec(line) as never).dom
+    : undefined
+  return withoutPictureSlot(view, original, originalEnd, () => {
+    try {
+      if (afterOpener) anchor.dom.after(dom)
+      else anchor.dom.before(dom)
+      if (companion) dom.after(companion)
+      const image = dom.querySelector('.doc-img-wrap')
+      const projectedPaper = imageDropPages(view.dom, zoom)[page.index]
+      if (image && projectedPaper) {
+        return image.getBoundingClientRect().top - projectedPaper.paperTop + page.top
+      }
+    } finally {
+      dom.remove()
+      companion?.parentNode?.removeChild(companion)
+    }
+  })
+}
+
 function floatingObjectDragPlugin(): Plugin {
   return new Plugin({
     props: {
@@ -6936,7 +7033,9 @@ function floatingObjectDragPlugin(): Plugin {
             // the real layout first: the anchor pass takes the picture out of it
             if (isImage && !anchorLocked) dropPages = imageDropPages(view.dom, zoom)
             return (paragraphAnchors =
-              isImage && !anchorLocked ? imageParagraphAnchors(view, pos, wrapper) : [])
+              isImage && !anchorLocked
+                ? imageParagraphAnchors(view, pos, wrapper, dropPages, zoom)
+                : [])
           }
           /** where the picture let go at (left, top) rests and its anchor, client px */
           const placeAt = (left: number, top: number) =>
@@ -7076,23 +7175,46 @@ function floatingObjectDragPlugin(): Plugin {
               const x = Math.round(((dropLeft - fixedPage.xOrigin) / zoom) * EMU_PER_PX)
               const y = Math.round(((dropTop - fixedPage.yOrigin) / zoom) * EMU_PER_PX)
               view.dispatch(
-                view.state.tr.setNodeMarkup(pos, undefined, {
-                  ...currentNode.attrs,
-                  ...standalonePictureOffsetPatch(x, y),
-                }).setMeta(COMMIT_GEOMETRY, true),
+                view.state.tr
+                  .setNodeMarkup(pos, undefined, {
+                    ...currentNode.attrs,
+                    ...standalonePictureOffsetPatch(x, y),
+                  })
+                  .setMeta(COMMIT_GEOMETRY, true),
               )
               return
             }
             let restDy = dy
+            let crossPage: ReturnType<typeof dragPaperAt>
             if (isImage) {
               const placed = placeAt(dropLeft, dropTop)
               paragraphAnchor = placed.anchor
               restDy += (placed.top - dropTop) / zoom
               dropTop = placed.top
+              if (
+                paragraphAnchor &&
+                !anchorLocked &&
+                !currentNode.attrs.blockRevision &&
+                Number(currentNode.attrs.imageRotDeg ?? 0) === 0
+              ) {
+                const source = dragPaperAt(view.dom, startVisualRect.top, zoom)
+                const target = dragPaperAt(view.dom, dropTop, zoom)
+                if (source && target && source.top !== target.top) crossPage = target
+              }
             }
+            // The transaction inserts before the chosen paragraph. A forced
+            // opener stays first on its paper and the picture goes after it.
+            const afterOpener = !!crossPage && paragraphAnchor?.node.attrs.pageBreakBefore === true
+            const anchorY = afterOpener ? paragraphAnchor?.rect.bottom : paragraphAnchor?.rect.top
+            const relV = currentNode.attrs.imageRelV
+            const yOrigin =
+              crossPage && relV === 'page'
+                ? crossPage.top
+                : crossPage && relV === 'margin'
+                  ? crossPage.marginTop
+                  : anchorY
             const newY = Math.round(
-              (paragraphAnchor ? (dropTop - paragraphAnchor.rect.top) / zoom : startPxY + restDy) *
-                EMU_PER_PX,
+              (yOrigin === undefined ? startPxY + restDy : (dropTop - yOrigin) / zoom) * EMU_PER_PX,
             )
 
             if (isTextbox) {
@@ -7118,10 +7240,21 @@ function floatingObjectDragPlugin(): Plugin {
                 const centerX = startPxX + dx + imgW / 2
                 nextWrap = `${kind}-${colW > 0 && centerX > colW / 2 ? 'right' : 'left'}`
               }
+              const relH = currentNode.attrs.imageRelH
+              const xOrigin =
+                crossPage && relH === 'page'
+                  ? crossPage.left
+                  : crossPage && relH === 'margin'
+                    ? crossPage.marginLeft
+                    : undefined
+              const placedX =
+                xOrigin === undefined
+                  ? newX
+                  : Math.round(((dropLeft - xOrigin) / zoom) * EMU_PER_PX)
               const attrs = {
                 ...currentNode.attrs,
                 imageWrap: nextWrap,
-                ...standalonePictureOffsetPatch(newX, newY),
+                ...standalonePictureOffsetPatch(placedX, newY),
               }
               if (
                 paragraphAnchor &&
@@ -7132,17 +7265,42 @@ function floatingObjectDragPlugin(): Plugin {
                 // paragraph. Move that atom immediately before the paragraph
                 // selected by the drag, preserving docxIndex as the patch
                 // identity and rebasing Y to the new paragraph above.
-                const movedNode = currentNode.type.create(
+                let movedNode = currentNode.type.create(
                   attrs,
                   currentNode.content,
                   currentNode.marks,
                 )
+                if (crossPage && (relV === 'paragraph' || relV === 'line' || relV == null)) {
+                  const origin = pictureParagraphOrigin(
+                    view,
+                    wrapper,
+                    pos + currentNode.nodeSize,
+                    paragraphAnchor,
+                    afterOpener,
+                    movedNode,
+                    crossPage,
+                    zoom,
+                  )
+                  if (origin !== undefined) {
+                    movedNode = currentNode.type.create(
+                      {
+                        ...attrs,
+                        imageOffsetYEmu: Math.round(((dropTop - origin) / zoom) * EMU_PER_PX),
+                      },
+                      currentNode.content,
+                      currentNode.marks,
+                    )
+                  }
+                }
                 const tr = view.state.tr.delete(pos, pos + currentNode.nodeSize)
-                const insertPos = tr.mapping.map(paragraphAnchor.pos)
+                const insertPos = tr.mapping.map(
+                  paragraphAnchor.pos + (afterOpener ? paragraphAnchor.node.nodeSize : 0),
+                )
                 tr.insert(insertPos, movedNode)
                 tr.setSelection(NodeSelection.create(tr.doc, insertPos))
+                if (crossPage) tr.setMeta(COMMIT_GEOMETRY, true)
                 view.dispatch(tr)
-                settleDroppedImage(view, insertPos, dropLeft, dropTop, zoom)
+                if (!crossPage) settleDroppedImage(view, insertPos, dropLeft, dropTop, zoom)
               } else {
                 view.dispatch(view.state.tr.setNodeMarkup(pos, undefined, attrs))
                 settleDroppedImage(view, pos, dropLeft, dropTop, zoom)
