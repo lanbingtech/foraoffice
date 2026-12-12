@@ -1,5 +1,6 @@
 import type { Node as PmNode } from '@tiptap/pm/model'
 import type { Command, EditorState, Transaction } from '@tiptap/pm/state'
+import { AttrStep } from '@tiptap/pm/transform'
 import { TableMap, isInTable, selectedRect } from '@tiptap/pm/tables'
 
 export const MIN_TABLE_COLUMN_PX = 40
@@ -255,4 +256,9 @@ export function setTableGridAtCell(cellPos: number, widths: number[]): Command {
     dispatch?.(writeGridWidths(state.tr, target, rounded))
     return true
   }
+}
+
+/** Drag commits, undo and redo all carry the grid attribute step. */
+export function changesTableGrid(tr: Transaction): boolean {
+  return tr.steps.some((step) => step instanceof AttrStep && step.attr === 'colWidthsPct')
 }

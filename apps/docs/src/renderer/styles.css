@@ -5562,9 +5562,6 @@ th[data-rev-fmt] {
 .editor-scroll .ProseMirror .page-split-row:not(.measuring-natural *, .exporting-html *) {
   height: var(--page-split-row) !important;
 }
-.editor-scroll .ProseMirror .doc-row-resizing:not(.measuring-natural *, .exporting-html *) {
-  height: var(--doc-row-preview) !important;
-}
 .editor-scroll .ProseMirror .page-split-cell:not(.measuring-natural *, .exporting-html *) {
   padding-bottom: var(--page-split-cell) !important;
 }
@@ -16459,4 +16456,28 @@ tr > .page-gap-cut {
   display: flex;
   align-items: center;
   gap: 2px;
+}
+
+.doc-drag-guide {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 10000;
+  box-sizing: border-box;
+  pointer-events: none;
+  contain: strict;
+  border-color: Highlight;
+  border-width: 1px;
+}
+
+.doc-drag-guide[data-kind='column'] {
+  border-left-style: dashed;
+}
+
+.doc-drag-guide[data-kind='row'] {
+  border-top-style: dashed;
+}
+
+.doc-drag-guide[data-kind='outline'] {
+  border-style: dashed;
 }

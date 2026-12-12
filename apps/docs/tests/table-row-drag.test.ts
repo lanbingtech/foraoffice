@@ -59,10 +59,6 @@ async function openTable(
   return { editor, rows }
 }
 
-/** the decoration redraws the <tr>: always look the live element up */
-const rowDom = (editor: Editor, i: number) =>
-  editor.view.dom.querySelectorAll<HTMLTableRowElement>('tbody > tr')[i]
-
 const rowHeights = (editor: Editor) =>
   pmTableToModel(editor.getJSON().content![0] as unknown as PmNode).rowHeightsTwips
 
@@ -85,11 +81,11 @@ function press(editor: Editor, cell: Element, clientY: number): boolean {
 }
 
 describe('rowChromePx', () => {
-  it('reads the authored height expression and zeroes the w:trHeight term', () => {
+  it('measures the chrome in the row’s coordinate scale', () => {
     const tr = document.createElement('tr')
     const td = document.createElement('td')
     tr.appendChild(td)
-    tr.setAttribute('style', '--doc-row-height:calc(40px + 10px + 10px);height:310px')
+    tr.setAttribute('style', '--doc-row-chrome:calc(10px + 10px);height:310px')
     let probeExpr = ''
     const append = td.appendChild.bind(td)
     vi.spyOn(td, 'appendChild').mockImplementation((node) => {
@@ -97,8 +93,8 @@ describe('rowChromePx', () => {
       vi.spyOn(node as HTMLElement, 'getBoundingClientRect').mockReturnValue(rect(0, 20))
       return append(node)
     })
-    expect(rowChromePx(tr, 600)).toBe(20)
-    expect(probeExpr).toContain('var(--doc-row-height) - 40px')
+    expect(rowChromePx(tr, 1)).toBe(20)
+    expect(probeExpr).toContain('var(--doc-row-chrome)')
   })
 })
 
@@ -115,7 +111,7 @@ describe('Word-style row border drag in the editor', () => {
     document.body.innerHTML = ''
   })
 
-  it('previews on the row and commits w:trHeight from the pointer travel at zoom', async () => {
+  it('previews with a guide and commits w:trHeight from the pointer travel at zoom', async () => {
     const { editor, rows } = await openTable()
     expect(rowHeights(editor)).toBeUndefined()
     const cell = rows[0].querySelector('td')!
@@ -123,8 +119,8 @@ describe('Word-style row border drag in the editor', () => {
     expect(press(editor, cell, 28)).toBe(true)
     window.dispatchEvent(mouse('mousemove', null, 58))
     // 30 screen px = 20 css px at 150%
-    const height = rowDom(editor, 0).style.getPropertyValue('--doc-row-preview')
-    expect(parseFloat(height)).toBeCloseTo(40, 1)
+    expect(rowHeights(editor)).toBeUndefined()
+    expect(document.querySelector<HTMLElement>('.doc-drag-guide')?.style.transform).toContain('60px')
     window.dispatchEvent(mouse('mousemove', null, 58, 0))
     expect(rowHeights(editor)).toEqual([600, null])
     expect((editor.getJSON().content![0] as unknown as PmNode).content![0].attrs!.heightRule).toBe(
@@ -196,9 +192,9 @@ describe('Word-style row border drag in the editor', () => {
     expect(press(editor, cell, 45)).toBe(false)
     expect(press(editor, cell, 59)).toBe(true)
     window.dispatchEvent(mouse('mousemove', null, 90))
-    expect(rowDom(editor, 1).style.getPropertyValue('--doc-row-preview')).not.toBe('')
+    expect(document.querySelector('.doc-drag-guide')).not.toBeNull()
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
-    expect(rowDom(editor, 1).style.getPropertyValue('--doc-row-preview')).toBe('')
+    expect(document.querySelector('.doc-drag-guide')).toBeNull()
     window.dispatchEvent(mouse('mouseup', null, 90, 0))
     expect(rowHeights(editor)).toBeUndefined()
     editor.destroy()

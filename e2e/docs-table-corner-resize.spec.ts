@@ -93,8 +93,9 @@ test('corner handle drag scales width and height and both stick', async () => {
       await page.mouse.move(x - step * 20, y + step * 6)
       await page.waitForTimeout(30)
     }
-    await expect.poll(tableWidth, { timeout: 3_000 }).toBeLessThan(before - 150)
-    await expect.poll(tableHeight, { timeout: 3_000 }).toBeGreaterThan(heightBefore + 40)
+    expect(await tableWidth()).toBe(before)
+    expect(await tableHeight()).toBe(heightBefore)
+    await expect(page.locator('.doc-drag-guide')).toHaveCSS('border-top-style', 'dashed')
     await page.mouse.up()
     await page.waitForTimeout(500)
     const after = await tableWidth()

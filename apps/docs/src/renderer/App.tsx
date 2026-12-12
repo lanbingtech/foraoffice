@@ -223,9 +223,6 @@ import {
   hfVariantReservedPx,
   assignSections,
   bumpLineSampleFontEpoch,
-  measureTablePreview,
-  withNaturalTable,
-  setNaturalHosts,
   carryStreamedSamples,
   endnotesAnchorY,
   createLineRectsCache,
@@ -318,7 +315,6 @@ import {
   stampGapFlowTops,
   canvasZoomOf,
   rowFillsSig,
-  sameOtherTableFills,
   type RowFillTarget,
   setRowFills,
   syncAnchorBands,
@@ -340,11 +336,8 @@ import {
   PAGE_TURN_SEL,
   type PageFrame,
 } from './editor/pagination-gaps'
-import {
-  activeTableGrid,
-  changesTableGrid,
-  registerTableGridPagination,
-} from './editor/table-grid-pagination'
+import { changesTableGrid } from './editor/table-sizing'
+import { COMMIT_GEOMETRY } from './editor/geometry-edit'
 import { syncWrapObstacles } from './editor/wrap-obstacles'
 import { newObstacleShadow, obstaclePlanDiffs } from './editor/obstacle-plan'
 import { MultipageGrid, snapshotCanvas, type CanvasSnapshot } from './components/MultipageGrid'
@@ -397,7 +390,6 @@ import {
   type TrackChangesOptions,
 } from './editor/track-changes-options'
 import { physicalPagePositions, type PageLayout } from './editor/goto'
-import { gridLayoutSettlement, naturalPreviewHosts } from './table-preview-projection'
 import { documentFlowExtent } from './pagination-flow'
 import { Ribbon, type ConvertFormat } from './components/Ribbon'
 import {
@@ -5041,18 +5033,21 @@ export function App({
       }
       return blocksKeepSlicing(items, slices, factor) || reject('geometry')
     }
-    const gridSettlement = gridLayoutSettlement(() => {
+    let geometryCommitQueued = false
+    const settleGeometry = () => {
+      if (geometryCommitQueued) return
+      geometryCommitQueued = true
+      queueMicrotask(() => {
+        geometryCommitQueued = false
+        if (disposed) return
+        if (timer !== null) window.clearTimeout(timer)
+        fastEdits = null
+        selfScheduled = false
+        remeasure()
+      })
+    }
+    const remeasure = (force = false) => {
       if (disposed) return
-      if (timer !== null) window.clearTimeout(timer)
-      fastEdits = null
-      dirtyFrom = null
-      selfScheduled = false
-      remeasure()
-    })
-    const remeasure = (force = false, previewTable?: HTMLTableElement, reuseTable = false) => {
-      if (disposed) return
-      previewTable ??= editor ? activeTableGrid(editor.view.dom) : undefined
-      if (previewTable) gridSettlement.preview()
       timer = null
       // Only a finished print snapshot parks the live canvas. Keep edit/flow
       // invalidations intact until the canvas returns or a reader asks for it.
@@ -5081,11 +5076,11 @@ export function App({
         }
         let fast = false
         try {
-          fast = Boolean(!previewTable && edited && edited.size > 0 && tryFastPass(edited))
+          fast = Boolean(edited && edited.size > 0 && tryFastPass(edited))
           if (!fast) {
             if (!edited) fastReject = 'trigger'
             else if (edited.size === 0) fastReject = 'none'
-            remeasurePass(dirty, previewTable, reuseTable)
+            remeasurePass(dirty)
           }
         } finally {
           if (swapZoom) {
@@ -5137,28 +5132,9 @@ export function App({
         // a pass that threw between the add and the pre-setPageGaps remove
         // must not leave the gap widgets hidden
         pmEl()?.classList.remove('measuring-natural')
-        clearPreviewScope()
       }
     }
-    let naturalHosts: HTMLElement[] = []
-    const clearPreviewScope = () => {
-      setNaturalHosts(naturalHosts, false, editor?.view)
-      naturalHosts = []
-    }
-    let lastNatural:
-      | {
-          document: typeof editor.state.doc
-          totalHeight: number
-          floats: ReturnType<typeof measureBlocks>['floats']
-          headerObstacles: boolean
-          unsettledTable?: HTMLTableElement
-        }
-      | undefined
-    const remeasurePass = (
-      dirty: number | null,
-      previewTable?: HTMLTableElement,
-      reuseTable = true,
-    ) => {
+    const remeasurePass = (dirty: number | null) => {
       const pm = pmEl()
       if (!pm) return
       if (selfScheduled) chain.beginPass()
@@ -5174,19 +5150,6 @@ export function App({
       // later blocks were read before this pass's writes landed: one more
       // pass settles the chain (FollowUpChain refuses a repeating cause)
       const measuredDocument = editor?.state.doc
-      const startingFillSig = rowFillSig
-      const appliedFills =
-        previewTable && lastOut ? { blocks: lastBlocks, fills: lastOut.rowFills ?? [] } : undefined
-      const previousNatural =
-        previewTable?.parentElement === pm &&
-        reuseTable &&
-        (!lastNatural?.unsettledTable || lastNatural.unsettledTable === previewTable) &&
-        !isPhasedContentPending() &&
-        document.fonts.status !== 'loading' &&
-        measuredDocument === lastNatural?.document
-          ? lastNatural
-          : undefined
-      lastNatural = undefined
       const planOf = blockPlans()
       const obstacleShadow = newObstacleShadow()
       pageReaderShadow.enabled =
@@ -5256,11 +5219,9 @@ export function App({
       // a columned canvas measures + slices in the single-flow measuring state (fillLineBoxes
       // also reads the DOM for line sampling, so it must share the state); display-state DOM
       // reads like gap positioning happen outside the measuring state
-      const measureAndSlice = (local?: NonNullable<ReturnType<typeof measureTablePreview>>) => {
+      const measureAndSlice = () => {
         const t0 = performance.now()
-        const { blocks, totalHeight, floats } =
-          local ??
-          measureBlocks(
+        const { blocks, totalHeight, floats } = measureBlocks(
             pm,
             pm.getBoundingClientRect().top + mTopPx * factor,
             factor,
@@ -5270,8 +5231,7 @@ export function App({
           )
         if (hasVertical)
           for (const b of blocks) if (b.el && !b.floated) b.inlineExtraPx = blockInlineExtraPx(b.el)
-        if (!local)
-          planDiff = planOf
+        planDiff = planOf
             ? [
                 ...shadowPlanDiff(planOf, blocks, blockMetaOf),
                 ...obstaclePlanDiffs(obstacleShadow.diffs, blocks, planOf),
@@ -5289,7 +5249,7 @@ export function App({
           sections.length > 0
             ? liveSectionsForDocument(sections, editor.state.doc, delSectBreaks)
             : null
-        if (secList && !local) assignSections(blocks, secList)
+        if (secList) assignSections(blocks, secList)
         // the endnote area takes part in page slicing (placed together at the document end; overflows continue on later pages)
         // floating boxes below the flow end still need pages to land on; boxes
         // reaching only into the last page's bottom margin stay there (Word
@@ -5298,27 +5258,6 @@ export function App({
         const geoms: SectionGeom[] = secList
           ? colGeomsFor(sectionGeoms(secList, hfHs!, evenOddHf))
           : [{ contentHeight: contentH, forceBreak: false, ...singleVariantGeom }]
-        if (local) {
-          for (const block of blocks) {
-            const g = geoms[block.section ?? 0]
-            // The sampler can synthesize line breaks for an over-page block
-            // using the available capacity. A first/even page may have a
-            // different capacity after the table pushes content forward.
-            if (
-              !block.tableRows &&
-              g &&
-              block.height >
-                Math.min(
-                  g.contentHeight,
-                  g.firstContentHeight ?? Infinity,
-                  g.evenContentHeight ?? Infinity,
-                )
-            ) {
-              block.lineBoxes = undefined
-              block.oversizeLineH = undefined
-            }
-          }
-        }
         const lastSec = secList?.[secList.length - 1]?.settings ?? section
         const spillOverhangPx =
           geoms[geoms.length - 1]?.marginBottomPx ?? (lastSec ? twipsToPx(lastSec.marginBottom) : 0)
@@ -5335,21 +5274,7 @@ export function App({
               .map((s) => `${s.firstBlockIndex}:${s.lastBlockIndex}:${s.startType ?? ''}`)
               .join('|')
           : ''
-        // Moving an interior border may change the row cuts even when the
-        // table height is identical. Never resume below that table.
-        const previewPos =
-          previewTable && previousNatural && !obstaclesChanged
-            ? blocks.find((b) => b.el === previewTable)?.sourcePos
-            : undefined
-        const resume = resumeFor(
-          blocks,
-          secSig,
-          previewTable
-            ? previewPos === undefined
-              ? null
-              : editor.state.doc.resolve(previewPos).index(0)
-            : dirty,
-        )
+        const resume = resumeFor(blocks, secSig, dirty)
         if (resume) resumePasses++
         const t1 = performance.now()
         // rowSplits enables the per-cell row split; the canvas only needs the
@@ -5372,7 +5297,6 @@ export function App({
           blockMetaOf,
           sliceOut,
           resume ?? undefined,
-          local ? editor.view : undefined,
         )
         const reducedHeight = extent.afterFirstSlice(sliceOut)
         if (reducedHeight !== undefined) {
@@ -5397,7 +5321,6 @@ export function App({
         return {
           blocks,
           totalHeight,
-          tablePreviewLocal: !!local,
           out: sliceOut,
           secSig,
           secList,
@@ -5416,44 +5339,8 @@ export function App({
           oversizeClips: sliceOut.oversizeClips ?? [],
         }
       }
-      const candidate =
-        previewTable &&
-        previousNatural &&
-        !previousNatural.headerObstacles &&
-        colMode === 'none' &&
-        !hasVertical &&
-        !hasVAlign &&
-        !mirrorMargins &&
-        !endnoteItems.length &&
-        !footnotes.length &&
-        !lastOut?.floatPullUps?.length
-          ? withNaturalTable(
-              previewTable,
-              () => {
-                const local = measureTablePreview(pm, previewTable, factor, {
-                  ...previousNatural,
-                  blocks: lastBlocks,
-                })
-                return local ? measureAndSlice(local) : undefined
-              },
-              editor.view,
-            )
-          : undefined
-      const previewScope =
-        previewTable && prevLayout && candidate
-          ? naturalPreviewHosts(pm, previewTable, prevLayout, candidate)
-          : undefined
-      const measured =
-        candidate && previewScope
-          ? candidate
-          : (() => {
-              startFullMeasurement()
-              return measureSingleFlow(pm, () => measureAndSlice())
-            })()
-      if (previewScope) {
-        naturalHosts = previewScope
-        setNaturalHosts(naturalHosts, true, editor.view)
-      }
+      startFullMeasurement()
+      const measured = measureSingleFlow(pm, measureAndSlice)
       lastSecListRef.current = measured.secList
       lastOut = measured.out
       lastPre = measured.out.preParity ?? []
@@ -5513,7 +5400,7 @@ export function App({
       // pristine open keeps the file's numbers. History-exempt: a field result
       // change is not an edit to undo.
       let tocUpdate: Transaction | undefined
-      if (editor && dirtyRef.current && !previewTable && slices.length > 0) {
+      if (editor && dirtyRef.current && slices.length > 0) {
         const nums = secList ? pageNumbers(slices, secList) : slices.map((_, n) => n + 1)
         const byEl = new Map(blocks.filter((b) => b.el).map((b) => [b.el as HTMLElement, b.top]))
         const headings = collectHeadings(editor.state.doc, editor.storage.listNumbering?.styles)
@@ -6394,7 +6281,6 @@ export function App({
         // Read column widths and indents in the same layout as the cuts. Restore
         // the displayed gaps together with their replacements in this commit.
         pm.classList.remove('measuring-natural')
-        clearPreviewScope()
         layoutBatch.commit(tocUpdate)
         if (tocUpdate) carryDocSeen(editor, tocUpdate.before)
         // The commit may replace a TOC NodeView. Apply bookmark displays to
@@ -6498,7 +6384,7 @@ export function App({
           // The row fills for this pointer position are already on screen.
           // The next geometry change measures that grid again. A stationary
           // pointer needs a single canonical settlement when the drag ends.
-          if (!previewTable) followUp('rowFills')
+          followUp('rowFills')
         }
         // freshly applied wrap widths (section widths, unequal column widths,
         // vertical-text line lengths) change line breaks: one follow-up remeasure with them in the DOM
@@ -6645,7 +6531,6 @@ export function App({
               })),
             })),
           remeasureMs: performance.now() - tStart,
-          tablePreviewLocal: measured.tablePreviewLocal,
           measureMs: tMeasure,
           sliceMs: tSlice,
           sliceIters,
@@ -6666,24 +6551,6 @@ export function App({
           if (prev.size === gapIds.size && [...gapIds].every((id) => prev.has(id))) return prev
           return gapIds
         })
-      }
-      const stableFills = startingFillSig === rowFillSig
-      if (
-        measuredDocument &&
-        !isPhasedContentPending() &&
-        (stableFills ||
-          (previewTable &&
-            appliedFills &&
-            sameOtherTableFills(previewTable, appliedFills, { blocks, fills: rowFills })))
-      ) {
-        lastNatural = {
-          document: measuredDocument,
-          totalHeight: measured.totalHeight,
-          floats,
-          unsettledTable: stableFills ? undefined : previewTable,
-          headerObstacles:
-            !previewScope && [...headerObstacleCache.values()].some((items) => items.length > 0),
-        }
       }
       setLayoutRev((v) => v + 1)
     }
@@ -6790,28 +6657,11 @@ export function App({
     const onLoadingDone = () => onFontsChanged(true)
     document.fonts.addEventListener('loadingdone', onLoadingDone)
     scroller.addEventListener('scroll', locate, { passive: true })
-    const unregisterGrid =
-      editor && viewMode === 'print' && !readMode
-        ? registerTableGridPagination(editor.view.dom, {
-            paginate(table) {
-              const otherChangesPending = timer !== null || pendingPass
-              if (timer !== null) window.clearTimeout(timer)
-              const pos = editor.view.posAtDOM(table, 0)
-              const index = editor.state.doc.resolve(pos).index(0)
-              dirtyFrom =
-                otherChangesPending && dirtyFrom === null
-                  ? null
-                  : Math.min(dirtyFrom ?? index, index)
-              fastEdits = null
-              remeasure(true, table, !otherChangesPending)
-            },
-            finish: gridSettlement.finish,
-          })
-        : undefined
     const onDocUpdate = ({ transaction }: { transaction: Transaction }) => {
       resetWidthPassHistory(colWidthPass)
       onUpdate(singleInlineEditIndex(transaction), firstChangedTopLevelIndex(transaction))
-      if (unregisterGrid && changesTableGrid(transaction)) gridSettlement.commit()
+      if (viewMode === 'print' && !readMode &&
+        (transaction.getMeta(COMMIT_GEOMETRY) || changesTableGrid(transaction))) settleGeometry()
     }
     editor?.on('update', onDocUpdate)
     // justify-shrink re-decides via decoration-only transactions that move the
@@ -6850,7 +6700,6 @@ export function App({
     editor?.on('transaction', onShrinkTr)
     return () => {
       disposed = true
-      unregisterGrid?.()
       invalidateImagePageLayout(editor)
       flushPaginationRef.current = () => {}
       if (timer) window.clearTimeout(timer)

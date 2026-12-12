@@ -1,5 +1,4 @@
 import { clearSplitRowAlignment, type SplitRowBand } from './split-row-bands'
-import { tableRowDragKey } from './table-row-drag'
 import { AttrStep } from '@tiptap/pm/transform'
 import { Extension } from '@tiptap/core'
 import { Plugin, PluginKey, type EditorState, type Transaction } from '@tiptap/pm/state'
@@ -264,28 +263,6 @@ export function rowFillsSig(fills: readonly RowFillPatch[]): string {
 export function rowFillSignature(fill: Omit<RowFillPatch, 'blockTop'>): string {
   const { height, extra } = rowFillGeometry(fill.targetPx, fill.extraPx, fill.outsideRowPx)
   return `${fill.row}:${height}:${rowLayoutPx(extra)}`
-}
-
-/** A height decoration outside the edited table invalidates its cached
- * downstream geometry. Compare owning elements, since their Y positions
- * normally move when a preceding table grows or shrinks. */
-export function sameOtherTableFills(
-  table: HTMLTableElement,
-  before: { blocks: BlockBox[]; fills: RowFillPatch[] },
-  after: { blocks: BlockBox[]; fills: RowFillPatch[] },
-): boolean {
-  const other = ({ blocks, fills }: typeof before) => {
-    const byTop = new Map(blocks.filter((b) => b.tableRows && b.el).map((b) => [b.top, b.el]))
-    return fills.flatMap((f) => {
-      const el = byTop.get(f.blockTop)
-      return el === table ? [] : [{ el, key: rowFillSignature(f) }]
-    })
-  }
-  const a = other(before)
-  const b = other(after)
-  return (
-    a.length === b.length && a.every((f, i) => !!f.el && f.el === b[i].el && f.key === b[i].key)
-  )
 }
 
 export interface RowFillTarget extends Omit<RowFillPatch, 'blockTop' | 'row'> {
@@ -815,10 +792,6 @@ export function setPageGaps(
   batch?: LayoutBatch,
   splitDecorations: Decoration[] = [],
 ): Map<number, number> {
-  if (tableRowDragKey.getState(view.state)?.some((row) => row.untilLayout)) {
-    if (batch) batch.set(tableRowDragKey, null)
-    else view.dispatch(view.state.tr.setMeta(tableRowDragKey, null).setMeta('addToHistory', false))
-  }
   const positions = new TopLevelPositions(view)
   const pageStarts = new Map<number, number>()
   const decos: Decoration[] = [...splitDecorations]

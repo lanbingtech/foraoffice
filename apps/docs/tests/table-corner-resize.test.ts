@@ -93,10 +93,8 @@ describe('table corner resize handle', () => {
     const resizer = document.querySelector<HTMLElement>('.doc-table-resize')!
     resizer.dispatchEvent(mouse('mousedown', 800, 1, 60))
     window.dispatchEvent(mouse('mousemove', 800, 1, 90))
-    const previews = Array.from(table.rows, (tr) =>
-      parseFloat(tr.style.getPropertyValue('--doc-row-preview')),
-    )
-    expect(previews).toEqual([45, 45])
+    expect(document.querySelector<HTMLElement>('.doc-drag-guide')?.style.height).toBe('30px')
+    expect(editor.state.doc.firstChild?.firstChild?.attrs.heightTwips).toBeNull()
     window.dispatchEvent(mouse('mouseup', 800, 0, 90))
     const rows: { heightTwips: number; heightRule: string }[] = []
     editor.state.doc.descendants((node) => {
@@ -129,7 +127,8 @@ describe('table corner resize handle', () => {
     })
     resizer.dispatchEvent(mouse('mousedown', 800))
     window.dispatchEvent(mouse('mousemove', 600))
-    expect(table.style.width).toBe('600px')
+    expect(document.querySelector<HTMLElement>('.doc-drag-guide')?.style.width).toBe('600px')
+    expect(gridOf(editor)).toEqual([267, 267, 267])
     window.dispatchEvent(mouse('mouseup', 600, 0))
     expect(gridOf(editor)).toEqual([200, 200, 200])
     editor.destroy()

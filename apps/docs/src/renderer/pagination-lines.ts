@@ -1,13 +1,11 @@
 // DOM line-box sampling for page-crossing blocks (cached per element), the
 // line-split re-slice, table row cut positions and line anchors.
-import type { EditorView } from '@tiptap/pm/view'
 import { rangeSlot } from './dom-range'
 import {
   applyBlockMeta,
   lineLeadPx,
   lineSampleFacts,
   unshiftRunRect,
-  withNaturalTable,
 } from './pagination-measure'
 import { CapacityWindows, SortedYs } from './pagination-index'
 import { blockInlineExtraPx } from './pagination-sections'
@@ -132,29 +130,17 @@ export function sliceWithLineSplit(
   metaOf?: BlockMetaOf,
   out?: SliceOutputs,
   resume?: PassResume,
-  scopedView?: EditorView,
 ): PageSlice[] {
   applyBlockMeta(blocks, metaOf, zoomFactor)
   const outs: SliceOutputs = out ?? {}
   const passes = lineSplitPasses(blocks, geoms, totalHeight, outs, resume)
-  const sampledAtCapacity = scopedView ? new Map<BlockBox, number>() : undefined
   sigMemo = new Map()
   try {
     let pass = passes.next()
     while (!pass.done) {
       const { run, slices } = pass.value
-      const sampling = prepareLineSampling(run, geoms, slices, outs.lineRequests, sampledAtCapacity)
-      const fill = () => sampling.fill(zoomFactor, metaOf)
-      const changed = scopedView
-        ? withNaturalTable(
-            sampling.candidateIndexes().flatMap((i) => {
-              const el = run[i].el
-              return el?.querySelector('.page-gap-inline, .page-split-row') ? [el] : []
-            }),
-            fill,
-            scopedView,
-          )
-        : fill()
+      const sampling = prepareLineSampling(run, geoms, slices, outs.lineRequests)
+      const changed = sampling.fill(zoomFactor, metaOf)
       const wrapped = fillColWraps(run, colWrapRequestsOf(run, slices, geoms, outs), zoomFactor)
       pass = passes.next(changed || wrapped)
     }

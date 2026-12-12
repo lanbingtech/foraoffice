@@ -3,9 +3,7 @@ import type { EditorView } from '@tiptap/pm/view'
 import { Plugin, PluginKey } from '@tiptap/pm/state'
 import { columnResizingPluginKey } from '@tiptap/pm/tables'
 import { clearBorderHover, leadingCellAt } from './table-border-hover'
-import { displayedCanvasScale } from '../canvas-scale'
-import { alignTableGapFills } from './pagination-gaps'
-import { watchTableGrid } from './table-grid-pagination'
+import { createDragGuide } from './drag-guide'
 import { MIN_TABLE_COLUMN_PX, setTableGridAtCell, tableGridAtCell } from './table-sizing'
 
 export const tableColumnDragKey = new PluginKey('docTableColumnDrag')
@@ -67,119 +65,6 @@ function tableDomAt(view: EditorView, tableStart: number): HTMLTableElement | nu
   return dom as HTMLTableElement | null
 }
 
-/** Layout can replace a table NodeView without changing the document. The
- * gesture owns the preview grid and reapplies it to the current NodeView. */
-const mountedPreviews = new WeakMap<EditorView, () => void>()
-
-function bindGrid(table: HTMLTableElement, count: number) {
-  const colgroup = table.firstElementChild
-  if (!(colgroup instanceof HTMLTableColElement) || colgroup.tagName !== 'COLGROUP') return
-  const originalColumns = Array.from(colgroup.children, (col) => col.getAttribute('style'))
-  const originalStyle = table.getAttribute('style')
-  for (let i = originalColumns.length; i < count; i++) {
-    colgroup.appendChild(table.ownerDocument.createElement('col'))
-  }
-  return { table, colgroup, originalColumns, originalStyle }
-}
-
-export function startPreview(
-  view: EditorView,
-  pos: number,
-  table: HTMLTableElement,
-  count: number,
-) {
-  const initial = bindGrid(table, count)
-  if (!initial) return
-  let binding = initial
-  const document = view.state.doc
-  const layout = watchTableGrid(table)
-  let grid:
-    | {
-        widths: number[]
-        width: number
-        margin?: { side: 'marginLeft' | 'marginRight'; px: number }
-      }
-    | undefined
-  let lastWidth: number | undefined
-
-  function writeGrid() {
-    if (!grid) return
-    const { widths, width, margin } = grid
-    const { style } = binding.table
-    if (margin) style[margin.side] = margin.px + 'px'
-    style.width = width + 'px'
-    style.maxWidth = 'none'
-    style.tableLayout = 'fixed'
-    const total = widths.reduce((sum, w) => sum + w, 0)
-    widths.forEach((w, index) => {
-      const col = binding.colgroup.children[index] as HTMLTableColElement
-      col.style.width = ((w / total) * 100).toFixed(4) + '%'
-    })
-  }
-  function align(current: HTMLTableElement) {
-    if (view.dom.contains(current)) {
-      alignTableGapFills(view.dom, displayedCanvasScale(current.closest('.doc-zoom')), current)
-    }
-  }
-  function rebind() {
-    if (view.state.doc !== document) return
-    const current = view.nodeDOM(pos)
-    if (!(current instanceof HTMLTableElement) || current === binding.table) return
-    const next = bindGrid(current, count)
-    if (!next) return
-    binding = next
-    layout?.bind(current)
-    writeGrid()
-    lastWidth = undefined
-  }
-  mountedPreviews.set(view, rebind)
-
-  function end(notify = true) {
-    if (mountedPreviews.get(view) === rebind) mountedPreviews.delete(view)
-    layout?.finish(notify)
-  }
-  return {
-    get colgroup() {
-      return binding.colgroup
-    },
-    get table() {
-      return binding.table
-    },
-    paint(
-      widths: number[],
-      width: number,
-      margin?: { side: 'marginLeft' | 'marginRight'; px: number },
-    ) {
-      grid = { widths, width, margin }
-      writeGrid()
-      if (lastWidth !== width) align(binding.table)
-      lastWidth = width
-      layout?.changed()
-    },
-    dispose() {
-      end(false)
-    },
-    restore() {
-      if (mountedPreviews.get(view) === rebind) mountedPreviews.delete(view)
-      const { table, colgroup, originalColumns, originalStyle } = binding
-      if (originalStyle === null) table.removeAttribute('style')
-      else table.setAttribute('style', originalStyle)
-      Array.from(colgroup.children).forEach((col, index) => {
-        if (index >= originalColumns.length) col.remove()
-        else if (originalColumns[index] === null) col.removeAttribute('style')
-        else col.setAttribute('style', originalColumns[index]!)
-      })
-      align(table)
-      layout?.changed()
-      end()
-    },
-    commitPaper(current: Node | null | undefined) {
-      end()
-      if (current instanceof HTMLTableElement) align(current)
-    },
-  }
-}
-
 /**
  * Starts a Word-style border drag when prosemirror-tables has a live resize
  * handle. Runs before the library's own mousedown so its single-column preview
@@ -219,18 +104,22 @@ function startDrag(
     cssWidth - gridBorderPx($cell.node(-1)),
   )
   if (!grid) return false
-  const started = startPreview(view, tableStart - 1, table, grid.widths.length)
-  if (!started) return false
-  const preview = started
-
   let start = grid.widths
   const startTotal = start.reduce((sum, width) => sum + width, 0)
   if (style.tableLayout === 'auto') {
     // AutoFit Contents can size the columns independently of the imported grid.
     const columns = Array.from(
-      preview.colgroup.children,
+      table.querySelectorAll(':scope > colgroup > col'),
       (col) => col.getBoundingClientRect().width,
     )
+    if (!columns.length) {
+      const row = Array.from(table.rows).find(
+        (row) =>
+          row.cells.length === start.length &&
+          Array.from(row.cells).every((cell) => cell.colSpan === 1),
+      )
+      if (row) for (const cell of row.cells) columns.push(cell.getBoundingClientRect().width)
+    }
     if (columns.length === start.length && columns.every((width) => width > 0)) {
       const measured = columns.reduce((sum, width) => sum + width, 0)
       start = columns.map((width) => (width / measured) * startTotal)
@@ -259,7 +148,7 @@ function startDrag(
     : !rtl && attrs.tblAlign === 'right'
   const startX = event.clientX
   const win = view.dom.ownerDocument.defaultView ?? window
-  let current = start
+  const guide = createDragGuide(table.ownerDocument, 'column', startX, rect.top, 1, rect.height)
 
   const widthsAt = (clientX: number): number[] => {
     const delta = ((clientX - startX) / screenPerModel) * (rtl ? -1 : 1)
@@ -268,22 +157,13 @@ function startDrag(
       : Math.max(maxWidth, startTotal)
     return dragColumnBorder(start, col, delta, limit)
   }
-  const paint = (widths: number[]) => {
-    const total = widths.reduce((sum, width) => sum + width, 0)
-    const margin = leadingDrag
-      ? attrs.tblFloat === 'right'
-        ? { side: 'marginRight' as const, px: rtl ? startRight + startTotal - total : startRight }
-        : { side: 'marginLeft' as const, px: rtl ? startLeft : startLeft + startTotal - total }
-      : undefined
-    preview.paint(widths, startCssWidth + total - startTotal, margin)
-  }
-
   const cleanup = (disarm = true) => {
-    win.removeEventListener('mousemove', move)
+    win.removeEventListener('mousemove', move, true)
     win.removeEventListener('mouseup', finish, true)
     win.removeEventListener('keydown', cancel, true)
     win.removeEventListener('blur', abort)
     win.removeEventListener('pointercancel', abort)
+    guide.remove()
     endDrags.delete(view)
     if (disarm) clearBorderHover(view)
   }
@@ -291,15 +171,19 @@ function startDrag(
     if (!view.editable || view.state.doc !== initialDoc) return abort()
     // the button came up outside the window
     if (moveEvent.buttons === 0) return finish(moveEvent)
-    current = widthsAt(moveEvent.clientX)
-    paint(current)
+    moveEvent.stopPropagation()
+    const widths = widthsAt(moveEvent.clientX)
+    const edge = Math.max(0, col)
+    const shift = (widths[edge] - start[edge]) * (leadingDrag ? -1 : 1)
+    guide.show(shift * screenPerModel * (rtl ? -1 : 1))
   }
   function finish(upEvent: MouseEvent) {
     if (!view.editable || view.state.doc !== initialDoc) return abort()
-    current = widthsAt(upEvent.clientX)
+    const current = widthsAt(upEvent.clientX)
     cleanup()
     const changed = current.some((width, index) => Math.abs(width - start[index]) > 0.01)
-    // the commit re-renders the table from the model (same grid as the preview)
+    if (!changed) return
+    // Update the model grid and its leading anchor in the same transaction.
     const dispatch = (tr: typeof view.state.tr) => {
       if (leadingDrag && !alignedOpposite) {
         const shift = start[0] - current[0]
@@ -330,11 +214,7 @@ function startDrag(
       }
       view.dispatch(tr)
     }
-    if (!changed || !setTableGridAtCell(cellPos, current)(view.state, dispatch)) {
-      preview.restore()
-    } else {
-      preview.commitPaper(view.nodeDOM(tableStart - 1))
-    }
+    setTableGridAtCell(cellPos, current)(view.state, dispatch)
   }
   function cancel(keyEvent: KeyboardEvent) {
     if (keyEvent.key !== 'Escape') return
@@ -344,7 +224,6 @@ function startDrag(
   }
   function abort() {
     cleanup()
-    preview.restore()
   }
 
   // freeze the handle on this border while dragging (prosemirror-tables stops
@@ -354,15 +233,10 @@ function startDrag(
       setDragging: { startX, startWidth: start[Math.max(0, col)] },
     }),
   )
-  paint(start)
-  endDrags.set(view, (destroying = false) => {
-    cleanup(!destroying)
-    if (destroying) preview.dispose()
-    else preview.restore()
-  })
+  endDrags.set(view, (destroying = false) => cleanup(!destroying))
   win.addEventListener('blur', abort)
   win.addEventListener('pointercancel', abort)
-  win.addEventListener('mousemove', move)
+  win.addEventListener('mousemove', move, true)
   // Finish this already-constrained drag before the editor's fallback mouseup
   // can queue another resize for prosemirror-tables' native handler.
   win.addEventListener('mouseup', finish, true)
@@ -379,10 +253,13 @@ export function tableColumnDrag(gridBorderPx: (table: PmNode) => number): Plugin
     view(view) {
       return {
         update(_, prev) {
-          // A changed table markup remounts its NodeView. Restore only the original
-          // preview element, and cancel before an old cell position can be reused.
-          if (!view.editable || prev.doc !== view.state.doc) endDrags.get(view)?.()
-          else mountedPreviews.get(view)?.()
+          if (!view.editable || prev.doc !== view.state.doc) {
+            const stop = endDrags.get(view)
+            if (stop)
+              queueMicrotask(() => {
+                if (endDrags.get(view) === stop) stop()
+              })
+          }
         },
         destroy() {
           endDrags.get(view)?.(true)

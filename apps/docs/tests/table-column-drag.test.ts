@@ -10,10 +10,6 @@ import {
   alignTableGapFills,
   setPageGaps,
 } from '../src/renderer/editor/pagination-gaps'
-import {
-  activeTableGrid,
-  registerTableGridPagination,
-} from '../src/renderer/editor/table-grid-pagination'
 import { editorExtensions } from '../src/renderer/editor/extensions'
 import { setTableGridAtCell } from '../src/renderer/editor/table-sizing'
 import { dragColumnBorder, tableColumnDragKey } from '../src/renderer/editor/table-column-drag'
@@ -109,20 +105,14 @@ describe('Word-style column border drag in the editor', () => {
     document.body.innerHTML = ''
   })
 
-  it('releases the drag without invoking the paginator during editor destruction', async () => {
-    const { editor, cells, table } = await openTable()
-    const root = editor.view.dom
-    const paginator = { paginate: vi.fn(), finish: vi.fn() }
-    const unregister = registerTableGridPagination(root, paginator)
+  it('removes the guide and gesture listeners when the editor is destroyed', async () => {
+    const { editor, cells } = await openTable()
     expect(pressHandle(editor, cells[0], 180)).toBe(true)
-    expect(activeTableGrid(root)).toBe(table)
-    paginator.paginate.mockClear()
-    editor.destroy()
     window.dispatchEvent(mouse('mousemove', 220))
-    expect(activeTableGrid(root)).toBeUndefined()
-    expect(paginator.paginate).not.toHaveBeenCalled()
-    expect(paginator.finish).not.toHaveBeenCalled()
-    unregister()
+    expect(document.querySelector('.doc-drag-guide')).not.toBeNull()
+    editor.destroy()
+    window.dispatchEvent(mouse('mousemove', 230))
+    expect(document.querySelector('.doc-drag-guide')).toBeNull()
   })
 
   it.each(['left', 'center', 'right'])(
@@ -152,8 +142,8 @@ describe('Word-style column border drag in the editor', () => {
       expect(table.classList.contains('table-border-start')).toBe(true)
       cell.dispatchEvent(event('mousedown', 51, 1))
       window.dispatchEvent(event('mousemove', 69, 1))
-      expect(table.style.marginLeft).toBe('68px')
-      expect(parseFloat(table.style.width)).toBeCloseTo(782)
+      expect(table.style.marginLeft).toBe('50px')
+      expect(parseFloat(table.style.width)).toBeCloseTo(800)
       window.dispatchEvent(event('mouseup', 69))
       const node = editor.getJSON().content![0] as unknown as PmNode
       const model = pmTableToModel(node)
@@ -261,7 +251,7 @@ describe('Word-style column border drag in the editor', () => {
     editor.destroy()
   })
 
-  it('previews and commits the same grid, following the pointer at 150% zoom', async () => {
+  it('tracks the pointer at 150% zoom and commits the grid on release', async () => {
     const { editor, cells, table } = await openTable()
     const before = gridOf(editor)
     expect(before).toEqual([267, 267, 267])
@@ -281,12 +271,9 @@ describe('Word-style column border drag in the editor', () => {
     expect(pressHandle(editor, cells[0], 400)).toBe(true)
     // 150 screen px to the left = 100 model px
     window.dispatchEvent(mouse('mousemove', 250))
-    const cols = Array.from(table.querySelectorAll('col')).map((col) => col.style.width)
-    expect(cols.map((width) => Number.parseFloat(width))).toEqual([
-      expect.closeTo(20.83, 1),
-      expect.closeTo(45.83, 1),
-      expect.closeTo(33.33, 1),
-    ])
+    expect(gridOf(editor)).toEqual(before)
+    const x = document.querySelector<HTMLElement>('.doc-drag-guide')!.style.transform.split('(')[1]
+    expect(Number.parseFloat(x)).toBeCloseTo(250)
 
     window.dispatchEvent(mouse('mouseup', 250, 0))
     const after = gridOf(editor)
@@ -444,21 +431,20 @@ describe('Word-style column border drag in the editor', () => {
     editor.destroy()
   })
 
-  it('starts an AutoFit Contents drag at the visible column boundaries', async () => {
+  it('uses visible AutoFit Contents columns when committing a resize', async () => {
     const { editor, cells, table } = await openTable()
     table.style.tableLayout = 'auto'
     table.style.width = '660px'
-    const cols = table.querySelector('colgroup')!
-    cols.replaceChildren()
-    vi.spyOn(HTMLTableColElement.prototype, 'getBoundingClientRect').mockImplementation(function (
-      this: HTMLTableColElement,
-    ) {
-      return { width: this === cols.children[1] ? 648 : 6 } as DOMRect
-    })
+    const group = table.querySelector('colgroup')!
+    group.replaceChildren()
+    table.rows[0].cells[0].getBoundingClientRect = () => ({ width: 6 }) as DOMRect
+    table.rows[0].cells[1].getBoundingClientRect = () => ({ width: 648 }) as DOMRect
+    table.rows[0].cells[2].getBoundingClientRect = () => ({ width: 6 }) as DOMRect
     expect(pressHandle(editor, cells[0], 6)).toBe(true)
-    expect(parseFloat(cols.querySelector('col')!.style.width)).toBeCloseTo((6 / 660) * 100)
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
-    expect(cols.children).toHaveLength(0)
+    window.dispatchEvent(mouse('mousemove', 26))
+    expect(group.children).toHaveLength(0)
+    window.dispatchEvent(mouse('mouseup', 26, 0))
+    expect(gridOf(editor)).toEqual([26, 628, 6])
     editor.destroy()
   })
 
@@ -474,6 +460,7 @@ describe('Word-style column border drag in the editor', () => {
         setTableGridAtCell(cells[0], [300, 200, 200])(editor.state, editor.view.dispatch)
       }
       const external = editor.state.doc
+      await Promise.resolve()
       expect(columnResizingPluginKey.getState(editor.state)?.dragging).toBeFalsy()
       window.dispatchEvent(mouse('mousemove', 245))
       window.dispatchEvent(mouse('mouseup', 245, 0))
