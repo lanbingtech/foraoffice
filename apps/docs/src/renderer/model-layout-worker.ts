@@ -313,7 +313,7 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
           geoms: settings.geoms,
           plans,
           balanced: environment.balanceDbcsSpacing === true,
-          layoutOnlyImages: true,
+          modernLayout: (environment.compatibilityMode ?? 0) >= 15,
           previousDocument: tablePrefix ? undefined : baseDoc,
           signal,
         }),
