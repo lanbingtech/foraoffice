@@ -1351,7 +1351,9 @@ export function startModelViewport(
           const page = current.pages[i]
           const mount = mounts.get(i) ?? createMount(i, !visible.has(i))
           mounts.set(i, mount)
-          mount.root.inert = !visible.has(i)
+          const ownsInput =
+            mount.surface.view?.composing || mount.root.contains(host.ownerDocument.activeElement)
+          mount.root.inert = !visible.has(i) && !ownsInput
           if (active === undefined && !preparation) {
             active = i
             mount.surface.activate()
@@ -1395,8 +1397,10 @@ export function startModelViewport(
               let failed = failedPreparation.get(current)
               if (!failed) failedPreparation.set(current, (failed = new Set()))
               failed.add(i)
-              removePage(mount)
-              mounts.delete(i)
+              if (!ownsInput) {
+                removePage(mount)
+                mounts.delete(i)
+              }
               continue
             }
             if (options.onUnavailable) {
@@ -1562,12 +1566,22 @@ export function startModelViewport(
     const remaining = () => {
       const { visible } = viewportWindow(current)
       if (!visible.size) return
-      const candidates = neighboringPages(current, visible).filter((index) => {
+      // A geometry revision can leave the focused source sheet offscreen.
+      // Republish it without blurring it so the old geometry and drawings
+      // cannot outlive the committed document in the retained editing surface.
+      const focused = [...mounts].find(
+        ([index, mount]) =>
+          !visible.has(index) && mount.root.contains(host.ownerDocument.activeElement),
+      )?.[0]
+      const adjacent = neighboringPages(current, visible)
+      const candidates = [
+        ...new Set(focused === undefined ? adjacent : [focused, ...adjacent]),
+      ].filter((index) => {
         const mount = mounts.get(index)
         return (
+          index < current.pages.length &&
           mount?.publication !== publication &&
           !mount?.surface.view?.composing &&
-          !mount?.root.contains(host.ownerDocument.activeElement) &&
           !failedPreparation.get(current)?.has(index)
         )
       })
