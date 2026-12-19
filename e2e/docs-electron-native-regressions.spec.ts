@@ -4,16 +4,22 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { randomFillSync } from 'node:crypto'
 import JSZip from 'jszip'
+import { PNG } from 'pngjs'
 import type { Editor } from '@tiptap/core'
-import { buildDocx, TINY_PNG_BASE64 } from '../packages/docx-engine/tests/helpers/build-docx'
+import {
+  buildDocx,
+  IMAGE_PARAGRAPH_XML,
+  TINY_PNG_BASE64,
+} from '../packages/docx-engine/tests/helpers/build-docx'
 import { closeAndSaveVideo, freeMcpPort, launchShell, waitForPageWithUrl } from './helpers'
 
 type NativeWindow = Window & {
   __aidocs: { editor: Editor; save(): Promise<unknown>; openPath(path: string): Promise<unknown> }
 }
 
-async function launchNative(name: string) {
+async function launchNative(name: string, original?: Buffer) {
   const root = join(tmpdir(), 'foraoffice-host-tests', 'electron-parity')
   await mkdir(root, { recursive: true })
   const directory = await mkdtemp(join(root, `${name}-`))
@@ -22,14 +28,15 @@ async function launchNative(name: string) {
   const document = join(directory, `${name}.docx`)
   await writeFile(
     document,
-    await buildDocx({
-      bodyXml:
-        '<w:p><w:r><w:t>Condition report</w:t></w:r></w:p>' +
-        '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="3000"/></w:tblGrid>' +
-        '<w:tr><w:tc><w:p><w:r><w:t>Bridge has old cracks; inspect further.</w:t></w:r></w:p></w:tc>' +
-        '<w:tc><w:p><w:r><w:t>Keep adjacent cell.</w:t></w:r></w:p></w:tc></w:tr></w:tbl>' +
-        '<w:p><w:r><w:t>Keep closing paragraph.</w:t></w:r></w:p>',
-    }),
+    original ??
+      (await buildDocx({
+        bodyXml:
+          '<w:p><w:r><w:t>Condition report</w:t></w:r></w:p>' +
+          '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="3000"/></w:tblGrid>' +
+          '<w:tr><w:tc><w:p><w:r><w:t>Bridge has old cracks; inspect further.</w:t></w:r></w:p></w:tc>' +
+          '<w:tc><w:p><w:r><w:t>Keep adjacent cell.</w:t></w:r></w:p></w:tc></w:tr></w:tbl>' +
+          '<w:p><w:r><w:t>Keep closing paragraph.</w:t></w:r></w:p>',
+      })),
   )
   const port = await freeMcpPort()
   console.log(`[native ${name}] launching isolated shell`)
@@ -217,6 +224,55 @@ test('native Electron MCP preserves table revision modes and bound cell selectio
     expect(blocks.text).not.toContain('old cracks')
     expect(blocks.text).not.toContain('fine cracks')
     await page.screenshot({ path: test.info().outputPath('native-pending-table-revisions.png') })
+  } finally {
+    await native.close()
+  }
+})
+
+test('native lazy media prepares a screen raster and saves the original archive picture', async () => {
+  test.setTimeout(150_000)
+  const png = new PNG({ width: 1600, height: 1200 })
+  randomFillSync(png.data)
+  const authored = PNG.sync.write(png)
+  const zip = await JSZip.loadAsync(
+    await buildDocx({
+      withImage: true,
+      bodyXml:
+        '<w:p><w:r><w:t>Condition report</w:t></w:r></w:p>' +
+        IMAGE_PARAGRAPH_XML.replace('<w:p>', '<w:p><w:pPr><w:pageBreakBefore/></w:pPr>'),
+    }),
+  )
+  zip.file('word/media/image1.png', authored)
+  const native = await launchNative(
+    'lazy-screen-raster',
+    await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }),
+  )
+  const { editorPage: page } = native
+  try {
+    const picture = page.locator(
+      '[data-model-viewport] [data-doc-page="2"] img.doc-inline-img, [data-model-viewport] [data-doc-page="2"] img.doc-protected-img',
+    )
+    await expect
+      .poll(() =>
+        picture.evaluate((image: HTMLImageElement) => ({
+          original: image.src.startsWith('genoffice-docx-media:'),
+          raster:
+            image.complete &&
+            image.currentSrc.startsWith('blob:') &&
+            image.naturalWidth > 1 &&
+            image.naturalWidth < 1600,
+        })),
+      )
+      .toEqual({ original: true, raster: true })
+    await picture.scrollIntoViewIfNeeded()
+    await expect(picture).toBeInViewport()
+    await page.locator('[data-model-viewport] [data-doc-page="1"] .ProseMirror p').first().click()
+    await page.keyboard.press('End')
+    await page.keyboard.type(' edited')
+    await page.evaluate(() => (window as unknown as NativeWindow).__aidocs.save())
+    const saved = await JSZip.loadAsync(await readFile(native.document))
+    expect(await saved.file('word/media/image1.png')!.async('nodebuffer')).toEqual(authored)
+    expect(await saved.file('word/document.xml')!.async('string')).toContain('edited')
   } finally {
     await native.close()
   }

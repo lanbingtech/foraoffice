@@ -5,6 +5,7 @@ import { dropPoint } from '@tiptap/pm/transform'
 import { readHostedTextBoundary, type DocumentBoundaryMove } from './document-keyboard-boundary'
 import type { WireLayout } from '../model-layout-protocol'
 import type { EditorView } from '@tiptap/pm/view'
+import type { Node as PmNode } from '@tiptap/pm/model'
 import { isPhasedContentPending } from '../phased-content'
 import { pageMargins } from '../page-margins'
 import { effectiveBottomPx, effectiveTopPx } from '../pagination-sections'
@@ -59,6 +60,7 @@ import { paintPaperLineNumbers } from './line-numbers'
 import { publishModelPageStories } from './model-viewport-stories'
 import type { DocsImagePageRect } from '../../shared/document-query'
 import { registerModelImageReader, renderedImageBounds } from '../runtime/image-page-layout'
+import { ScreenPictures } from './screen-pictures'
 import {
   modelViewportPages,
   modelViewportLineNumbers,
@@ -130,6 +132,7 @@ type Publication = {
   sectionCounts: number[]
   settings: ModelPageSettings
 }
+type PageBody = Awaited<ReturnType<Publication['readPage']>>
 
 /** A paper-settings change invalidates a publication even when the model is identical. */
 export function completedOutputLayout<T extends { document: EditorState['doc'] }>(
@@ -148,6 +151,7 @@ type PageMount = {
   paper: HTMLElement
   body: HTMLElement
   stories: HTMLElement
+  releaseStories?: () => void
   surface: ViewportSurface
   publication: number
   shown?: {
@@ -185,27 +189,11 @@ function clipPage(
   layer.style.clipPath = `inset(${clip.top - page.top}px ${page.left + page.width - clip.left - clip.width}px ${page.top + page.height - clip.top - clip.height}px ${clip.left - page.left}px)`
 }
 function removePage(mount: PageMount) {
+  mount.releaseStories?.()
   mount.repeat?.surface?.destroy()
   mount.repeat?.copy?.replica.destroy()
   mount.surface.destroy()
   mount.root.remove()
-}
-
-/** Start large bitmap decodes while an already painted neighbor is offscreen. */
-function decodePreparedPageImages(mount: PageMount, signal: AbortSignal) {
-  let pending = Promise.resolve()
-  for (const image of mount.body.querySelectorAll<HTMLImageElement>('img[src], img[srcset]')) {
-    const decode = () => {
-      // Three million pixels require about 12 MB when decoded to RGBA.
-      if (image.naturalWidth * image.naturalHeight < 3_000_000) return
-      pending = pending.then(async () => {
-        if (signal.aborted || !mount.root.inert || !image.isConnected) return
-        await image.decode().catch(() => {})
-      })
-    }
-    if (image.complete) decode()
-    else image.addEventListener('load', decode, { once: true })
-  }
 }
 
 export interface ModelViewportOptions {
@@ -396,6 +384,11 @@ export function startModelViewport(
   canvas.style.cssText = 'position:relative;margin-inline:auto'
   host.append(canvas)
   const canvasScale = () => displayedCanvasScale(canvas.closest<HTMLElement>('.doc-zoom'))
+  const screenPictures = new ScreenPictures()
+  let lastScrollTop = scroller.scrollTop
+  let lastScrollTime = win.performance.now()
+  let scrollSpeed = 0
+  let scrollDirection = 1
   let paintAnnotations: PaintAnnotations | undefined
   const marginDrafts: MarginDrafts = { replies: new Map(), edits: new Map() }
   let revision = -1
@@ -443,8 +436,17 @@ export function startModelViewport(
   let initialPresented = false
   let pending = false
   let visiblePages: number[] | undefined
+  let scrollDemand: { layout: Publication; from: number; to: number } | undefined
   let scheduled = 0
-  let idlePreparation: number | undefined
+  let adjacentPreparation: number | undefined
+  let readAhead:
+    | {
+        layout: Publication
+        index: number
+        promise: Promise<PageBody>
+        body?: PageBody
+      }
+    | undefined
   const failedPreparation = new WeakMap<Publication, Set<number>>()
   let result: Publication | undefined
   // Retain the visible packets from the last accepted grid so an exact history
@@ -805,6 +807,7 @@ export function startModelViewport(
         requestRange: () => {},
         editable: () => false,
         nodeViews,
+        screenPictures,
         attributes: bodyAttributes,
       })
       return { root, paper, body, stories, surface, publication: -1 }
@@ -860,6 +863,7 @@ export function startModelViewport(
         return 'handled'
       },
       nodeViews,
+      screenPictures,
       decorations: projectEditorDecorations,
       attributes: bodyAttributes,
       clipboard: {
@@ -893,7 +897,7 @@ export function startModelViewport(
     const rect = canvas.getBoundingClientRect()
     const scale = canvasScale()
     const visible = new Set<number>()
-    if (scale <= 0) return { scale, visible }
+    if (scale <= 0) return { scale, visible, top: 0, bottom: 0 }
     const pane = scroller.getBoundingClientRect()
     const top = (pane.top - rect.top) / scale
     const bottom = (pane.bottom - rect.top) / scale
@@ -902,17 +906,117 @@ export function startModelViewport(
     })
     if (visible.size === 0 && current.pages.length)
       visible.add(top < 0 ? 0 : current.pages.length - 1)
-    return { scale, visible }
+    return { scale, visible, top, bottom }
   }
 
-  /** Retain the preceding paper and prepare the following two in idle time.
-   * They share the normal page surface and are retired with the publication. */
+  /** Fixed paper geometry determines the next viewport boundary. Between these
+   * boundaries scroll events need neither a DOM measurement nor a new paint. */
+  function rememberScrollWindow(current: Publication, window: ReturnType<typeof viewportWindow>) {
+    if (!window.visible.size || window.scale <= 0) {
+      scrollDemand = undefined
+      return
+    }
+    const first = Math.min(...window.visible)
+    const last = Math.max(...window.visible)
+    const preceding = current.pages[first - 1]
+    const following = current.pages[last + 1]
+    const height = window.bottom - window.top
+    const lower = Math.max(
+      preceding ? preceding.top + preceding.height + 24 : -Infinity,
+      current.pages[last].top - 24 - height,
+    )
+    const upper = Math.min(
+      current.pages[first].top + current.pages[first].height + 24,
+      following ? following.top - 24 - height : Infinity,
+    )
+    const offset = scroller.scrollTop - window.top * window.scale
+    scrollDemand = {
+      layout: current,
+      from: offset + lower * window.scale,
+      to: offset + upper * window.scale,
+    }
+  }
+
+  /** Keep the preparation window biased toward the direction of travel. */
   function neighboringPages(current: Publication, visible: ReadonlySet<number>) {
     const first = Math.min(...visible)
     const last = Math.max(...visible)
-    return [last + 1, last + 2, first - 1].filter(
-      (index) => index >= 0 && index < current.pages.length,
-    )
+    const adjacent =
+      scrollDirection > 0 ? [last + 1, last + 2, first - 1] : [first - 1, first - 2, last + 1]
+    return adjacent.filter((index) => index >= 0 && index < current.pages.length)
+  }
+
+  const paperPictures = new WeakMap<Publication, Map<number, PmNode[]>>()
+  const blockPictures = new WeakMap<PmNode, PmNode[]>()
+  function picturesIn(node: PmNode) {
+    let pictures = blockPictures.get(node)
+    if (!pictures) {
+      pictures = []
+      const collect = (child: PmNode) => {
+        if (child.type.name === 'docInlineImage' || child.type.name === 'docProtected')
+          pictures!.push(child)
+      }
+      collect(node)
+      node.descendants(collect)
+      blockPictures.set(node, pictures)
+    }
+    return pictures
+  }
+  function preparePictures(current: Publication, visible: ReadonlySet<number>, scale: number) {
+    screenPictures.setScale(scale * win.devicePixelRatio)
+    let cache = paperPictures.get(current)
+    if (!cache) paperPictures.set(current, (cache = new Map()))
+    const pictures = new Set<PmNode>()
+    const { layout } = current
+    const candidates = new Set([...visible, ...neighboringPages(current, visible)])
+    const edge = scrollDirection > 0 ? Math.max(...visible) : Math.min(...visible)
+    // The media preparation window covers the projected next half second,
+    // without increasing the number of live editing surfaces.
+    for (let distance = 1; distance <= 8; distance++) {
+      const index = edge + scrollDirection * distance
+      const page = current.pages[index]
+      if (!page || Math.abs(page.top - current.pages[edge].top) * scale > scrollSpeed * 500) break
+      candidates.add(index)
+    }
+    for (const index of candidates) {
+      let nodes = cache.get(index)
+      if (!nodes) {
+        nodes = []
+        const cut = layout.cuts[current.pages[index].cutIndex]
+        const next = layout.cuts[current.pages[index].cutIndex + 1]?.lead
+        if (!cut.blank && cut.lead.kind !== 'tail') {
+          const end =
+            !next || next.kind === 'tail'
+              ? layout.blocks.length
+              : next.block + (next.kind === 'block' ? 0 : 1)
+          for (let block = cut.lead.block; block < end; block++) {
+            const position = layout.blocks[block]?.sourcePos
+            if (position === undefined) continue
+            const node = layout.document.nodeAt(position)
+            if (!node) continue
+            const lead =
+              block === cut.lead.block && cut.lead.kind !== 'block' ? cut.lead : undefined
+            const tail = next?.block === block && next.kind !== 'block' ? next : undefined
+            if (!lead && !tail) nodes.push(...picturesIn(node))
+            else if (
+              node.type.name === 'docTable' &&
+              (!lead || lead.row !== undefined) &&
+              (!tail || tail.row !== undefined)
+            ) {
+              const from = lead?.row ?? 0
+              const to =
+                tail?.row === undefined
+                  ? node.childCount
+                  : Math.min(node.childCount, tail.row + (tail.kind === 'cell' ? 1 : 0))
+              for (let row = from; row < to; row++) nodes.push(...picturesIn(node.child(row)))
+            }
+          }
+        }
+        cache.set(index, nodes)
+      }
+      for (const node of nodes) pictures.add(node)
+    }
+    screenPictures.prepareWindow(pictures)
   }
 
   function demandCurrentLayout(extent: Publication, doc: EditorState['doc']) {
@@ -1003,6 +1107,7 @@ export function startModelViewport(
             requestRange: () => {},
             editable: () => false,
             nodeViews,
+            screenPictures,
             attributes: { class: 'tiptap doc-page' },
           })
         }
@@ -1031,7 +1136,11 @@ export function startModelViewport(
       current.pages.length,
       current.sectionCounts[page.cutIndex],
     )
-    if (stories) publishModelPageStories(mount.stories, stories)
+    if (stories) {
+      mount.releaseStories?.()
+      mount.releaseStories = screenPictures.bindStories(stories)
+      publishModelPageStories(mount.stories, stories)
+    }
   }
 
   function scrollPageY(y: number, align?: ScrollLogicalPosition) {
@@ -1138,7 +1247,14 @@ export function startModelViewport(
     return overview
   }
 
-  async function paint(preparation?: { layout: Publication; index: number }) {
+  function readDemandPage(current: Publication, index: number) {
+    const ahead = readAhead
+    return ahead?.layout === current && ahead.index === index
+      ? ahead.promise
+      : current.readPage(index)
+  }
+
+  async function paint(preparation?: { layout: Publication; index: number; body?: PageBody }) {
     if (painting || disposed || canvasParked() || !result) return
     painting = true
     let attempted: Publication | undefined
@@ -1187,15 +1303,20 @@ export function startModelViewport(
             mounts.get(active)?.surface.activate()
           }
         }
-        const { scale, visible } = viewportWindow(current)
+        const window = viewportWindow(current)
+        const { scale, visible } = window
         if (scale <= 0) break
-        if (!preparation) visiblePages = [...visible]
+        if (!preparation) {
+          visiblePages = [...visible]
+          rememberScrollWindow(current, window)
+          preparePictures(current, visible, scale)
+        }
         const demand = preparation ? [preparation.index] : visible
         const pagePublication = publication
         // Geometry edits replace the old page bodies and their clips together.
         // Collect the new packets before updating any visible page.
         const pageBodies =
-          current.atomicGrid || geometryPaint
+          !preparation && (current.atomicGrid || geometryPaint)
             ? new Map<number, Awaited<ReturnType<Publication['readPage']>>>()
             : undefined
         if (pageBodies) {
@@ -1204,14 +1325,14 @@ export function startModelViewport(
               mounts.get(i)?.publication !== pagePublication &&
               !current.layout.cuts[current.pages[i].cutIndex].blank
             )
-              pageBodies.set(i, await current.readPage(i))
+              pageBodies.set(i, await readDemandPage(current, i))
             if (disposed || canvasParked() || current !== result || current.signal.aborted) break
           }
           if (disposed || canvasParked() || current !== result || current.signal.aborted) continue
         }
         const adjacent = neighboringPages(current, visible)
         const resident = new Set([...visible, ...adjacent])
-        for (const [i, mount] of mounts) {
+        for (const [i, mount] of preparation ? [] : mounts) {
           // Wheel scrolling preserves the caret and pending keyboard input, even
           // when the paragraph is outside the viewport. Only one root owns focus.
           const ownsInput =
@@ -1255,16 +1376,20 @@ export function startModelViewport(
             mount.publication = publication
             continue
           }
-          const body = pageBodies?.get(i) ?? (await current.readPage(i))
+          const body = preparation?.body ?? pageBodies?.get(i) ?? (await readDemandPage(current, i))
+          if (readAhead?.layout === current && readAhead.index === i) readAhead = undefined
           if (
             disposed ||
             canvasParked() ||
             current !== result ||
             pagePublication !== publication ||
-            current.signal.aborted ||
-            (preparation && pending)
+            current.signal.aborted
           )
             break
+          if (preparation && pending) {
+            const latest = viewportWindow(current).visible
+            if (!latest.has(i) && !neighboringPages(current, latest).includes(i)) break
+          }
           if ('unavailable' in body) {
             if (preparation) {
               let failed = failedPreparation.get(current)
@@ -1301,7 +1426,6 @@ export function startModelViewport(
           if (i === 0) performance.mark('open-v2:page:content')
           paintStories(mount, current, page)
           mount.publication = publication
-          if (preparation) decodePreparedPageImages(mount, current.signal)
         }
         if (
           geometryPaint &&
@@ -1423,28 +1547,87 @@ export function startModelViewport(
       current.partial ||
       current.signal.aborted ||
       navigation ||
+      geometryPaint ||
       foregroundOutputs ||
-      idlePreparation !== undefined ||
-      disposed ||
-      !win.requestIdleCallback
+      adjacentPreparation !== undefined ||
+      disposed
     )
       return
+    if (
+      readAhead &&
+      (readAhead.layout !== current || mounts.get(readAhead.index)?.publication === publication)
+    )
+      readAhead = undefined
+    if (readAhead && !readAhead.body) return
     const remaining = () => {
       const { visible } = viewportWindow(current)
       if (!visible.size) return
-      return neighboringPages(current, visible).find(
-        (index) =>
-          mounts.get(index)?.publication !== publication &&
-          !failedPreparation.get(current)?.has(index),
-      )
+      const candidates = neighboringPages(current, visible).filter((index) => {
+        const mount = mounts.get(index)
+        return (
+          mount?.publication !== publication &&
+          !mount?.surface.view?.composing &&
+          !mount?.root.contains(host.ownerDocument.activeElement) &&
+          !failedPreparation.get(current)?.has(index)
+        )
+      })
+      if (readAhead?.body && candidates.includes(readAhead.index)) return readAhead.index
+      if (readAhead?.body && visible.has(readAhead.index)) {
+        schedule()
+        return
+      }
+      readAhead = undefined
+      return candidates[0]
     }
     if (remaining() === undefined) return
-    idlePreparation = win.requestIdleCallback(() => {
-      idlePreparation = undefined
-      if (disposed || current !== result || current.signal.aborted || pending || painting) return
+    // Materialize one neighboring paper per task. Continuous scrolling within
+    // an already published window must not starve resource preparation.
+    adjacentPreparation = win.setTimeout(() => {
+      adjacentPreparation = undefined
+      if (
+        disposed ||
+        canvasParked() ||
+        navigation ||
+        geometryPaint ||
+        foregroundOutputs ||
+        current !== result ||
+        current.signal.aborted ||
+        pending ||
+        painting
+      )
+        return
       const index = remaining()
-      if (index !== undefined) void paint({ layout: current, index })
-    })
+      if (index === undefined) return
+      const body = readAhead?.body
+      if (body || current.layout.cuts[current.pages[index].cutIndex].blank) {
+        void paint({ layout: current, index, body })
+        return
+      }
+      // Reading the next packet may involve a separate layout renderer. It
+      // must never own the visible paint lock while the user moves elsewhere.
+      const ahead: NonNullable<typeof readAhead> = {
+        layout: current,
+        index,
+        promise: current.readPage(index),
+      }
+      readAhead = ahead
+      void ahead.promise.then(
+        (body) => {
+          if (readAhead !== ahead || disposed || current !== result || current.signal.aborted)
+            return
+          ahead.body = body
+          if (!painting && !pending) prepareAdjacentPage()
+        },
+        () => {
+          if (readAhead !== ahead) return
+          readAhead = undefined
+          let failed = failedPreparation.get(current)
+          if (!failed) failedPreparation.set(current, (failed = new Set()))
+          failed.add(index)
+          if (!painting && !pending) prepareAdjacentPage()
+        },
+      )
+    }, 0)
   }
 
   function schedule() {
@@ -1990,12 +2173,32 @@ export function startModelViewport(
   function onScroll() {
     const doc = owner.read().state.doc
     const top = scroller.scrollTop
+    const previousDirection = scrollDirection
+    const now = win.performance.now()
+    if (top !== lastScrollTop) {
+      scrollDirection = top > lastScrollTop ? 1 : -1
+      scrollSpeed = Math.abs(top - lastScrollTop) / Math.max(1, now - lastScrollTime)
+    }
+    lastScrollTop = top
+    lastScrollTime = now
     if (result && !result.partial) {
       if (result.layout.document !== doc && atScrollEnd()) endDemand = { doc, top }
       else if (endDemand?.doc !== doc || Math.abs(top - endDemand.top) > 2) endDemand = undefined
     }
     if (result && (result.signal.aborted || result.layout.document !== doc))
       demandCurrentLayout(result, doc)
+    // Chromium scrolls the already mounted paper on the compositor. Only a
+    // change in the visible window (or preparation direction) needs DOM work.
+    if (
+      result &&
+      !result.signal.aborted &&
+      result.layout.document === doc &&
+      scrollDemand?.layout === result &&
+      scrollDirection === previousDirection &&
+      top > scrollDemand.from &&
+      top < scrollDemand.to
+    )
+      return
     schedule()
   }
   scroller.addEventListener('scroll', onScroll, { passive: true })
@@ -2191,10 +2394,11 @@ export function startModelViewport(
       resize.disconnect()
       scroller.removeEventListener('scroll', onScroll)
       win.cancelAnimationFrame(scheduled)
-      if (idlePreparation !== undefined) win.cancelIdleCallback(idlePreparation)
+      if (adjacentPreparation !== undefined) win.clearTimeout(adjacentPreparation)
       win.clearTimeout(editTimer)
       for (const mount of mounts.values()) removePage(mount)
       mounts.clear()
+      screenPictures.destroy()
       remote?.destroy()
       measure?.root.remove()
       foreground?.root.remove()

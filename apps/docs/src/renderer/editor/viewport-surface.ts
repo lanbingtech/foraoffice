@@ -65,6 +65,7 @@ import {
 import type { LayoutBox } from './viewport-fragments'
 import type { ViewportContent } from './viewport-layout'
 import { measuredTableGrid } from './table-sizing'
+import type { ScreenPictures } from './screen-pictures'
 
 export interface ViewportPacket {
   revision: number
@@ -114,6 +115,7 @@ export interface ViewportSurfaceOptions {
   > & { beforePaste?: NonNullable<EditorProps['handleDOMEvents']>['paste'] }
   selectionBand?(): SelectionBand | null
   nodeViews?: EditorProps['nodeViews']
+  screenPictures?: ScreenPictures
   tableHandles?: {
     container: HTMLElement
     startMove(position: number, start: TableMoveStart): (() => void) | undefined
@@ -470,6 +472,7 @@ export function createViewportSurface(
 
   const { nodes } = options.readSource().state.schema
   const resizePlugins = [
+    ...(options.screenPictures ? [options.screenPictures.plugin()] : []),
     ...(Object.values(nodes).some((type) => type.spec.tableRole === 'table')
       ? [
           tableBorderHover(),

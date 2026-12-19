@@ -143,7 +143,7 @@ async function withHostedDocument(
   }
 }
 
-test('an adjacent page starts decoding its large picture before it enters view', async () => {
+test('an adjacent page prepares a screen raster without idle time and saves the authored picture', async () => {
   const original = await JSZip.loadAsync(
     await buildDocx({
       withImage: true,
@@ -154,34 +154,47 @@ test('an adjacent page starts decoding its large picture before it enters view',
   )
   const png = new PNG({ width: 2000, height: 1600 })
   png.data.fill(255)
-  original.file('word/media/image1.png', PNG.sync.write(png))
+  const authoredPicture = PNG.sync.write(png)
+  original.file('word/media/image1.png', authoredPicture)
 
   await withHostedDocument(
     await original.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }),
     async (page) => {
-      await expect(page.locator('html')).toHaveAttribute('data-adjacent-picture-decode', '2')
       const second = page.locator('[data-model-viewport] [data-doc-page="2"]')
       const picture = second.locator('img.doc-inline-img, img.doc-protected-img')
       await expect(second).toHaveAttribute('inert')
+      await expect
+        .poll(() =>
+          picture.evaluate((image: HTMLImageElement) => {
+            return (
+              image.complete &&
+              image.currentSrc.startsWith('blob:') &&
+              image.naturalWidth > 1 &&
+              image.naturalWidth < 2000
+            )
+          }),
+        )
+        .toBe(true)
       await picture.scrollIntoViewIfNeeded()
       await expect(picture).toBeInViewport()
-      await expect(picture).toHaveJSProperty('naturalWidth', 2000)
+      const first = page.locator('[data-model-viewport] [data-doc-page="1"] .ProseMirror p').first()
+      await first.click()
+      await page.keyboard.press('End')
+      await page.keyboard.type(' edited')
+      const saved = await page.evaluate(async () => {
+        const { editor, fixture } = window as unknown as FixtureWindow
+        return { ok: await editor.documents.save(), bytes: fixture.saved }
+      })
+      expect(saved.ok).toBe(true)
+      const zip = await JSZip.loadAsync(Uint8Array.from(saved.bytes))
+      expect(await zip.file('word/media/image1.png')!.async('nodebuffer')).toEqual(authoredPicture)
+      expect(await zip.file('word/document.xml')!.async('string')).toContain('edited')
     },
     false,
     {
       beforeNavigate: (page) =>
         page.addInitScript(() => {
-          const decode = HTMLImageElement.prototype.decode
-          HTMLImageElement.prototype.decode = function () {
-            const adjacent = this.closest<HTMLElement>(
-              '[data-model-viewport] [data-doc-page][inert]',
-            )
-            if (adjacent && this.naturalWidth === 2000) {
-              document.documentElement.dataset.adjacentPictureDecode = adjacent.dataset.docPage
-              return Promise.reject(new DOMException('Decode unavailable', 'EncodingError'))
-            }
-            return decode.call(this)
-          }
+          window.requestIdleCallback = () => 1
         }),
     },
   )
