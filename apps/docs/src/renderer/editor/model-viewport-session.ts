@@ -191,6 +191,23 @@ function removePage(mount: PageMount) {
   mount.root.remove()
 }
 
+/** Start large bitmap decodes while an already painted neighbor is offscreen. */
+function decodePreparedPageImages(mount: PageMount, signal: AbortSignal) {
+  let pending = Promise.resolve()
+  for (const image of mount.body.querySelectorAll<HTMLImageElement>('img[src], img[srcset]')) {
+    const decode = () => {
+      // Three million pixels require about 12 MB when decoded to RGBA.
+      if (image.naturalWidth * image.naturalHeight < 3_000_000) return
+      pending = pending.then(async () => {
+        if (signal.aborted || !mount.root.inert || !image.isConnected) return
+        await image.decode().catch(() => {})
+      })
+    }
+    if (image.complete) decode()
+    else image.addEventListener('load', decode, { once: true })
+  }
+}
+
 export interface ModelViewportOptions {
   owner: AuthoredDocument
   host: HTMLElement
@@ -1284,6 +1301,7 @@ export function startModelViewport(
           if (i === 0) performance.mark('open-v2:page:content')
           paintStories(mount, current, page)
           mount.publication = publication
+          if (preparation) decodePreparedPageImages(mount, current.signal)
         }
         if (
           geometryPaint &&

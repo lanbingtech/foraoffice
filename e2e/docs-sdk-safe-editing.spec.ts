@@ -9,6 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import JSZip from 'jszip'
 import { XMLParser } from 'fast-xml-parser'
+import { PNG } from 'pngjs'
 import { buildShapeParagraphXml } from '../packages/docx-engine/src/generate'
 import { GROUPED_DRAWING } from '../packages/docx-engine/tests/helpers/grouped-drawing'
 import type { DocsEditorHandle } from '../apps/docs/src/renderer/embedded'
@@ -141,6 +142,50 @@ async function withHostedDocument(
     await new Promise<void>((done) => server.close(() => done()))
   }
 }
+
+test('an adjacent page starts decoding its large picture before it enters view', async () => {
+  const original = await JSZip.loadAsync(
+    await buildDocx({
+      withImage: true,
+      bodyXml:
+        '<w:p><w:r><w:t>First paper</w:t></w:r></w:p>' +
+        IMAGE_PARAGRAPH_XML.replace('<w:p>', '<w:p><w:pPr><w:pageBreakBefore/></w:pPr>'),
+    }),
+  )
+  const png = new PNG({ width: 2000, height: 1600 })
+  png.data.fill(255)
+  original.file('word/media/image1.png', PNG.sync.write(png))
+
+  await withHostedDocument(
+    await original.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }),
+    async (page) => {
+      await expect(page.locator('html')).toHaveAttribute('data-adjacent-picture-decode', '2')
+      const second = page.locator('[data-model-viewport] [data-doc-page="2"]')
+      const picture = second.locator('img.doc-inline-img, img.doc-protected-img')
+      await expect(second).toHaveAttribute('inert')
+      await picture.scrollIntoViewIfNeeded()
+      await expect(picture).toBeInViewport()
+      await expect(picture).toHaveJSProperty('naturalWidth', 2000)
+    },
+    false,
+    {
+      beforeNavigate: (page) =>
+        page.addInitScript(() => {
+          const decode = HTMLImageElement.prototype.decode
+          HTMLImageElement.prototype.decode = function () {
+            const adjacent = this.closest<HTMLElement>(
+              '[data-model-viewport] [data-doc-page][inert]',
+            )
+            if (adjacent && this.naturalWidth === 2000) {
+              document.documentElement.dataset.adjacentPictureDecode = adjacent.dataset.docPage
+              return Promise.reject(new DOMException('Decode unavailable', 'EncodingError'))
+            }
+            return decode.call(this)
+          }
+        }),
+    },
+  )
+})
 
 test('the bounded first page accepts editing before a paper-only header font loads', async () => {
   const font = await readFile(
