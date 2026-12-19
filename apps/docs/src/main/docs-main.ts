@@ -1774,7 +1774,7 @@ function printPaper(contents: WebContents, w: number, h: number, scale?: number)
 
 export function registerDocsIpc(): void {
   registerZoteroIpc()
-  void app.whenReady().then(registerLazyMediaProtocol)
+  void app.whenReady().then(() => registerLazyMediaProtocol(runtime.rendererUrl))
   // Node fetch (undici) direct connections get reset under VPN/tun setups; retry over Chromium's stack
   setRescueFetch((url, init) => net.fetch(url, init))
   setAiUserAgent(`ForaOffice/${app.getVersion()}`)

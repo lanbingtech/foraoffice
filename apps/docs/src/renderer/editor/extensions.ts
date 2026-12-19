@@ -55,6 +55,7 @@ import { containsNode, localEditBlocks, touchedNeedsRecompute } from './local-ed
 import { BalloonMarkersExtension } from './balloon-markers'
 import { CommentEndpointsExtension } from './comment-endpoints'
 import { installProseMirrorPerf } from './prosemirror-perf'
+import { screenPicturesKey } from './screen-pictures'
 import type { EditorView } from '@tiptap/pm/view'
 import {
   CellSelection,
@@ -928,12 +929,18 @@ export const DocInlineImage = Node.create({
     return visual() as never
   },
   addNodeView() {
-    return ({ node }) => {
+    return ({ node, view }) => {
       const render = (n: PmNode) =>
         DOMSerializer.renderSpec(document, n.type.spec.toDOM!(n)).dom as HTMLElement
+      const pictures = screenPicturesKey.getState(view.state)
       // rules and floating pictures keep their plain rendering (no handles)
-      if (node.attrs.rule || node.attrs.wrap) return { dom: render(node), update: () => false }
+      if (node.attrs.rule || node.attrs.wrap) {
+        const dom = render(node)
+        const release = pictures?.bind(node, dom)
+        return { dom, update: () => false, destroy: release }
+      }
       let picture = render(node)
+      let release = pictures?.bind(node, picture)
       const dom = document.createElement('span')
       dom.className = INLINE_PIC_CLASS
       dom.toggleAttribute('data-body-picture', node.attrs.bodyPicture === true)
@@ -957,9 +964,12 @@ export const DocInlineImage = Node.create({
             if (picture.getAttribute('src') !== fresh.getAttribute('src'))
               picture.setAttribute('src', fresh.getAttribute('src') ?? '')
           }
+          release?.()
+          release = pictures?.bind(n, picture)
           return true
         },
         ignoreMutation: () => true,
+        destroy: () => release?.(),
       }
     }
   },
@@ -4204,6 +4214,7 @@ export const DocProtected = Node.create({
     return ({ node, editor, getPos, view }) => {
       let currentNode = node
       const dom = buildProtectedDom(currentNode)
+      const releasePicture = screenPicturesKey.getState(view.state)?.bind(node, dom)
       const getNode = () => currentNode
       const pos = getPos as () => number | undefined
       const textboxes = mountTextboxEditors(dom, getNode, pos, view, editor)
@@ -4213,6 +4224,7 @@ export const DocProtected = Node.create({
       const chart = wireChartEditing(dom, getNode, pos, view)
       drawChartSvg(dom, currentNode.attrs.chartDisplay as ChartDisplay | null)
       const cleanups = [
+        releasePicture,
         wireProtectedInteractionMode(
           dom,
           pos,
