@@ -9,6 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import JSZip from 'jszip'
 import { XMLParser } from 'fast-xml-parser'
+import { PNG } from 'pngjs'
 import { buildShapeParagraphXml } from '../packages/docx-engine/src/generate'
 import { GROUPED_DRAWING } from '../packages/docx-engine/tests/helpers/grouped-drawing'
 import type { DocsEditorHandle } from '../apps/docs/src/renderer/embedded'
@@ -141,6 +142,63 @@ async function withHostedDocument(
     await new Promise<void>((done) => server.close(() => done()))
   }
 }
+
+test('an adjacent page prepares a screen raster without idle time and saves the authored picture', async () => {
+  const original = await JSZip.loadAsync(
+    await buildDocx({
+      withImage: true,
+      bodyXml:
+        '<w:p><w:r><w:t>First paper</w:t></w:r></w:p>' +
+        IMAGE_PARAGRAPH_XML.replace('<w:p>', '<w:p><w:pPr><w:pageBreakBefore/></w:pPr>'),
+    }),
+  )
+  const png = new PNG({ width: 2000, height: 1600 })
+  png.data.fill(255)
+  const authoredPicture = PNG.sync.write(png)
+  original.file('word/media/image1.png', authoredPicture)
+
+  await withHostedDocument(
+    await original.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }),
+    async (page) => {
+      const second = page.locator('[data-model-viewport] [data-doc-page="2"]')
+      const picture = second.locator('img.doc-inline-img, img.doc-protected-img')
+      await expect(second).toHaveAttribute('inert')
+      await expect
+        .poll(() =>
+          picture.evaluate((image: HTMLImageElement) => {
+            return (
+              image.complete &&
+              image.currentSrc.startsWith('blob:') &&
+              image.naturalWidth > 1 &&
+              image.naturalWidth < 2000
+            )
+          }),
+        )
+        .toBe(true)
+      await picture.scrollIntoViewIfNeeded()
+      await expect(picture).toBeInViewport()
+      const first = page.locator('[data-model-viewport] [data-doc-page="1"] .ProseMirror p').first()
+      await first.click()
+      await page.keyboard.press('End')
+      await page.keyboard.type(' edited')
+      const saved = await page.evaluate(async () => {
+        const { editor, fixture } = window as unknown as FixtureWindow
+        return { ok: await editor.documents.save(), bytes: fixture.saved }
+      })
+      expect(saved.ok).toBe(true)
+      const zip = await JSZip.loadAsync(Uint8Array.from(saved.bytes))
+      expect(await zip.file('word/media/image1.png')!.async('nodebuffer')).toEqual(authoredPicture)
+      expect(await zip.file('word/document.xml')!.async('string')).toContain('edited')
+    },
+    false,
+    {
+      beforeNavigate: (page) =>
+        page.addInitScript(() => {
+          window.requestIdleCallback = () => 1
+        }),
+    },
+  )
+})
 
 test('the bounded first page accepts editing before a paper-only header font loads', async () => {
   const font = await readFile(
