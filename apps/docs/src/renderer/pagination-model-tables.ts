@@ -306,6 +306,11 @@ export async function remeasureModelRowFillTables(
           continue
         }
       }
+      const nextTask = source.yieldMeasurement?.()
+      if (nextTask) {
+        await nextTask
+        source.signal.throwIfAborted()
+      }
       mounted = true
       const window = source.window.render(first, end)
       await source.prepare(window, source.rowFills)

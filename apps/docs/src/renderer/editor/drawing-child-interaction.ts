@@ -5,7 +5,7 @@ import type { EditorView } from '@tiptap/pm/view'
 import type { TextboxDisplay } from '@genoffice/docx-engine'
 import { selectBoxAt } from './selected-box'
 import { drawingLineSize } from './drawing-line'
-import { createDragGuide } from './drag-guide'
+import { createDragGuide, createDrawingResizePreview } from './drag-guide'
 import { captureDragScroll, trackMouseGesture } from './mouse-gesture'
 import { COMMIT_GEOMETRY, HOLD_GEOMETRY_PAINT } from './geometry-edit'
 import {
@@ -87,16 +87,10 @@ export function drawingChildInteraction(document?: FloatingObjectDragDocument): 
             Math.PI
           const startAngle = angle(event)
           const transform = rotator.style.transform
-          const guide = resize
-            ? createDragGuide(
-                el.ownerDocument,
-                'outline',
-                rect.left,
-                rect.top,
-                rect.width,
-                rect.height,
-              )
-            : null
+          const win = el.ownerDocument.defaultView ?? window
+          const preview = resize
+            ? createDrawingResizePreview(el, el.offsetWidth, el.offsetHeight, zoom)
+            : undefined
           let changed = false
           let patch: Partial<TextboxDisplay> = {}
           const onMove = (e: MouseEvent) => {
@@ -133,7 +127,7 @@ export function drawingChildInteraction(document?: FloatingObjectDragDocument): 
               const size = box.lineStyle
                 ? drawingLineSize({ ...box, ...patch })
                 : { w: patch.widthPx!, h: patch.heightPx! }
-              guide?.show(0, 0, Math.max(8, size.w) * zoom, Math.max(8, size.h) * zoom)
+              preview?.update(size.w, size.h)
             } else {
               patch = {
                 offsetXEmu: (box.offsetXEmu ?? 0) + Math.round(dx * DRAWING_EMU_PER_PX),
@@ -164,10 +158,10 @@ export function drawingChildInteraction(document?: FloatingObjectDragDocument): 
           }
           const cleanup = () => {
             rotator.style.transform = transform
-            guide?.remove()
+            preview?.release()
             cancelActive = null
           }
-          cancelActive = trackMouseGesture(window, { move: onMove, commit: onUp, cancel: cleanup })
+          cancelActive = trackMouseGesture(win, { move: onMove, commit: onUp, cancel: cleanup })
           return true
         },
       },

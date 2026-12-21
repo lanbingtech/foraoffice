@@ -417,19 +417,47 @@ export function startModelViewport(
     | undefined
   const fonts = host.ownerDocument.fonts
   let fontEpoch = 0
-  for (const event of ['loading', 'loadingdone', 'loadingerror'])
-    fonts.addEventListener(
-      event,
-      () => {
-        fontEpoch++
-      },
-      { signal: lifetime.signal },
-    )
+  let availableFonts = new Map<FontFace, string>()
+  const readFontEpoch = () => {
+    const available = new Map<FontFace, string>()
+    fonts.forEach((face) => {
+      if (face.status !== 'loaded') return
+      available.set(
+        face,
+        JSON.stringify([
+          face.family,
+          face.weight,
+          face.style,
+          face.stretch,
+          face.unicodeRange,
+          face.featureSettings,
+          (face as FontFace & { variationSettings?: string }).variationSettings,
+          (face as FontFace & { sizeAdjust?: string }).sizeAdjust,
+          face.display,
+          face.ascentOverride,
+          face.descentOverride,
+          face.lineGapOverride,
+        ]),
+      )
+    })
+    if (
+      available.size !== availableFonts.size ||
+      [...available].some(([face, descriptors]) => availableFonts.get(face) !== descriptors)
+    ) {
+      availableFonts = available
+      fontEpoch++
+    }
+  }
+  readFontEpoch()
+  // A failed or pending request doesn't change the available faces. Records
+  // still require the font set to be settled before they can be read or saved.
+  for (const event of ['loadingdone', 'loadingerror'])
+    fonts.addEventListener(event, readFontEpoch, { signal: lifetime.signal })
   let editFrame = 0
   let foregroundOutputs = 0
   let outputIdle: Promise<void> | undefined
   let finishOutput: (() => void) | undefined
-  let completeLayout: (() => Promise<void>) | undefined
+  let completeLayout: ((urgent?: boolean) => Promise<void>) | undefined
   let publication = 0
   let generation = 0
   let disposed = false
@@ -1051,7 +1079,7 @@ export function startModelViewport(
     const mounted = (index: number) => (mounts.get(index)?.publication ?? -1) >= 0
     if (!explicit && [...viewportWindow(extent).visible].every(mounted)) return
     win.cancelAnimationFrame(editFrame)
-    void completeLayout()
+    void completeLayout(true)
   }
 
   function publishBody(
@@ -1936,7 +1964,27 @@ export function startModelViewport(
     const nextController = new AbortController()
     controller = nextController
     const { signal } = nextController
+    let urgent = !!commit || !result || result.partial || !!navigation || !!endDemand
+    let releaseMeasurement: (() => void) | undefined
+    const yieldMeasurement = () => {
+      if (urgent || signal.aborted || host.ownerDocument.hidden || !win.requestIdleCallback)
+        return undefined
+      return new Promise<void>((resolve) => {
+        const release = () => {
+          win.cancelIdleCallback(id)
+          signal.removeEventListener('abort', release)
+          releaseMeasurement = undefined
+          resolve()
+        }
+        // A busy host can delay idle callbacks. Continue one window at a time
+        // so pagination still converges, even without idle frames.
+        const id = win.requestIdleCallback(release, { timeout: 100 })
+        releaseMeasurement = release
+        signal.addEventListener('abort', release, { once: true })
+      })
+    }
     const calculate = async () => {
+      readFontEpoch()
       const settings = options.settings()
       const base = result
       const stageVisible =
@@ -2115,6 +2163,15 @@ export function startModelViewport(
         return
       }
       const source = options.source(snapshot.state, measure!.host, signal)
+      const prepare = source.prepare
+      source.prepare = Object.assign(
+        async (...args: Parameters<typeof prepare>) => {
+          await prepare(...args)
+          readFontEpoch()
+        },
+        { sectionAt: prepare.sectionAt },
+      )
+      source.yieldMeasurement = yieldMeasurement
       const publishPrefix = async (layout: Layout, prepared?: PreparedModelWindow) => {
         const published = publish(layout, true, { prepared })
         if (published && !initialPresented) await paintFirstPage(published)
@@ -2231,13 +2288,18 @@ export function startModelViewport(
     }
     win.cancelAnimationFrame(editFrame)
     let calculation: Promise<void> | undefined
-    const start = () =>
-      (calculation ??= calculate().catch((error) => {
+    const start = (demand = false) => {
+      if (demand) {
+        urgent = true
+        releaseMeasurement?.()
+      }
+      return (calculation ??= calculate().catch((error) => {
         if (!signal.aborted && !disposed) {
           finishGeometryPaint()
           options.onError(error)
         }
       }))
+    }
     completeLayout = start
     if (remote) void start()
     else if (commit || host.ownerDocument.hidden) {
@@ -2247,7 +2309,7 @@ export function startModelViewport(
     } else if (result) {
       // Coalesce authored revisions within a frame. Measurement itself yields
       // between bounded DOM windows; navigation can start this solve sooner.
-      editFrame = win.requestAnimationFrame(start)
+      editFrame = win.requestAnimationFrame(() => void start())
     } else void start()
   }
   function reconfigure(next: ModelViewportOptions, force = false) {
@@ -2443,7 +2505,7 @@ export function startModelViewport(
         if (disposed || owner.read().state.doc !== doc || !completeLayout) return doc
         current = completeLayout
         win.cancelAnimationFrame(editFrame)
-        await current()
+        await current(true)
       } while (current !== completeLayout)
       const layout = completedOutputLayout(result, doc)
       if (!layout?.cuts.length) return doc

@@ -59,6 +59,8 @@ export interface ModelFlowSource {
   /** Compose page-dependent row heights from retained intrinsic metrics. */
   tableTracks?: boolean
   signal: AbortSignal
+  /** Embedded editing shares a renderer with input and paint. */
+  yieldMeasurement?: () => Promise<void> | undefined
   /** Apply this revision's typography, section width and natural measuring state
    * at 100% scale, and wait for any outstanding layout-affecting resources. */
   prepare: ((window: MountedModelWindow, rowFills?: ModelRowFills) => Promise<void>) & {
@@ -76,7 +78,7 @@ export interface ModelFlowSource {
 
 async function mount(source: ModelFlowSource, first: number, end: number, opening = false) {
   source.signal.throwIfAborted()
-  if (!opening) await yieldModelTask()
+  if (!opening) await (source.yieldMeasurement?.() ?? yieldModelTask())
   source.signal.throwIfAborted()
   const window = source.window.render(
     Math.max(0, first - 1),

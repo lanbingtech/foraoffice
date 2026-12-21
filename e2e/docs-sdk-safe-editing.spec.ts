@@ -3466,7 +3466,11 @@ for (const restart of ['continuous', 'newPage'] as const) {
 
 for (const { kind, grouped, bounded } of [false, true].flatMap((grouped) =>
   (['move', 'resize', 'rotate'] as const).flatMap((kind) =>
-    (grouped ? [false, true] : [false]).map((bounded) => ({ kind, grouped, bounded })),
+    (grouped || kind === 'resize' ? [false, true] : [false]).map((bounded) => ({
+      kind,
+      grouped,
+      bounded,
+    })),
   ),
 )) {
   const surface = bounded ? ' from the bounded editor' : ''
@@ -3499,6 +3503,8 @@ for (const { kind, grouped, bounded } of [false, true].flatMap((grouped) =>
       }
       const start = await bounds()
       const angle = () => turns.evaluate((el) => (el as HTMLElement).style.transform)
+      const shapeWidth = () => visual.evaluate((el) => (el as HTMLElement).style.width)
+      const originalWidth = await shapeWidth()
       const originalAngle = await angle()
       const grip = (await locator.boundingBox())!
       const x = grip.x + (kind === 'move' ? 20 : grip.width / 2)
@@ -3515,7 +3521,8 @@ for (const { kind, grouped, bounded } of [false, true].flatMap((grouped) =>
       if (kind === 'rotate') expect(await angle()).not.toEqual(originalAngle)
       else if (kind === 'resize') {
         await expect(page.locator('.doc-drag-guide')).toBeVisible({ timeout: 2000 })
-        expect(await bounds()).toEqual(start)
+        await expect.poll(bounds).not.toEqual(start)
+        expect(await shapeWidth()).toEqual(originalWidth)
       } else expect(await bounds()).not.toEqual(start)
       await page.keyboard.press('Escape')
       await page.mouse.up()
@@ -3529,6 +3536,18 @@ for (const { kind, grouped, bounded } of [false, true].flatMap((grouped) =>
       else await expect.poll(bounds).not.toEqual(start)
       after = await bounds()
       afterAngle = await angle()
+      if (kind === 'resize') {
+        await expect.poll(shapeWidth).not.toEqual(originalWidth)
+        await expect(visual).not.toHaveCSS('scale', /\d/)
+        const undo = process.platform === 'darwin' ? 'Meta+z' : 'Control+z'
+        await page.keyboard.press(undo)
+        const size = async () => (await bounds()).slice(2)
+        await expect.poll(size).toEqual(start.slice(2))
+        await page.keyboard.press(
+          process.platform === 'darwin' ? 'Meta+Shift+z' : 'Control+Shift+z',
+        )
+        await expect.poll(size).toEqual(after.slice(2))
+      }
       if (kind === 'move') {
         expect(Math.abs(after[0] - start[0] - dx)).toBeLessThanOrEqual(2)
         expect(Math.abs(after[1] - start[1] - 48)).toBeLessThanOrEqual(2)
