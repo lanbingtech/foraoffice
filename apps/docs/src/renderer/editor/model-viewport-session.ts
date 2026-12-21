@@ -1977,6 +1977,9 @@ export function startModelViewport(
     revision = snapshot.revision
     const run = ++generation
     controller?.abort()
+    // An edit can supersede caret navigation before its paint frame runs.
+    // Only navigation for this document should delay its visible publication.
+    if (navigation && navigation.document !== snapshot.state.doc) navigation = undefined
     if (foregroundOutputs !== 0 || canvasParked()) {
       win.cancelAnimationFrame(editFrame)
       controller = undefined

@@ -264,8 +264,16 @@ export function installViewportPointerSelection(
   doc.addEventListener(
     'mousemove',
     (event) => {
-      if (event.buttons !== 1) return cancel()
-      extend(event)
+      // A hover sample does not end an active press. Release, cancellation
+      // or the next press ends the gesture.
+      if (event.buttons & 1) extend(event)
+    },
+    events,
+  )
+  doc.addEventListener(
+    'mousedown',
+    (event) => {
+      if (event.button === 0) cancel()
     },
     events,
   )

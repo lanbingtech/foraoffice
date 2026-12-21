@@ -198,6 +198,8 @@ test('both sheets keep their text highlight when a drag crosses a split paragrap
       const selectedOrigin = await sample(originGlyph)
       expect(selectedOrigin.equals(plainOrigin)).toBe(false)
 
+      // A hover from the window system during the drag is not a release.
+      await surface.dispatchEvent('mousemove', { buttons: 0 })
       await mouseAt(enter)
       await expect(paper(to).locator('[data-paper-local-editor]:focus')).toHaveCount(1)
       expect((await sample(originGlyph)).equals(plainOrigin)).toBe(false)

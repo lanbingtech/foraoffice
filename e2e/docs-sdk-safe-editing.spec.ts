@@ -2947,16 +2947,14 @@ test('dragging either picture on a later page keeps the picture selected and the
             Math.abs((await scroller.evaluate((element) => element.scrollTop)) - scrollTop),
           )
           .toBeLessThanOrEqual(2)
-        await expect
-          .poll(async () => {
-            const landed = await image.boundingBox()
-            return landed
-              ? Math.max(Math.abs(landed.x - start.x - 40), Math.abs(landed.y - start.y - 18))
-              : Infinity
-          })
-          .toBeLessThanOrEqual(4)
-        const landed = (await image.boundingBox())!
-        landing = { x: landed.x, y: landed.y, scrollTop }
+        await expect(async () => {
+          const landed = await image.boundingBox()
+          if (!landed) throw new Error('The dragged picture has no rendered bounds')
+          expect(
+            Math.max(Math.abs(landed.x - start.x - 40), Math.abs(landed.y - start.y - 18)),
+          ).toBeLessThanOrEqual(4)
+          landing = { x: landed.x, y: landed.y, scrollTop }
+        }).toPass({ timeout: 15_000 })
         const data = await page.evaluate(async () => {
           const { editor, fixture } = window as unknown as FixtureWindow
           return (await editor.documents.save()) ? fixture.saved : []

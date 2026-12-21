@@ -90,18 +90,10 @@ test.describe('docs list completion', () => {
 
       // right-click the third item → Set Numbering Value… → start at 5
       const third = items.nth(2)
-      const box = (await third.boundingBox())!
       const menu = editor.locator('.ctx-menu')
-      // the menu opens through a renderer/main handshake; a click landing while
-      // the window is still settling can be swallowed, so retry a couple of times
       const openMenu = async () => {
-        for (let attempt = 0; attempt < 3; attempt++) {
-          await editor.mouse.click(box.x + box.width / 2, box.y + box.height / 2, {
-            button: 'right',
-          })
-          if (await menu.isVisible({ timeout: 3_000 }).catch(() => false)) return
-          await editor.waitForTimeout(500)
-        }
+        // Repagination and indentation can move the item between menu opens.
+        await third.click({ button: 'right' })
         await expect(menu).toBeVisible()
       }
       await openMenu()
