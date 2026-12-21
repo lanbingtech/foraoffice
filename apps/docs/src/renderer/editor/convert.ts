@@ -2418,7 +2418,10 @@ export function runsToInline(runs: Run[], commentEndOffsets?: Record<string, num
       nodes.push({
         type: 'docXeMark',
         ...atomMarks,
-        attrs: { term: run.xeTerm ?? '', tcInstruction: run.tcInstruction ?? null },
+        attrs:
+          run.tcInstruction === undefined
+            ? { term: run.xeTerm ?? '' }
+            : { term: run.xeTerm ?? '', tcInstruction: run.tcInstruction },
       })
     }
   }
