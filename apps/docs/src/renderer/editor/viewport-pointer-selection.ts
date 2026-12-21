@@ -8,6 +8,7 @@ import {
   tableEditingKey,
 } from '@tiptap/pm/tables'
 import type { AuthoredDocument } from './authored-document'
+import { multiSelectKey } from './multi-select'
 import { sourceCompositionKey } from './source-composition'
 import { leadingCellAt, rowBorderAt } from './table-border-hover'
 import type { ViewportSurface } from './viewport-surface'
@@ -32,12 +33,15 @@ function unitAt(pos: ResolvedPos, unit: SelectionUnit): readonly [number, number
 /** Resolve drag endpoints in the owner document, including within a page with
  * absolutely positioned text and across pages of a split table. */
 export function installViewportPointerSelection(
-  canvas: HTMLElement,
+  scroller: HTMLElement,
   owner: Pick<AuthoredDocument, 'read' | 'dispatch'>,
-  surfaceAt: (element: Element) => ViewportSurface | undefined,
+  surfaceAt: (
+    element: Element,
+    point?: { left: number; top: number },
+  ) => ViewportSurface | undefined,
   lifetime: AbortSignal,
 ): ViewportPointerSelection {
-  const doc = canvas.ownerDocument
+  const doc = scroller.ownerDocument
   const events = { capture: true, signal: lifetime }
   let drag:
     | {
@@ -96,10 +100,11 @@ export function installViewportPointerSelection(
       event.metaKey ||
       event.ctrlKey ||
       !(event.target instanceof Element) ||
-      event.target.closest('input,textarea,select,button,img,[draggable="true"]')
+      event.target.closest('input,textarea,select,button,[role="button"],img,[draggable="true"]')
     )
       return false
-    const start = surfaceAt(event.target)
+    const editable = event.target.closest('[contenteditable]')
+    const start = surfaceAt(event.target, coords(event))
     const view = start?.view
     const { state } = owner.read()
     if (
@@ -107,7 +112,7 @@ export function installViewportPointerSelection(
       !view?.editable ||
       view.composing ||
       sourceCompositionKey.getState(state) ||
-      event.target.closest('[contenteditable]') !== view.dom
+      (editable && editable !== view.dom)
     )
       return false
     // A physical border drag belongs to the grid controller, never to the
@@ -121,18 +126,21 @@ export function installViewportPointerSelection(
     )
       return false
     const inCell = !!event.target.closest('td,th')
-    const point = inCell ? start.hitTest(coords(event)) : start.textHit(coords(event), event.target)
-    const text = point && state.doc.resolve(point.pos).parent.inlineContent ? point.pos : undefined
-    const position = text ?? start.nearestText(coords(event))
+    const point = inCell ? start.hitTest(coords(event)) : null
+    const text =
+      point && state.doc.resolve(point.pos).parent.inlineContent
+        ? { pos: point.pos, direct: true }
+        : start.textPosition(coords(event), event.target)
+    if (!text) return false
+    const { pos: position, direct } = text
     if (
-      position === undefined ||
-      (text !== undefined &&
-        event.detail <= 1 &&
-        !event.shiftKey &&
-        !(state.selection instanceof CellSelection) &&
-        state.selection.from <= position &&
-        position < state.selection.to &&
-        selectionUnderPointer(view.dom, event))
+      direct &&
+      event.detail <= 1 &&
+      !event.shiftKey &&
+      !(state.selection instanceof CellSelection) &&
+      state.selection.from <= position &&
+      position < state.selection.to &&
+      selectionUnderPointer(view.dom, event)
     )
       return false
     const cell = point && inCell ? cellAt(state.doc, point) : null
@@ -143,7 +151,7 @@ export function installViewportPointerSelection(
           : cellAround(state.selection.$anchor)
         : cell
     const unit =
-      text === undefined || event.shiftKey
+      !direct || event.shiftKey
         ? 'character'
         : event.detail === 2
           ? 'word'
@@ -182,44 +190,57 @@ export function installViewportPointerSelection(
         state.doc.resolve(drag.anchor),
         state.doc.resolve(drag.head),
       )
-      if (!selection.eq(state.selection))
-        owner.dispatch(state.tr.setSelection(selection).setMeta('pointer', true))
+      const clearAddedRanges = !editable && multiSelectKey.getState(state)?.ranges.length
+      if (clearAddedRanges || !selection.eq(state.selection)) {
+        const tr = state.tr.setSelection(selection).setMeta('pointer', true)
+        if (clearAddedRanges) tr.setMeta(multiSelectKey, { clear: true })
+        owner.dispatch(tr)
+      }
     }
     view.focus()
     return true
   }
+  scroller.addEventListener(
+    'mousedown',
+    (event) => {
+      // A gutter press has no ProseMirror host to forward it to startPress.
+      if (
+        !event.defaultPrevented &&
+        event.target instanceof Element &&
+        !event.target.closest('[contenteditable]')
+      )
+        startPress(event)
+    },
+    { signal: lifetime },
+  )
   const extend = (event: MouseEvent) => {
     if (!drag) return
     const { state } = owner.read()
     if (state.doc !== drag.document || sourceCompositionKey.getState(state)) return cancel()
     if (!drag.moved && drag.x === event.clientX && drag.y === event.clientY) return
     drag.moved = true
-    const el = doc.elementFromPoint(event.clientX, event.clientY)
-    const surface = el && surfaceAt(el)
+    const point = coords(event)
+    const el = doc.elementFromPoint(point.left, point.top)
+    const surface = el && surfaceAt(el, point)
     const view = surface?.view
-    const point =
-      surface &&
-      view?.editable &&
-      !view.composing &&
-      el &&
-      el.closest('[contenteditable]') === view.dom
-        ? drag.anchorCell && el.closest('td,th')
-          ? surface.hitTest(coords(event))
-          : surface.textHit(coords(event), el)
-        : null
     event.preventDefault()
-    if (drag.anchorCell && point) {
-      const cell = el?.closest('td,th') ? cellAt(state.doc, point) : null
+    if (!view?.editable || view.composing || !surface || !el) return
+    const editable = el.closest('[contenteditable]')
+    if (editable && editable !== view.dom) return
+    const cellHit = drag.anchorCell && el.closest('td,th') ? surface.hitTest(point) : null
+    const text = cellHit ? { pos: cellHit.pos, direct: true } : surface.textPosition(point, el)
+    if (drag.anchorCell && text?.direct) {
+      const cell = cellHit ? cellAt(state.doc, cellHit) : null
       if (cell?.pos !== drag.anchorCell.pos || drag.selectingCells) {
         if (cell && inSameTable(drag.anchorCell, cell)) selectCells(state, cell)
         else if (!drag.selectingCells) selectCells(state, drag.anchorCell)
-        if (view && !view.hasFocus()) view.focus()
+        if (!view.hasFocus()) view.focus()
         return
       }
     }
     if (drag.selectingCells) return
-    if (point) {
-      const position = state.doc.resolve(point.pos)
+    if (text) {
+      const position = state.doc.resolve(text.pos)
       if (position.parent.inlineContent) {
         const [from, to] = unitAt(position, drag.unit)
         const [originFrom, originTo] = drag.origin
@@ -238,7 +259,7 @@ export function installViewportPointerSelection(
     )
     if (!selection.eq(state.selection))
       owner.dispatch(state.tr.setSelection(selection).setMeta('pointer', true))
-    if (point && view && !view.hasFocus()) view.focus()
+    if (text && !view.hasFocus()) view.focus()
   }
   doc.addEventListener(
     'mousemove',

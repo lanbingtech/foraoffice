@@ -130,11 +130,10 @@ export interface ViewportSurfaceOptions {
 export interface ViewportSurface {
   activate(): void
   hitTest(point: { left: number; top: number }): { pos: number; inside: number } | null
-  textHit(
+  textPosition(
     point: { left: number; top: number },
     element: Element,
-  ): { pos: number; inside: number } | null
-  nearestText(point: { left: number; top: number }): number | undefined
+  ): { pos: number; direct: boolean } | undefined
   pageEdge(end: boolean): number | undefined
   reconcile(transactions: readonly Transaction[], retainPaint?: boolean): void
   refreshPresentation(): void
@@ -1672,34 +1671,52 @@ export function createViewportSurface(
     const pos = editing.toSource(hit.pos)
     return pos === undefined ? null : { pos, inside: editing.toSource(hit.inside) ?? -1 }
   }
+  const caretTouchesLine = (local: EditorView, position: number, y: number) =>
+    [1, -1].some((side) => {
+      const { top, bottom } = local.coordsAtPos(position, side)
+      return y >= top && y <= bottom
+    })
   const textHit = (point: { left: number; top: number }, element: Element) => {
     const local = view
     const editing = activeMap()
-    if (!local || !editing) return null
+    if (!local || !editing || local.dom === element || !local.dom.contains(element)) return
     const hit = local.posAtCoords(point)
-    if (!hit) return null
+    if (!hit) return
     const position = local.state.doc.resolve(hit.pos)
-    if (!position.parent.isTextblock || !local.nodeDOM(position.before())?.contains(element))
-      return null
+    if (!position.parent.isTextblock || !local.nodeDOM(position.before())?.contains(element)) return
     // Positioning can put a paragraph's box over a gap between visual lines.
     // A browser caret snapped from that gap is not a text hit on this line.
-    const line = local.coordsAtPos(hit.pos)
-    if (point.top < line.top || point.top > line.bottom) {
-      const previous = local.coordsAtPos(hit.pos, -1)
-      if (point.top < previous.top || point.top > previous.bottom) return null
-    }
-    const pos = editing.toSource(hit.pos)
-    return pos === undefined ? null : { pos, inside: editing.toSource(hit.inside) ?? -1 }
+    if (!caretTouchesLine(local, hit.pos, point.top)) return
+    return editing.toSource(hit.pos)
   }
-  // The page body is a set of positioned blocks. In a gap Chromium may map
-  // the root itself to its first child. Compare boxes on the visible paper
-  // before asking ProseMirror for a caret inside the closest text block.
+
+  // Chromium may resolve the page root to the first paragraph. Project
+  // whitespace onto a visible text block and then onto one of its laid-out
+  // lines before accepting a caret from the browser.
   const nearestText = (point: { left: number; top: number }): number | undefined => {
     const editing = activeMap()
     const local = view
     if (!editing || !local) return
     const clip = clipBounds()
-    let nearest: { pos: number; distance: number } | undefined
+    type Bounds = Pick<DOMRectReadOnly, 'left' | 'right' | 'top' | 'bottom'>
+    const rank = ({ left, right, top, bottom }: Bounds) => ({
+      // Spacing after a visual row belongs to that row until the next begins.
+      row: point.top < top ? 2 : point.top > bottom ? 1 : 0,
+      distance: Math.hypot(
+        Math.max(left - point.left, point.left - right, 0),
+        Math.max(top - point.top, point.top - bottom, 0),
+      ),
+    })
+    type Rank = ReturnType<typeof rank>
+    const closer = (a: Rank, b?: Rank) =>
+      !b || a.row < b.row || (a.row === b.row && a.distance < b.distance)
+    const visibleBounds = ({ left, right, top, bottom }: Bounds): Bounds => ({
+      left,
+      right,
+      top: Math.max(top, clip?.top ?? top),
+      bottom: Math.min(bottom, clip?.bottom ?? bottom),
+    })
+    let nearest: ({ element: HTMLElement; pos: number; bounds: Bounds } & Rank) | undefined
     local.state.doc.descendants((node, pos) => {
       if (!node.isTextblock) return
       const element = local.nodeDOM(pos)
@@ -1708,26 +1725,50 @@ export function createViewportSurface(
         window.getComputedStyle(element).visibility === 'hidden'
       )
         return false
-      const rect = element.getBoundingClientRect()
-      const top = Math.max(rect.top, clip?.top ?? rect.top)
-      const bottom = Math.min(rect.bottom, clip?.bottom ?? rect.bottom)
-      if (bottom <= top || rect.width <= 0) return false
-      const left = Math.max(rect.left, Math.min(rect.right, point.left))
-      const y = Math.max(top, Math.min(bottom, point.top))
-      const distance = Math.hypot(left - point.left, y - point.top)
-      if (nearest && nearest.distance <= distance) return false
-      const hit = local.posAtCoords({
-        left: Math.max(rect.left + 0.5, Math.min(rect.right - 0.5, left)),
-        top: Math.max(top + 0.5, Math.min(bottom - 0.5, y)),
-      })
-      const $hit = hit && local.state.doc.resolve(hit.pos)
-      const inside = $hit && $hit.depth > 0 && $hit.before() === pos
-      const boundary = point.top >= (top + bottom) / 2 ? pos + node.nodeSize - 1 : pos + 1
-      const source = editing.toSource(inside ? $hit.pos : boundary)
-      if (source !== undefined) nearest = { pos: source, distance }
+      const bounds = visibleBounds(element.getBoundingClientRect())
+      if (bounds.bottom <= bounds.top || bounds.right <= bounds.left) return false
+      const candidate = rank(bounds)
+      if (closer(candidate, nearest)) nearest = { element, pos, bounds, ...candidate }
       return false
     })
-    return nearest?.pos
+    if (!nearest) return
+    const { element, pos, bounds } = nearest
+    const clamp = (value: number, min: number, max: number) => {
+      const inset = Math.min(0.5, (max - min) / 2)
+      return Math.max(min + inset, Math.min(max - inset, value))
+    }
+    const probe = ({ left, right, top, bottom }: Bounds) => {
+      const y = clamp(point.top, top, bottom)
+      const hit = local.posAtCoords({
+        left: clamp(point.left, left, right),
+        top: y,
+      })
+      const $hit = hit && local.state.doc.resolve(hit.pos)
+      if ($hit?.parent.isTextblock && $hit.before() === pos && caretTouchesLine(local, $hit.pos, y))
+        return editing.toSource($hit.pos)
+    }
+    const direct = probe(bounds)
+    if (direct !== undefined) return direct
+
+    // Block boxes can include paragraph spacing and unpainted lines of a
+    // continued paragraph. Use an actual visible inline rect for those gaps.
+    const range = element.ownerDocument.createRange()
+    range.selectNodeContents(element)
+    let line: ({ bounds: Bounds } & Rank) | undefined
+    for (const rect of range.getClientRects()) {
+      const fragment = visibleBounds(rect)
+      if (fragment.bottom <= fragment.top || fragment.right <= fragment.left) continue
+      const candidate = rank(fragment)
+      if (closer(candidate, line)) line = { bounds: fragment, ...candidate }
+    }
+    if (line) return probe(line.bounds)
+    if (local.state.doc.nodeAt(pos)?.content.size === 0) return editing.toSource(pos + 1)
+  }
+  const textPosition: ViewportSurface['textPosition'] = (point, element) => {
+    const direct = textHit(point, element)
+    if (direct != null) return { pos: direct, direct: true }
+    const pos = nearestText(point)
+    if (pos !== undefined) return { pos, direct: false }
   }
   const nodeDOM = (position: number, editing = activeMap()) => {
     const local =
@@ -1867,8 +1908,7 @@ export function createViewportSurface(
   return {
     activate,
     hitTest,
-    textHit,
-    nearestText,
+    textPosition,
     pageEdge(end) {
       if (!current || !activeMap()) return
       const blocks = current.content.blocks

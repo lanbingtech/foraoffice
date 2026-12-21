@@ -539,13 +539,29 @@ export function startModelViewport(
     }
     return best
   })
-  const surfaceAt = (target: Element) => {
-    for (const { surface } of mounts.values()) {
-      if (surface.view?.dom.contains(target)) return surface
+  const surfaceAt = (target: Element, point?: { left: number; top: number }) => {
+    for (const { root, surface } of mounts.values()) {
+      if (!root.inert && root.contains(target)) return surface
     }
+    // The gutter beside a sheet belongs to its rows. A vertical gap between
+    // sheets has no row until the pointer reaches the next sheet.
+    if (!point || !scroller.contains(target)) return
+    let nearest: ViewportSurface | undefined
+    let distance = Infinity
+    for (const { root, surface } of mounts.values()) {
+      if (root.inert || !surface.view?.editable) continue
+      const box = root.getBoundingClientRect()
+      if (point.top < box.top || point.top >= box.bottom) continue
+      const delta = Math.max(box.left - point.left, point.left - box.right, 0)
+      if (delta < distance) {
+        nearest = surface
+        distance = delta
+      }
+    }
+    return nearest
   }
   const pointerSelection = installViewportPointerSelection(
-    canvas,
+    scroller,
     owner,
     surfaceAt,
     lifetime.signal,
