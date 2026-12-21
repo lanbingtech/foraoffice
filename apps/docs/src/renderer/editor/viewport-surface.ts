@@ -50,6 +50,7 @@ import {
 } from './viewport-arrow'
 import { mountDocumentPresentation, type DocumentPresentation } from './document-presentation'
 import { installSelectionBar, type SelectionBand } from './selection-bar'
+import type { ViewportPointerSelection } from './viewport-pointer-selection'
 import { multiSelectKey } from './multi-select'
 import { projectViewportDecorations } from './viewport-decorations'
 import {
@@ -114,6 +115,7 @@ export interface ViewportSurfaceOptions {
     'clipboardTextParser' | 'handlePaste' | 'transformPasted' | 'transformPastedHTML'
   > & { beforePaste?: NonNullable<EditorProps['handleDOMEvents']>['paste'] }
   selectionBand?(): SelectionBand | null
+  pointerSelection?: ViewportPointerSelection
   nodeViews?: EditorProps['nodeViews']
   screenPictures?: ScreenPictures
   tableHandles?: {
@@ -128,6 +130,11 @@ export interface ViewportSurfaceOptions {
 export interface ViewportSurface {
   activate(): void
   hitTest(point: { left: number; top: number }): { pos: number; inside: number } | null
+  textHit(
+    point: { left: number; top: number },
+    element: Element,
+  ): { pos: number; inside: number } | null
+  nearestText(point: { left: number; top: number }): number | undefined
   pageEdge(end: boolean): number | undefined
   reconcile(transactions: readonly Transaction[], retainPaint?: boolean): void
   refreshPresentation(): void
@@ -1023,6 +1030,7 @@ export function createViewportSurface(
       const plugin = multiSelectKey.get(owner.state)
       if (plugin?.props.handleDOMEvents?.mousedown?.call(plugin, owner.view, event)) return true
     }
+    if (options.pointerSelection?.startPress(event)) return true
     const selection = local.state.selection
     pressedRange =
       selection instanceof TextSelection && !selection.empty
@@ -1602,7 +1610,15 @@ export function createViewportSurface(
         focus: ownerFocusEvent('focus'),
         blur: ownerFocusEvent('blur'),
         mousedown: adoptParkedCaret,
-        click: commitPaintedCaret,
+        click: (local: EditorView, event: MouseEvent) => {
+          const pos = options.pointerSelection?.clickedPosition(event)
+          const owner = options.ownerEditor
+          if (pos !== undefined && owner && event.detail === 1) {
+            const queue = aiQueueAnchorsKey.get(owner.state)
+            queue?.props.handleClick?.call(queue, owner.view, pos, event)
+          }
+          return commitPaintedCaret(local, event)
+        },
         beforeinput: historyInput,
         compositionstart: startComposition,
         compositionend: finishComposition,
@@ -1618,6 +1634,7 @@ export function createViewportSurface(
         stopSelectionBar = installSelectionBar(options.ownerEditor, {
           dom: view.dom,
           band: options.selectionBand,
+          nearestText,
         })
     }
     const borders = pictureBorders(view, content)
@@ -1651,6 +1668,63 @@ export function createViewportSurface(
     if (!hit || !editing) return null
     const pos = editing.toSource(hit.pos)
     return pos === undefined ? null : { pos, inside: editing.toSource(hit.inside) ?? -1 }
+  }
+  const textHit = (point: { left: number; top: number }, element: Element) => {
+    const local = view
+    const editing = activeMap()
+    if (!local || !editing) return null
+    const hit = local.posAtCoords(point)
+    if (!hit) return null
+    const position = local.state.doc.resolve(hit.pos)
+    if (!position.parent.isTextblock || !local.nodeDOM(position.before())?.contains(element))
+      return null
+    // Positioning can put a paragraph's box over a gap between visual lines.
+    // A browser caret snapped from that gap is not a text hit on this line.
+    const line = local.coordsAtPos(hit.pos)
+    if (point.top < line.top || point.top > line.bottom) {
+      const previous = local.coordsAtPos(hit.pos, -1)
+      if (point.top < previous.top || point.top > previous.bottom) return null
+    }
+    const pos = editing.toSource(hit.pos)
+    return pos === undefined ? null : { pos, inside: editing.toSource(hit.inside) ?? -1 }
+  }
+  // The page body is a set of positioned blocks. In a gap Chromium may map
+  // the root itself to its first child. Compare boxes on the visible paper
+  // before asking ProseMirror for a caret inside the closest text block.
+  const nearestText = (point: { left: number; top: number }): number | undefined => {
+    const editing = activeMap()
+    const local = view
+    if (!editing || !local) return
+    const clip = clipBounds()
+    let nearest: { pos: number; distance: number } | undefined
+    local.state.doc.descendants((node, pos) => {
+      if (!node.isTextblock) return
+      const element = local.nodeDOM(pos)
+      if (
+        !(element instanceof HTMLElement) ||
+        window.getComputedStyle(element).visibility === 'hidden'
+      )
+        return false
+      const rect = element.getBoundingClientRect()
+      const top = Math.max(rect.top, clip?.top ?? rect.top)
+      const bottom = Math.min(rect.bottom, clip?.bottom ?? rect.bottom)
+      if (bottom <= top || rect.width <= 0) return false
+      const left = Math.max(rect.left, Math.min(rect.right, point.left))
+      const y = Math.max(top, Math.min(bottom, point.top))
+      const distance = Math.hypot(left - point.left, y - point.top)
+      if (nearest && nearest.distance <= distance) return false
+      const hit = local.posAtCoords({
+        left: Math.max(rect.left + 0.5, Math.min(rect.right - 0.5, left)),
+        top: Math.max(top + 0.5, Math.min(bottom - 0.5, y)),
+      })
+      const $hit = hit && local.state.doc.resolve(hit.pos)
+      const inside = $hit && $hit.depth > 0 && $hit.before() === pos
+      const boundary = point.top >= (top + bottom) / 2 ? pos + node.nodeSize - 1 : pos + 1
+      const source = editing.toSource(inside ? $hit.pos : boundary)
+      if (source !== undefined) nearest = { pos: source, distance }
+      return false
+    })
+    return nearest?.pos
   }
   const nodeDOM = (position: number, editing = activeMap()) => {
     const local =
@@ -1790,6 +1864,8 @@ export function createViewportSurface(
   return {
     activate,
     hitTest,
+    textHit,
+    nearestText,
     pageEdge(end) {
       if (!current || !activeMap()) return
       const blocks = current.content.blocks

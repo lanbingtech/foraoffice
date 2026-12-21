@@ -29,6 +29,7 @@ export interface SelectionBand {
 }
 
 type Unit = 'line' | 'paragraph'
+type NearestText = (point: { left: number; top: number }) => number | undefined
 
 function bandOf(dom: HTMLElement): SelectionBand | null {
   if (!dom.offsetWidth) return null
@@ -78,12 +79,27 @@ function onBar(dom: HTMLElement, band: SelectionBand, e: MouseEvent): boolean {
  * lands outside the nearest block's box (indent, paragraph spacing) resolves to
  * the gap before/after that block; re-probe inside its box to reach the line.
  */
-function edgePos(view: EditorView, x: number, y: number, side: 'start' | 'end'): number | null {
+function edgePos(
+  view: EditorView,
+  x: number,
+  y: number,
+  side: 'start' | 'end',
+  nearestText?: NearestText,
+): number | null {
   const probe = (px: number, py: number) => view.posAtCoords({ left: px, top: py })?.pos ?? null
   const pos = probe(x, y)
-  if (pos == null) return null
+  if (pos == null) return nearestText?.({ left: x, top: y }) ?? null
   const $pos = view.state.doc.resolve(pos)
-  if ($pos.parent.inlineContent) return pos
+  if ($pos.parent.inlineContent) {
+    if (!nearestText) return pos
+    const block = view.nodeDOM($pos.before())
+    const box = block instanceof HTMLElement ? block.getBoundingClientRect() : null
+    // A native caret can point into the first block when the pointer is over
+    // the root's margin beside a gap between absolutely placed paragraphs.
+    if (box && y >= box.top && y < box.bottom) return pos
+    return nearestText({ left: x, top: y }) ?? null
+  }
+  if (nearestText) return nearestText({ left: x, top: y }) ?? null
   const node = side === 'start' ? $pos.nodeAfter : $pos.nodeBefore
   if (!node) return pos
   const el = view.nodeDOM(side === 'start' ? pos : pos - node.nodeSize)
@@ -102,8 +118,13 @@ function rowAround($pos: ResolvedPos): { node: PMNode; pos: number } | null {
   return null
 }
 
-function lineRangeAt(view: EditorView, band: SelectionBand, y: number): Range | null {
-  const a = edgePos(view, band.textLeft + 1, y, 'start')
+function lineRangeAt(
+  view: EditorView,
+  band: SelectionBand,
+  y: number,
+  nearestText?: NearestText,
+): Range | null {
+  const a = edgePos(view, band.textLeft + 1, y, 'start', nearestText)
   if (a == null) return null
   const $a = view.state.doc.resolve(a)
   // the line ends at this block's own right edge (columns, side-by-side cells)
@@ -111,7 +132,7 @@ function lineRangeAt(view: EditorView, band: SelectionBand, y: number): Range | 
   const blockEl = $a.depth > 0 ? view.nodeDOM($a.before()) : null
   if (blockEl instanceof HTMLElement)
     right = Math.min(right, blockEl.getBoundingClientRect().right - 1)
-  const b = edgePos(view, Math.max(right, band.textLeft + 1), y, 'end') ?? a
+  const b = edgePos(view, Math.max(right, band.textLeft + 1), y, 'end', nearestText) ?? a
   return { from: Math.min(a, b), to: Math.max(a, b) }
 }
 
@@ -121,8 +142,14 @@ function paragraphRange(view: EditorView, line: Range): Range {
   return { from: $from.start(), to: $from.end() }
 }
 
-function unitRangeAt(view: EditorView, band: SelectionBand, y: number, unit: Unit): Range | null {
-  const line = lineRangeAt(view, band, y)
+function unitRangeAt(
+  view: EditorView,
+  band: SelectionBand,
+  y: number,
+  unit: Unit,
+  nearestText?: NearestText,
+): Range | null {
+  const line = lineRangeAt(view, band, y, nearestText)
   if (!line) return null
   return unit === 'paragraph' ? paragraphRange(view, line) : line
 }
@@ -152,7 +179,7 @@ function select(view: EditorView, sel: Selection): void {
 
 export function installSelectionBar(
   editor: Editor,
-  paper?: { dom: HTMLElement; band(): SelectionBand | null },
+  paper?: { dom: HTMLElement; band(): SelectionBand | null; nearestText: NearestText },
 ): () => void {
   const view = editor.view
   const dom = paper?.dom ?? (view.dom as HTMLElement)
@@ -183,7 +210,7 @@ export function installSelectionBar(
       return
     }
     const unit: Unit = clicks === 2 ? 'paragraph' : 'line'
-    const range = unitRangeAt(view, band, e.clientY, unit)
+    const range = unitRangeAt(view, band, e.clientY, unit, paper?.nearestText)
     if (!range) {
       view.focus()
       return
@@ -206,7 +233,7 @@ export function installSelectionBar(
     if (!drag) return
     const root = readBand() ?? drag.band
     const y = Math.min(Math.max(e.clientY, root.top), root.bottom)
-    const cur = unitRangeAt(view, bandAt(view, root, y), y, drag.unit)
+    const cur = unitRangeAt(view, bandAt(view, root, y), y, drag.unit, paper?.nearestText)
     if (!cur) return
     const { anchor } = drag
     const sel =

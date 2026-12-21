@@ -544,7 +544,12 @@ export function startModelViewport(
       if (surface.view?.dom.contains(target)) return surface
     }
   }
-  installViewportPointerSelection(canvas, owner, surfaceAt, lifetime.signal)
+  const pointerSelection = installViewportPointerSelection(
+    canvas,
+    owner,
+    surfaceAt,
+    lifetime.signal,
+  )
   let dispatching: number | undefined
   let active: number | undefined
   let sequence = 0
@@ -878,6 +883,7 @@ export function startModelViewport(
     const props = editor.options.editorProps ?? {}
     const surface: ViewportSurface = createViewportSurface(body, {
       ownerEditor: editor,
+      pointerSelection,
       selectionBand: () => {
         const page = result?.pages[index]
         const cut = page && result?.layout.cuts[page.cutIndex]

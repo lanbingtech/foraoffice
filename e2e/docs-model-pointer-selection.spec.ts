@@ -163,3 +163,134 @@ test('mouse drags select, copy and delete across editable pages in both directio
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('dragging through paragraph spacing preserves both the document range and its highlight', async () => {
+  const file = test.info().outputPath('selection-spacing.docx')
+  const lines = ['Document start', 'Line two Bravo', 'Line three Charlie', 'Line four Delta']
+  await writeFile(
+    file,
+    await buildDocx({
+      bodyXml: lines
+        .map(
+          (text, index) =>
+            '<w:p>' +
+            (index === 1 ? '<w:pPr><w:spacing w:after="720"/></w:pPr>' : '') +
+            '<w:r><w:t>' +
+            text +
+            '</w:t></w:r></w:p>',
+        )
+        .join(''),
+    }),
+  )
+  const launched = await launchShell({
+    openFile: file,
+    onboardingSeen: true,
+    recordVideo: false,
+    videoDir: 'docs-page-drag-spacing',
+  })
+  try {
+    const page = await waitForPageWithUrl(launched.app, '://docs/index')
+    const surface = page.locator('[data-model-viewport][aria-busy=false]')
+    await expect(surface.getByText(lines[3], { exact: true })).toBeInViewport()
+    await page.evaluate(() => document.fonts.ready.then(() => null))
+    const point = (line: string, offset: number) =>
+      surface.getByText(line, { exact: true }).evaluate((el, offset) => {
+        const text = document.createTreeWalker(el, NodeFilter.SHOW_TEXT).nextNode()!
+        const range = new Range()
+        range.setStart(text, offset)
+        range.collapse(true)
+        const rect = range.getBoundingClientRect()
+        const block = el.getBoundingClientRect()
+        return {
+          x: rect.left,
+          y: (rect.top + rect.bottom) / 2,
+          top: block.top,
+          bottom: block.bottom,
+          left: block.left,
+        }
+      }, offset)
+    const readSelection = () =>
+      page.evaluate(() => {
+        const { doc, selection } = (window as unknown as { __aidocs: { editor: Editor } }).__aidocs
+          .editor.state
+        return {
+          forward: selection.anchor < selection.head,
+          origin: selection.$anchor.parent.textContent,
+          end: selection.$head.parent.textContent,
+          text: doc.textBetween(selection.from, selection.to, '\n'),
+          highlight: document.getSelection()?.toString().replace(/\n/g, ''),
+        }
+      })
+    const start = await point(lines[1], 12)
+    const end = await point(lines[2], 7)
+    const following = await point(lines[3], 7)
+    const gapY = end.top - (end.top - start.bottom) / 4
+    expect(gapY).toBeGreaterThan(start.bottom)
+
+    const endpoints = { forward: true, origin: lines[1], end: lines[2] }
+    await page.mouse.move(start.x, start.y)
+    await page.mouse.down()
+    await page.mouse.move(end.x, end.y, { steps: 5 })
+    const selectedByCharacter = {
+      ...endpoints,
+      text: 'vo\nLine th',
+      highlight: 'voLine th',
+    }
+    await expect.poll(readSelection).toEqual(selectedByCharacter)
+    await page.mouse.move(end.x, gapY)
+    await expect.poll(readSelection).toEqual(selectedByCharacter)
+    await page.mouse.up()
+    await expect.poll(readSelection).toEqual(selectedByCharacter)
+
+    await page.mouse.click(following.x, following.y)
+    await page.mouse.click(start.x, start.y)
+    await page.mouse.down({ clickCount: 2 })
+    await page.mouse.move(end.x, end.y, { steps: 5 })
+    const selectedByWord = {
+      ...endpoints,
+      text: 'Bravo\nLine three ',
+      highlight: 'BravoLine three ',
+    }
+    await expect.poll(readSelection).toEqual(selectedByWord)
+    await page.mouse.move(end.x, gapY)
+    await expect.poll(readSelection).toEqual(selectedByWord)
+    await page.mouse.up({ clickCount: 2 })
+    await expect.poll(readSelection).toEqual(selectedByWord)
+
+    await page.mouse.click(following.x, following.y)
+    await page.mouse.click(start.x, start.y, { clickCount: 2 })
+    await page.mouse.down({ clickCount: 3 })
+    await page.mouse.move(end.x, end.y, { steps: 5 })
+    const selectedByParagraph = {
+      ...endpoints,
+      text: `${lines[1]}\n${lines[2]}`,
+      highlight: lines[1] + lines[2],
+    }
+    await expect.poll(readSelection).toEqual(selectedByParagraph)
+    await page.mouse.move(end.x, gapY)
+    await expect.poll(readSelection).toEqual(selectedByParagraph)
+    await page.mouse.up({ clickCount: 3 })
+    await expect.poll(readSelection).toEqual(selectedByParagraph)
+
+    await page.mouse.click(following.x, following.y)
+    await page.mouse.move(end.x, gapY)
+    await page.mouse.down()
+    await page.mouse.move(following.x, following.y, { steps: 4 })
+    await page.mouse.up()
+    await expect
+      .poll(readSelection)
+      .toMatchObject({ forward: true, origin: lines[2], end: lines[3] })
+
+    await page.mouse.click(following.x, following.y)
+    await page.mouse.move(end.left - 25, gapY)
+    await page.mouse.down()
+    await expect.poll(readSelection).toMatchObject({ origin: lines[2] })
+    await page.mouse.move(following.x, following.y, { steps: 4 })
+    await page.mouse.up()
+    await expect
+      .poll(readSelection)
+      .toMatchObject({ forward: true, origin: lines[2], end: lines[3] })
+  } finally {
+    await closeAndSaveVideo(launched, 'docs-page-drag-spacing')
+  }
+})
