@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { afterInitialViewportPaint } from '../src/renderer/editor/viewport-first-paint'
+import { afterViewportPaint } from '../src/renderer/editor/viewport-first-paint'
 
 let frames: Map<number, FrameRequestCallback>
 let id: number
@@ -29,7 +29,7 @@ function frame() {
 it('waits for the page mount, then gives it a paint before background pagination', async () => {
   let mounted!: () => void
   let settled = false
-  const pending = afterInitialViewportPaint(window, new AbortController().signal, (done) => {
+  const pending = afterViewportPaint(window, new AbortController().signal, (done) => {
     mounted = done
   }).then(() => {
     settled = true
@@ -49,7 +49,7 @@ it('waits for the page mount, then gives it a paint before background pagination
 it('cancels a superseded first page and releases a throttled frame after the mount', async () => {
   const abort = new AbortController()
   let mounted!: () => void
-  const canceled = afterInitialViewportPaint(window, abort.signal, (done) => {
+  const canceled = afterViewportPaint(window, abort.signal, (done) => {
     mounted = done
   })
   const rejection = expect(canceled).rejects.toMatchObject({ name: 'AbortError' })
@@ -58,9 +58,7 @@ it('cancels a superseded first page and releases a throttled frame after the mou
   await rejection
   expect(frames.size).toBe(0)
 
-  const throttled = afterInitialViewportPaint(window, new AbortController().signal, (done) =>
-    done(),
-  )
+  const throttled = afterViewportPaint(window, new AbortController().signal, (done) => done())
   await vi.runAllTimersAsync()
   await throttled
   expect(frames.size).toBe(0)

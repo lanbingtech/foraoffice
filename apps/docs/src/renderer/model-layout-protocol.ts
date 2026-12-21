@@ -52,6 +52,7 @@ export type LayoutRequest =
       gridPos?: number
       basePublication?: number
       visiblePages?: readonly number[]
+      stageVisible?: boolean
       settings: WirePageSettings
       marginTopPx: number
       hasVertical: boolean
@@ -91,7 +92,7 @@ export type LayoutResponse =
   | { type: 'ready' }
   | { type: 'opening-complete'; revision: number }
   | {
-      type: 'grid-paint'
+      type: 'viewport-paint'
       revision: number
       basePublication: number
       pages: NonNullable<WireLayout['preparedPages']>

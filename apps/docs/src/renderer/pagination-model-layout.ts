@@ -57,6 +57,11 @@ export function sameModelPageSettings(a: ModelPageSettings, b: ModelPageSettings
 
 type CompletedLayout = NonNullable<Awaited<ReturnType<typeof settleModelFlow>>>
 
+export interface VisibleLayoutDemand {
+  through: number
+  publish(layout: CompletedLayout): Promise<void>
+}
+
 /** Each publication belongs to the immutable model and page settings supplied
  * by the caller. Row fill targets are keyed by source position across passes:
  * page coordinates of all later tables may shift after any fill. */
@@ -74,7 +79,7 @@ export async function paginateModelDocument(
     layout: NonNullable<Awaited<ReturnType<typeof settleModelFlow>>>,
     prepared?: PreparedModelWindow,
   ) => void | Promise<void>,
-  progress?: { opening?: boolean; retainPaint?: boolean },
+  progress?: { opening?: boolean; retainPaint?: boolean; visible?: VisibleLayoutDemand },
 ) {
   if (hasLineNumbering(settings.sections)) source = { ...source, lineNumbers: true }
   if (progress?.retainPaint) source = { ...source, paint: new Map() }
@@ -124,29 +129,88 @@ export async function paginateModelDocument(
       out: { ...layout.out, lineRequests, fillMs: 0, sliceRunMs: 0 },
     }
   }
+  const demand = progress?.visible
+  let visiblePending = !!demand && !source.hasVertical && !settings.endnotes.length
+  async function publishVisible(flow: MeasuredModelFlow, to: number) {
+    if (!demand || !visiblePending || to < demand.through) return
+    visiblePending = false
+    // A following paper must close the visible cuts. The caller checks that
+    // the requested pages all fit before it and share their published frames.
+    if (flow.floats.length || flow.blocks.at(-1)?.keepNext) return
+    const paint = source.paint && new Map([...source.paint].filter(([pos]) => pos < to))
+    const prefix = { ...source, doc: source.doc.cut(0, to), paint }
+    const range =
+      edit &&
+      reuse?.previous?.independentTableFills &&
+      reuse.completed &&
+      !settings.geoms.some((geom) => geom.colWidths)
+        ? retainPages(
+            flow,
+            reuse.completed,
+            settings.geoms,
+            edit.pos,
+            settings.sections,
+            source.prepare.sectionAt,
+            true,
+          )
+        : undefined
+    try {
+      const layout = await settleModelFlow(
+        prefix,
+        settings,
+        range?.flow ?? flow,
+        true,
+        undefined,
+        undefined,
+        range,
+      )
+      if (layout) await demand.publish({ ...layout, document: source.doc, paint })
+    } catch {
+      // A failed viewport solve can leave the full solve to use the original
+      // natural measurements. A superseded revision ends both jobs.
+      source.signal.throwIfAborted()
+    }
+  }
   const natural =
     edit?.flow ??
     (await measureModelFlow(
       source,
-      onProgress &&
-        (async (snapshot, to, prepared) => {
-          // Provisional row tracks are local to this prefix. Natural paint
-          // remains the input to the final document composition.
-          const prefix = { ...source, doc: source.doc.cut(0, to), paint: undefined }
-          const layout = await settleModelFlow(
-            prefix,
-            { ...settings, endnotes: [] },
-            snapshot,
-            true,
-          )
-          if (layout)
-            await onProgress(
-              { ...layout, document: source.doc },
-              prepared?.mounted.view.isDestroyed ? undefined : prepared,
+      onProgress || visiblePending
+        ? async (snapshot, to, prepared) => {
+            await publishVisible(snapshot, to)
+            if (!onProgress) return
+            // Provisional row tracks are local to this prefix. Natural paint
+            // remains the input to the final document composition.
+            const prefix = { ...source, doc: source.doc.cut(0, to), paint: undefined }
+            const layout = await settleModelFlow(
+              prefix,
+              { ...settings, endnotes: [] },
+              snapshot,
+              true,
             )
-        }),
-      progress,
+            if (layout)
+              await onProgress(
+                { ...layout, document: source.doc },
+                prepared?.mounted.view.isDestroyed ? undefined : prepared,
+              )
+          }
+        : undefined,
+      {
+        ...progress,
+        checkpointThrough: visiblePending ? demand?.through : undefined,
+        periodicCheckpoints: !!onProgress,
+      },
     ))
+  if (edit && demand && visiblePending) {
+    const end = natural.blocks.findIndex((b) => (b.sourcePos ?? -1) >= demand.through)
+    if (end > 0 && end < natural.blocks.length && !natural.floats.length) {
+      const blocks = natural.blocks.slice(0, end).map((block) => ({ ...block }))
+      const last = blocks.at(-1)!
+      const totalHeight = last.top + (last.leadFoldPx ?? 0) + (last.domHeight ?? last.height)
+      if (!last.measureSpan && last.domHeight !== undefined)
+        await publishVisible({ ...natural, blocks, totalHeight }, natural.blocks[end].sourcePos!)
+    }
+  }
   let independentTableFills = true
   // The caller already matched page geometry, typography, plans and metadata.
   // Keep independent table tracks after a local edit. The table reader checks

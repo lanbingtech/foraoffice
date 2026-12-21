@@ -1,5 +1,5 @@
 import type { SectionSettings } from '@genoffice/docx-engine'
-import type { Fragment } from '@tiptap/pm/model'
+import type { Fragment, Node as PmNode } from '@tiptap/pm/model'
 import { pageMargins } from '../page-margins'
 import type { PageCut, PageLead } from '../pagination-cuts'
 import { outerTableRows, rowSplitRulePage, rowSplitRuleStyle } from '../pagination-lines'
@@ -7,6 +7,7 @@ import { anchorShiftPx } from '../pagination-measure'
 import type { ModelFlowSource, PreparedModelWindow } from '../pagination-model'
 import type { ModelPageSettings, paginateModelDocument } from '../pagination-model-layout'
 import type { BlockBox } from '../pagination-types'
+import { sameLayoutValue } from '../pagination-value'
 import { isSkippedProtected } from '../pagination-plan'
 import {
   effectiveBottomPx,
@@ -110,6 +111,67 @@ export function modelViewportPages(
     top += box.height + GAP_BAND
   })
   return pages
+}
+
+/** Aim the solver one paper beyond the visible range. Map the old lead
+ * through the unchanged prefix or suffix of the authored edit. */
+export function visibleLayoutThrough(
+  previous: Publication,
+  pages: readonly ModelViewportPage[],
+  visible: readonly number[],
+  document: PmNode,
+) {
+  const guard = pages[Math.max(...visible) + 2]
+  if (!guard) return
+  const position = previous.blocks[previous.cuts[guard.cutIndex].lead.block]?.sourcePos
+  if (position === undefined) return
+  const old = previous.document.content
+  const next = document.content
+  const start = old.findDiffStart(next)
+  if (start === null) return
+  if (position < start) return position
+  const diff = old.findDiffEnd(next)
+  if (diff && position >= diff.a) return position + diff.b - diff.a
+}
+
+/** Stage only complete bodies on their original paper frames. The accepted
+ * revision owns the content while totals and page stories await the full solve. */
+export async function prepareVisibleModelPages(
+  source: ModelFlowSource,
+  layout: Publication,
+  previous: Publication,
+  frames: readonly ModelViewportPage[],
+  visible: readonly number[],
+  settings: ModelPageSettings,
+  fallback: SectionSettings,
+  mirrorMargins: boolean,
+) {
+  if (!layout.paint || hasLineNumbering(settings.sections)) return
+  const pages = modelViewportPages(layout, settings, fallback)
+  if (visible.some((index) => !pages[index + 1])) return
+  const hasStories =
+    settings.sections.some(
+      ({ headerRefs, footerRefs }) =>
+        Object.keys(headerRefs ?? {}).length || Object.keys(footerRefs ?? {}).length,
+    ) || settings.hfHeights.some((heights) => Object.values(heights).some((height) => height > 0))
+  const prepared: { index: number; body: ModelViewportBody }[] = []
+  for (const index of visible) {
+    const page = pages[index]
+    if (!sameLayoutValue(frames[index], page)) return
+    const old = previous.cuts[frames[index].cutIndex]
+    const cut = layout.cuts[page.cutIndex]
+    if (
+      old.pageNo !== cut.pageNo ||
+      old.display !== cut.display ||
+      (hasStories && old.section !== cut.section) ||
+      !sameLayoutValue(old.hf, cut.hf)
+    )
+      return
+    const body = await readRetainedModelViewportPage(source, layout, page, mirrorMargins)
+    if ('unavailable' in body) return
+    prepared.push({ index, body })
+  }
+  return prepared
 }
 
 function paperBody(page: ModelViewportPage, cut: PageCut) {

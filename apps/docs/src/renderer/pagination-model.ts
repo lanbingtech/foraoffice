@@ -465,7 +465,11 @@ export async function measureModelFlow(
     sourceTo: number,
     prepared?: PreparedModelWindow,
   ) => Promise<void>,
-  { opening = false }: { opening?: boolean } = {},
+  {
+    opening = false,
+    checkpointThrough,
+    periodicCheckpoints = true,
+  }: { opening?: boolean; checkpointThrough?: number; periodicCheckpoints?: boolean } = {},
 ): Promise<MeasuredModelFlow> {
   const blocks: BlockBox[] = []
   const floats: MeasuredModelFlow['floats'] = []
@@ -477,6 +481,7 @@ export async function measureModelFlow(
   let totalHeight = 0
   let firstIsTable = false
   let nextCheckpoint = 2 * (MAX_WINDOW_BLOCKS - 2)
+  let requestedCheckpoint = checkpointThrough
   try {
     for (let first = 0; first < size;) {
       source.signal.throwIfAborted()
@@ -550,7 +555,13 @@ export async function measureModelFlow(
         for (const [pos, facts] of record.paint)
           source.paint.set(pos + posDelta, rebaseBlockPaint(facts, posDelta))
       first = end
-      if (checkpoint && (firstPaper || end >= nextCheckpoint) && end < size) {
+      const atDemand = requestedCheckpoint !== undefined && to >= requestedCheckpoint
+      if (
+        checkpoint &&
+        (firstPaper || atDemand || (periodicCheckpoints && end >= nextCheckpoint)) &&
+        end < size
+      ) {
+        if (atDemand) requestedCheckpoint = undefined
         if (!firstPaper || end >= nextCheckpoint) nextCheckpoint = end * 2
         const snapshot = blocks.map((block) => ({ ...block }))
         finishSpacing(snapshot, firstIsTable)

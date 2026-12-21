@@ -53,7 +53,7 @@ import { installViewportPointerSelection } from './viewport-pointer-selection'
 import { copyViewportTableHeader, type ViewportTableHeaderCopy } from './viewport-table-header'
 import type { LayoutBox } from './viewport-fragments'
 import type { ViewportContent } from './viewport-layout'
-import { afterInitialViewportPaint } from './viewport-first-paint'
+import { afterViewportPaint } from './viewport-first-paint'
 import { projectEditorDecorations } from './viewport-decorations'
 import { clearMarginAnnotations, readMarginDrafts, type MarginDrafts } from './margin-annotations'
 import { paintPaperLineNumbers } from './line-numbers'
@@ -64,8 +64,10 @@ import { ScreenPictures } from './screen-pictures'
 import {
   modelViewportPages,
   modelViewportLineNumbers,
+  prepareVisibleModelPages,
   readModelViewportPage,
   readPreparedModelViewportPage,
+  visibleLayoutThrough,
   type ModelViewportBody,
   type ModelViewportPage,
   type ModelViewportReadCache,
@@ -1062,8 +1064,8 @@ export function startModelViewport(
     mount.body.hidden = false
     if (mount.repeat) mount.repeat.layer.hidden = false
     const { clip } = body
-    const state = remote ? owner.read().state : undefined
     const shown = mount.shown
+    const state = remote || staged || shown?.staged ? owner.read().state : undefined
     // A completed layout can confirm the exact packet already painted for this revision.
     const confirmed =
       shown?.staged &&
@@ -1801,9 +1803,10 @@ export function startModelViewport(
       }
   }
 
-  function publishGridPaint(
+  function publishVisiblePaint(
     previous: Publication,
     prepared: NonNullable<WireLayout['preparedPages']>,
+    moveCaret = false,
   ) {
     if (disposed || painting || foregroundOutputs || canvasParked() || result !== previous) return
     const { visible } = viewportWindow(previous)
@@ -1825,7 +1828,29 @@ export function startModelViewport(
       )
     )
       return
+    const focused =
+      moveCaret && pages.find(({ mount }) => mount!.root.contains(host.ownerDocument.activeElement))
+    const caretPage =
+      focused &&
+      pages.find(({ body }) => {
+        const head = owner.read().state.selection.head
+        return body.content.blocks.some((block) => {
+          const top = block.box.top + (block.topShift ?? 0)
+          return (
+            !block.hidden &&
+            !block.tableRows &&
+            block.from < head &&
+            head < block.to &&
+            top >= body.clip.top - 0.5 &&
+            top + block.box.height <= body.clip.top + body.clip.height + 0.5
+          )
+        })
+      })
+    // Keep the input host until its new caret can be placed on a shown paper.
+    if (focused && !caretPage) return
     for (const { body, index, mount, page } of pages) publishBody(mount!, page, index, body, true)
+    if (caretPage && caretPage !== focused) caretPage.mount!.surface.view?.focus()
+    return true
   }
 
   function rememberGridPaint(grid?: TableGridEdit) {
@@ -1859,9 +1884,6 @@ export function startModelViewport(
     const restored = grid && revision !== snapshot.revision ? previousGridPaint : undefined
     if (revision !== snapshot.revision)
       previousGridPaint = isolatedCommit ? rememberGridPaint(grid) : undefined
-    // Send the accepted model to the isolated renderer before reconciling the
-    // local DOM so the two renderers can work on the same revision concurrently.
-    if (isolatedCommit) refreshLayout(snapshot, commit, grid)
     if (pictureAnchor && accepted?.length)
       pictureAnchor = mapViewportAnchor(pictureAnchor, accepted, snapshot.state)
     const drop = accepted?.map((tr) => tr.getMeta(HOLD_GEOMETRY_PAINT)).find(Boolean) as
@@ -1877,8 +1899,11 @@ export function startModelViewport(
     // explicit drop replaces the screen anchor with the gesture's placement.
     const keepPicturePaint = !drop && accepted && capturePictureAnchor(snapshot, accepted)
     const keepGeometryPaint = !!geometryPaint || keepPicturePaint
+    // Let the isolated solver work on the accepted revision while the visible
+    // editor reconciles the very same transaction on its own renderer.
+    if (remote) refreshLayout(snapshot, commit || keepGeometryPaint, grid)
     reconcileSurfaces(snapshot, accepted, keepGeometryPaint)
-    if (!isolatedCommit) refreshLayout(snapshot, commit || keepGeometryPaint, grid)
+    if (!remote) refreshLayout(snapshot, commit || keepGeometryPaint, grid)
     else if (
       grid &&
       previous &&
@@ -1889,7 +1914,7 @@ export function startModelViewport(
       restored.document.eq(snapshot.state.doc) &&
       restored.pages.every(({ index, page }) => sameLayoutValue(previous.pages[index], page))
     )
-      publishGridPaint(previous, restored.pages)
+      publishVisiblePaint(previous, restored.pages)
   }
 
   function refreshLayout(
@@ -1913,6 +1938,33 @@ export function startModelViewport(
     const { signal } = nextController
     const calculate = async () => {
       const settings = options.settings()
+      const base = result
+      const stageVisible =
+        !commit &&
+        !navigation &&
+        base &&
+        !base.partial &&
+        base.settings === settings &&
+        base.fontEpoch === fontEpoch &&
+        fonts.status === 'loaded'
+      const stage = (pages: NonNullable<WireLayout['preparedPages']>) => {
+        if (
+          signal.aborted ||
+          !base ||
+          (!grid &&
+            (navigation ||
+              geometryPaint ||
+              base.fontEpoch !== fontEpoch ||
+              fonts.status !== 'loaded'))
+        )
+          return
+        if (!publishVisiblePaint(base, pages, !grid)) return
+        if (!grid) {
+          performance.clearMarks('docs:layout:visible-revision')
+          performance.mark('docs:layout:visible-revision')
+        }
+        return true
+      }
       const reader = foreground
         ? options.source(snapshot.state, foreground.host, signal)
         : undefined
@@ -2027,7 +2079,7 @@ export function startModelViewport(
         return published
       }
       const paintFirstPage = async (published: Publication) => {
-        await afterInitialViewportPaint(win, signal, (mounted) => {
+        await afterViewportPaint(win, signal, (mounted) => {
           published.onPresented = mounted
           // Start the visible presentation even in a host that throttles
           // animation callbacks. The frame gate handles yielding afterwards.
@@ -2056,10 +2108,8 @@ export function startModelViewport(
           },
           grid,
           result && visiblePages,
-          (prepared) => {
-            if (signal.aborted || !result || !grid) return
-            publishGridPaint(result, prepared)
-          },
+          stage,
+          !!stageVisible,
         )
         await openingPaint
         return
@@ -2113,6 +2163,11 @@ export function startModelViewport(
             : undefined
         // Only the solver may decide whether the local edit preserved geometry.
         const completed = previous?.independentTableFills ? previousLocal?.layout : undefined
+        const visible = base && stageVisible ? [...viewportWindow(base).visible] : []
+        const through =
+          base && visible.length
+            ? visibleLayoutThrough(base.layout, base.pages, visible, source.doc)
+            : undefined
         const complete = await paginateModelDocument(
           source,
           settings,
@@ -2125,7 +2180,30 @@ export function startModelViewport(
             },
           },
           !result || result.partial ? publishPrefix : undefined,
-          { opening: !initialPresented, retainPaint: true },
+          {
+            opening: !initialPresented,
+            retainPaint: true,
+            visible:
+              base && through !== undefined
+                ? {
+                    through,
+                    async publish(layout) {
+                      const pages = await prepareVisibleModelPages(
+                        source,
+                        layout,
+                        base.layout,
+                        base.pages,
+                        visible,
+                        settings,
+                        options.fallback,
+                        options.mirrorMargins,
+                      )
+                      if (pages && stage(pages))
+                        await afterViewportPaint(win, signal, (mounted) => mounted())
+                    },
+                  }
+                : undefined,
+          },
         )
         publish(complete, false, {
           localBoundary: (edge) =>
@@ -2161,10 +2239,8 @@ export function startModelViewport(
         }
       }))
     completeLayout = start
-    if (commit && remote) void start()
-    else if (commit || host.ownerDocument.hidden || (result && remote)) {
-      // Start isolated layout in parallel with screen work. The shared DOM
-      // engine below instead coalesces ordinary invalidations at the frame.
+    if (remote) void start()
+    else if (commit || host.ownerDocument.hidden) {
       queueMicrotask(() => {
         if (!signal.aborted) void start()
       })

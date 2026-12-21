@@ -58,9 +58,15 @@ export function retainPages(
   position: number,
   sections: SectionInfo[] = [],
   sectionAt?: (pos: number) => number | undefined,
+  prefixOnly = false,
 ) {
   // Spill pages are a whole-flow constraint. Keep them on the ordinary solve.
-  if (flow.floats.length || old.floats.length || old.blocks.length !== flow.blocks.length) return
+  if (
+    flow.floats.length ||
+    old.floats.length ||
+    (!prefixOnly && old.blocks.length !== flow.blocks.length)
+  )
+    return
   const slices = old.out.preParity
   if (!slices) return
   let begin: PageRestart | undefined
@@ -77,7 +83,7 @@ export function retainPages(
       // A filled table may have shifted the settled pages after it. The fresh
       // natural flow can only resume at a point with the same flow coordinate.
       if (entry.firstOfSection || block.top === entry.top) begin = entry
-    } else if (pos > position && entry.firstOfSection) {
+    } else if (!prefixOnly && pos > position && entry.firstOfSection) {
       end = entry
       break
     }
