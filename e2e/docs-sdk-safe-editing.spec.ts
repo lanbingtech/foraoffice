@@ -3671,9 +3671,14 @@ for (const { kind, bounded } of headerPictureDragCases) {
       if (kind === 'resize') await expect(page.locator('.doc-drag-guide')).toBeVisible()
       await page.mouse.up()
       const i = kind === 'resize' ? 2 : 0
-      await expect.poll(async () => (await bounds())[i] - start[i]).toBeGreaterThan(25)
+      await expect(async () => {
+        const landed = await visual.boundingBox()
+        if (!landed) throw new Error('The edited header picture has no rendered bounds')
+        const current = [landed.x, landed.y, landed.width, landed.height].map(Math.round)
+        expect(current[i] - start[i]).toBeGreaterThan(25)
+        after = current
+      }).toPass({ timeout: 15_000 })
       if (bounded) await expect(editingStory).toBeVisible()
-      after = await bounds()
       saved = Buffer.from(
         await page.evaluate(async () => {
           const { editor, fixture } = window as unknown as FixtureWindow

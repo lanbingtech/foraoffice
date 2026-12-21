@@ -37,6 +37,10 @@ for (const { ext, url } of KINDS) {
       if (ext === 'xlsx') {
         await expect(editor.getByRole('button', { name: /^Save As \(/ })).toBeEnabled()
         await expect(editor.locator('.app-shell')).toHaveAttribute('aria-busy', 'false')
+      } else if (ext === 'docx') {
+        const blank = editor.locator('.editor-scroll .doc-page[contenteditable=true]').first()
+        await expect(blank).toBeVisible()
+        await expect(blank).toHaveText('')
       } else {
         await expect(editor.locator('footer .status-msg')).toContainText(`Opened ${filename}`)
       }
