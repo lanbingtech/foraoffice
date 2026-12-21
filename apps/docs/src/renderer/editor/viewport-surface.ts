@@ -616,7 +616,7 @@ export function createViewportSurface(
   }
 
   const decorations = (state: EditorState) => {
-    const { editing, geometry, source } = current!
+    const { editing, geometry, source, parked } = current!
     const formatted = [...(options.decorations?.(source, editing) ?? [])]
     if (state.selection instanceof CellSelection)
       state.selection.forEachCell((cell, pos) => {
@@ -632,10 +632,13 @@ export function createViewportSurface(
           formatted.push(Decoration.node(local, local + node.nodeSize, { class: 'selectedCell' }))
       })
     }
-    const clipped = clippedTextSelection(source.selection, editing)
-    if (clipped && !clipped.empty) {
+    // A page can contain the whole paragraph in its editor and clip it to
+    // the lines on that sheet. Paint the projected range on every sheet, even
+    // when both endpoints fit in its editor or focus has moved to another page.
+    const selection = state.selection
+    if (!parked && selection instanceof TextSelection && !selection.empty) {
       formatted.push(
-        Decoration.inline(clipped.from, clipped.to, { class: 'viewport-text-selection' }),
+        Decoration.inline(selection.from, selection.to, { class: 'viewport-text-selection' }),
       )
     }
     return formatted.length ? geometry.add(state.doc, formatted) : geometry

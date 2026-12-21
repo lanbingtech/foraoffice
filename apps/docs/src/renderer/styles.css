@@ -3756,11 +3756,18 @@ th[data-rev-fmt] {
   background: var(--selection-soft, var(--hover));
 }
 
-/* The browser draws its selection in only one editable page at a time. */
+/* Each sheet paints its projected text range while the active editor keeps
+   the native range for editing and the clipboard. */
 @media screen {
   [data-model-viewport] .viewport-text-selection {
     background-color: Highlight;
     color: HighlightText;
+  }
+
+  [data-model-viewport] .viewport-text-selection::selection,
+  [data-model-viewport] .viewport-text-selection *::selection {
+    background-color: transparent;
+    color: currentColor;
   }
 }
 

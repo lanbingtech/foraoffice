@@ -3,8 +3,102 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Editor } from '@tiptap/core'
 import { expect, test } from '@playwright/test'
+import { PNG } from 'pngjs'
 import { buildDocx } from '../packages/docx-engine/tests/helpers/build-docx'
 import { closeAndSaveVideo, launchShell, waitForPageWithUrl } from './helpers'
+
+test('both sheets keep their text highlight when a drag crosses a split paragraph', async () => {
+  const file = test.info().outputPath('split-paragraph.docx')
+  const text = Array.from({ length: 160 }, (_, i) => `Word${String(i).padStart(3, '0')}`).join(' ')
+  await writeFile(
+    file,
+    await buildDocx({
+      sectPrXml:
+        '<w:sectPr><w:pgSz w:w="7000" w:h="4300"/><w:pgMar w:top="200" w:bottom="200" w:left="300" w:right="300"/></w:sectPr>',
+      bodyXml: `<w:p><w:pPr><w:widowControl w:val="0"/></w:pPr><w:r><w:t>${text}</w:t></w:r></w:p>`,
+    }),
+  )
+  const launched = await launchShell({
+    openFile: file,
+    onboardingSeen: true,
+    recordVideo: false,
+    videoDir: 'docs-split-paragraph-highlight',
+  })
+  try {
+    const page = await waitForPageWithUrl(launched.app, '://docs/index')
+    const surface = page.locator('[data-model-viewport][aria-busy=false]')
+    const paper = (number: number) => surface.locator(`[data-doc-page="${number}"]`)
+    await expect(paper(2).locator('.ProseMirror p').first()).toBeInViewport()
+    await page.evaluate(() => document.fonts.ready.then(() => null))
+    const glyphs = (number: number) =>
+      paper(number)
+        .locator('[data-paper-local-editor] p')
+        .first()
+        .evaluate((paragraph) => {
+          const walker = document.createTreeWalker(paragraph, NodeFilter.SHOW_TEXT)
+          const range = new Range()
+          const glyphs: { x: number; y: number; width: number; height: number }[] = []
+          for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+            const text = n as Text
+            for (let i = 0; i < text.length; i++) {
+              if (!text.data[i].trim()) continue
+              range.setStart(text, i)
+              range.setEnd(text, i + 1)
+              const { x, y, width, height } = range.getBoundingClientRect()
+              if (paragraph.contains(document.elementFromPoint(x + width / 2, y + height / 2)))
+                glyphs.push({ x, y, width, height })
+            }
+          }
+          return glyphs
+        })
+    const first = await glyphs(1)
+    const second = await glyphs(2)
+    expect(first.length).toBeGreaterThan(20)
+    expect(second.length).toBeGreaterThan(20)
+    const mouseAt = ({ x, y, width, height }: (typeof first)[number]) =>
+      page.mouse.move(x + width / 5, y + height / 2)
+    const sample = async ({ x, y, width, height }: (typeof first)[number]) =>
+      PNG.sync.read(
+        await page.screenshot({
+          scale: 'css',
+          clip: {
+            x: Math.ceil(x),
+            y: Math.ceil(y),
+            width: Math.floor(width - 1),
+            height: Math.floor(height - 1),
+          },
+        }),
+      ).data
+    const checkInBothDirections = async (from: 1 | 2, to: 1 | 2) => {
+      const [start, onOrigin, originGlyph, enter, onTarget, targetGlyph] =
+        from === 1
+          ? [first.at(-18)!, first.at(-2)!, first.at(-9)!, second[0], second[16], second[5]]
+          : [second[17], second[1], second[9], first.at(-1)!, first.at(-18)!, first.at(-9)!]
+      await page.mouse.click(start.x + start.width / 5, start.y + start.height / 2)
+      const plainOrigin = await sample(originGlyph)
+      const plainTarget = await sample(targetGlyph)
+      await mouseAt(start)
+      await page.mouse.down()
+      await mouseAt(onOrigin)
+      const selectedOrigin = await sample(originGlyph)
+      expect(selectedOrigin.equals(plainOrigin)).toBe(false)
+
+      await mouseAt(enter)
+      await expect(paper(to).locator('[data-paper-local-editor]:focus')).toHaveCount(1)
+      expect((await sample(originGlyph)).equals(plainOrigin)).toBe(false)
+      await mouseAt(onTarget)
+      expect((await sample(originGlyph)).equals(plainOrigin)).toBe(false)
+      expect((await sample(targetGlyph)).equals(plainTarget)).toBe(false)
+      await page.mouse.up()
+      expect((await sample(originGlyph)).equals(plainOrigin)).toBe(false)
+      expect((await sample(targetGlyph)).equals(plainTarget)).toBe(false)
+    }
+    await checkInBothDirections(1, 2)
+    await checkInBothDirections(2, 1)
+  } finally {
+    await closeAndSaveVideo(launched, 'docs-split-paragraph-highlight')
+  }
+})
 
 test('mouse drags select, copy and delete across editable pages in both directions', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'docs-page-drag-'))
