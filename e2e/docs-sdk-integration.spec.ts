@@ -909,15 +909,28 @@ test('a pathless SDK document paginates large content by default and preserves e
     const editedFirst = bodies.locator('p').filter({ hasText: /^start Sheet 1(?:x|$)/ })
     await expect(editedFirst).toBeInViewport()
     await editedFirst.click()
-    await page.keyboard.press('Home')
-    await page.keyboard.press('ControlOrMeta+Enter')
-    expect(
-      await page.locator('.editor-scroll').evaluate((el) => {
-        const busy = el.querySelector('[data-model-viewport]')?.getAttribute('aria-busy')
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowLeft' : 'Home')
+    const scroll = await page.locator('.editor-scroll').evaluateHandle((el) => {
+      type LayoutSource = {
+        editor: { state: { doc: object } }
+        pageLayout(): { pageStarts?: { document: object } } | undefined
+      }
+      const docs = (window as unknown as { __aidocs: LayoutSource }).__aidocs
+      const before = docs.editor.state.doc
+      const result: { beforeLayout?: boolean } = {}
+      const scrollAfterBreak = (event: Event) => {
+        if (!(event instanceof KeyboardEvent) || event.key !== 'Enter') return
+        el.removeEventListener('keydown', scrollAfterBreak)
+        const updated = docs.editor.state.doc
+        result.beforeLayout =
+          updated !== before && docs.pageLayout()?.pageStarts?.document !== updated
         el.scrollTop = el.scrollHeight
-        return busy
-      }),
-    ).toBe('true')
+      }
+      el.addEventListener('keydown', scrollAfterBreak)
+      return result
+    })
+    await page.keyboard.press('ControlOrMeta+Enter')
+    expect(await scroll.jsonValue()).toEqual({ beforeLayout: true })
     await expect(page.locator('.status-page')).toHaveText(
       `Page ${pageCount + 1} of ${pageCount + 1}`,
     )

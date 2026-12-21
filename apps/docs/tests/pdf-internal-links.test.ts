@@ -139,6 +139,10 @@ describe('collectPdfInternalLinks', () => {
 
   it('resolves destinations after the measured groups are released, including out-of-order groups', () => {
     const pages = mount()
+    for (const page of pages) {
+      const heading = page.querySelector<HTMLElement>('[data-pv-body] [data-idx="5"]')
+      if (heading) heading.dataset.hiddenBookmarks = '_Toc1'
+    }
     const blocks = [{ docxIndex: 9, bookmarks: ['_Ref9'] }]
     const expected = collectPdfInternalLinks(pages, blocks)
     const groups = createPdfLinkCollector(blocks)
@@ -168,10 +172,9 @@ describe('collectPdfInternalLinks', () => {
     ])
   })
 
-  it('falls back to the heading text when the bookmark is unknown', () => {
+  it('does not link an unresolved bookmark to a heading with matching text', () => {
     const pages = mount()
     expect(collectPdfInternalLinks(pages, [{ docxIndex: 9, bookmarks: ['_Ref9'] }])).toEqual([
-      { page: 0, x: 0.1, y: 0.1, w: 0.8, h: 0.05, toPage: 0, toY: 0.7 },
       { page: 0, x: 0.1, y: 0.15, w: 0.8, h: 0.05, toPage: 1, toY: 0.2 },
       { page: 0, x: 0.5, y: 0.25, w: 0.5, h: 0.05, toPage: 1, toY: 0.5 },
       { page: 0, x: 0, y: 0.3, w: 0.2, h: 0.05, toPage: 1, toY: 0.5 },

@@ -15,6 +15,7 @@ import type {
   TableModel,
 } from './types'
 import { escapeXmlAttr, escapeXmlText, findChild, xmlParser, type XNode } from './xml-utils'
+import { parseFieldTree, type FieldFrame } from './field-tree'
 import { resolvePropChangeXml } from './revision-xml'
 import { charIndentsOf, mergeCharIndents } from './parse-props'
 
@@ -536,8 +537,24 @@ export function patchFieldParagraphXml(xml: string, patch: FieldTextPatch): stri
   const tabRe = /<w:tab\s*\/>|<w:tab>\s*<\/w:tab>/g
   let tabMatch: RegExpExecArray | null
   while ((tabMatch = tabRe.exec(xml)) !== null) tabStarts.push(tabMatch.index)
-  const lastTab = tabStarts.length > 0 ? tabStarts[tabStarts.length - 1] : -1
-  if (patch.right !== undefined && lastTab === -1) return xml
+  const pageRef = (fields: FieldFrame[]): FieldFrame | undefined => {
+    for (const field of fields) {
+      if (field.end >= 0 && field.separateEnd >= 0 && /^\s*PAGEREF\s/i.test(field.instr))
+        return field
+      const nested = pageRef(field.children)
+      if (nested) return nested
+    }
+  }
+  const pageField = xml.includes('<w:instrText') ? pageRef(parseFieldTree(xml)) : undefined
+  const simplePage = [
+    ...xml.matchAll(
+      /<w:fldSimple\b[^>]*\bw:instr=["']\s*PAGEREF\s[^"']*["'][^>]*>[\s\S]*?<\/w:fldSimple>/gi,
+    ),
+  ].at(-1)
+  const fieldStart = pageField?.start ?? simplePage?.index
+  const lastTab =
+    tabStarts.filter((position) => fieldStart === undefined || position < fieldStart).at(-1) ?? -1
+  const leftEnd = lastTab >= 0 ? lastTab : (fieldStart ?? xml.length)
   let leftFrom = -1
   if (tabStarts.length >= 2) {
     const firstSeg = nodes
@@ -547,9 +564,17 @@ export function patchFieldParagraphXml(xml: string, patch: FieldTextPatch): stri
       .trim()
     if (/^\S{1,15}$/.test(firstSeg)) leftFrom = tabStarts[0]
   }
-  const leftNodes =
-    lastTab === -1 ? nodes : nodes.filter((node) => node.start > leftFrom && node.start < lastTab)
-  const rightNodes = lastTab === -1 ? [] : nodes.filter((node) => node.start > lastTab)
+  const leftNodes = nodes.filter((node) => node.start > leftFrom && node.start < leftEnd)
+  const rightNodes = pageField
+    ? nodes.filter((node) => node.start > pageField.separateEnd && node.end < pageField.end)
+    : simplePage
+      ? nodes.filter(
+          (node) =>
+            node.start > simplePage.index && node.end < simplePage.index + simplePage[0].length,
+        )
+      : lastTab === -1
+        ? []
+        : nodes.filter((node) => node.start > lastTab)
   if (patch.left !== undefined && leftNodes.length === 0) return xml
   if (patch.right !== undefined && rightNodes.length === 0) return xml
 
@@ -2449,6 +2474,22 @@ function bookmarksXml(ctx: GenerateContext, names: string[] | undefined): string
     .join('')
 }
 
+/** Insert point bookmarks without regenerating the paragraph's existing runs or ranges. */
+export function prependParagraphBookmarks(
+  xml: string,
+  names: string[],
+  ctx: GenerateContext,
+): string {
+  const markers = bookmarksXml(ctx, names)
+  return xml.replace(
+    /(<w:p(?=[\s/>])[^>]*>)(\s*<w:pPr(?:\s[^>]*)?>[\s\S]*?<\/w:pPr>|\s*<w:pPr\b[^>]*\/>)?/,
+    (_whole, open: string, properties: string | undefined) =>
+      open.endsWith('/>')
+        ? open.slice(0, -2) + '>' + markers + '</w:p>'
+        : open + (properties ?? '') + markers,
+  )
+}
+
 export interface TableGenOptions {
   /**
    * Style the first row as a header: light shading plus an empty bold run.
@@ -3178,7 +3219,20 @@ export interface TocEntry {
   level: number
   text: string
   /** page number computed by real pagination (cached text; begin is dirty, so Word still recalculates on open) */
-  pageNo?: number
+  pageNo?: number | string
+  anchor?: string
+  suppressPage?: boolean
+  paragraphProperties?: string
+}
+
+export interface TocFieldOptions {
+  instruction?: string
+  hyperlinks?: boolean
+  separator?: string
+  leader?: TabStop['leader']
+  alignPage?: boolean
+  preserveTabs?: boolean
+  preserveBreaks?: boolean
 }
 
 /**
@@ -3186,31 +3240,65 @@ export interface TocEntry {
  * marked dirty so Word recalculates entries and page numbers on open; the
  * static entry texts serve as the visible result until then.
  */
-export function generateTocFieldXml(entries: TocEntry[]): string[] {
+export function generateTocFieldXml(entries: TocEntry[], options: TocFieldOptions = {}): string[] {
   if (entries.length === 0) return []
   let deepest = 1
   for (const entry of entries) {
     if (entry.level > deepest) deepest = entry.level
   }
   const maxLevel = Math.min(deepest, 9)
-  const pPr = (level: number) =>
-    `<w:pPr><w:pStyle w:val="TOC${Math.min(Math.max(level, 1), 9)}"/>` +
-    '<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9350"/></w:tabs>' +
-    '<w:rPr><w:noProof/></w:rPr></w:pPr>'
-  const entryRuns = (text: string, pageNo?: number) =>
-    `<w:r><w:rPr><w:noProof/></w:rPr><w:t xml:space="preserve">${escapeXmlText(text)}</w:t></w:r>` +
-    '<w:r><w:rPr><w:noProof/></w:rPr><w:tab/></w:r>' +
-    (pageNo !== undefined ? `<w:r><w:rPr><w:noProof/></w:rPr><w:t>${pageNo}</w:t></w:r>` : '')
+  const run = (content: string) => `<w:r><w:rPr><w:noProof/></w:rPr>${content}</w:r>`
+  const text = (value: string) => `<w:t xml:space="preserve">${escapeXmlText(value)}</w:t>`
+  const pPr = (entry: TocEntry) =>
+    entry.paragraphProperties ??
+    `<w:pPr><w:pStyle w:val="TOC${Math.min(Math.max(entry.level, 1), 9)}"/>` +
+      (options.alignPage === false
+        ? ''
+        : `<w:tabs><w:tab w:val="right" w:leader="${escapeXmlAttr(options.leader ?? 'dot')}" w:pos="9350"/></w:tabs>`) +
+      '<w:rPr><w:noProof/></w:rPr></w:pPr>'
+  const entryRuns = (entry: TocEntry) => {
+    const label = run(
+      entry.text
+        .split(/([\t\n])/)
+        .map((part) => {
+          if (part === '\t' && options.preserveTabs) return '<w:tab/>'
+          if (part === '\n' && options.preserveBreaks) return '<w:br/>'
+          return text(part === '\t' || part === '\n' ? ' ' : part)
+        })
+        .join(''),
+    )
+    let result = label
+    if (!entry.suppressPage) {
+      const delimiter = options.separator ?? (options.alignPage === false ? ' ' : undefined)
+      result += run(delimiter === undefined ? '<w:tab/>' : text(delimiter))
+      if (entry.anchor) {
+        result +=
+          run('<w:fldChar w:fldCharType="begin"/>') +
+          run(
+            `<w:instrText xml:space="preserve"> PAGEREF ${escapeXmlText(entry.anchor)} \\h </w:instrText>`,
+          ) +
+          run('<w:fldChar w:fldCharType="separate"/>') +
+          run(text(String(entry.pageNo ?? ' '))) +
+          run('<w:fldChar w:fldCharType="end"/>')
+      } else if (entry.pageNo !== undefined) {
+        result += run(`<w:t>${escapeXmlText(String(entry.pageNo))}</w:t>`)
+      }
+    }
+    return entry.anchor && options.hyperlinks !== false
+      ? `<w:hyperlink w:anchor="${escapeXmlAttr(entry.anchor)}">${result}</w:hyperlink>`
+      : result
+  }
+  const instruction = options.instruction ?? ` TOC \\o "1-${maxLevel}" \\h \\z \\u `
   const begin =
     '<w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r>' +
-    `<w:r><w:instrText xml:space="preserve"> TOC \\o "1-${maxLevel}" \\h \\z \\u </w:instrText></w:r>` +
+    `<w:r><w:instrText xml:space="preserve">${escapeXmlText(instruction)}</w:instrText></w:r>` +
     '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
   const end = '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
 
   return entries.map((entry, i) => {
     const first = i === 0 ? begin : ''
     const last = i === entries.length - 1 ? end : ''
-    return `<w:p>${pPr(entry.level)}${first}${entryRuns(entry.text, entry.pageNo)}${last}</w:p>`
+    return `<w:p>${pPr(entry)}${first}${entryRuns(entry)}${last}</w:p>`
   })
 }
 
@@ -3651,6 +3739,11 @@ function runFragmentXml(run: Run, insideLink: boolean): string {
       `<w:r><w:instrText xml:space="preserve"> XE "${escapeXmlText(term)}" </w:instrText></w:r>` +
       '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
   }
+  if (run.tcInstruction !== undefined)
+    xml +=
+      '<w:r><w:fldChar w:fldCharType="begin"/></w:r>' +
+      `<w:r><w:instrText xml:space="preserve">${escapeXmlText(run.tcInstruction)}</w:instrText></w:r>` +
+      '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
   return xml
 }
 

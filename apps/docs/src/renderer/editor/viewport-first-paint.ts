@@ -2,7 +2,7 @@ import { PAINTED_FRAME_FALLBACK_MS } from '../phased-content'
 
 /** A page mounted inside a frame callback is not painted yet. Leave it a
  * browser paint before starting the remaining main-thread pagination. */
-export function afterInitialViewportPaint(
+export function afterViewportPaint(
   win: Window,
   signal: AbortSignal,
   present: (mounted: () => void) => void,

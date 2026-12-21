@@ -1,5 +1,5 @@
 // Modified for ForaOffice from GenOffice v0.12.852.
-import { clampZoom, notchStep, type ZoomWheelIntent } from '@genoffice/ui/editor'
+import { clampZoom } from '@genoffice/ui/editor'
 
 export const DOCS_ZOOM_MIN = 10
 export const DOCS_ZOOM_MAX = 500
@@ -13,15 +13,21 @@ export function stepDocsZoom(zoom: number, dir: 1 | -1): number {
   return clampDocsZoom(Math.round(zoom) + dir * 10)
 }
 
-/** Word steps 10 percentage points per wheel notch; a pinch stays continuous. */
-export function nextDocsZoom(
-  zoom: number,
-  intent: Exclude<ZoomWheelIntent, null>,
-  deltaY: number,
-): number {
-  if (intent === 'pinch') return clampDocsZoom(zoom - deltaY * 0.6)
-  const dir = intent === 'zoom-in' ? 1 : -1
-  return Math.round(notchStep(zoom / 100, dir, DOCS_ZOOM_MIN / 100, DOCS_ZOOM_MAX / 100) * 100)
+/** Convert each wheel event to percentage points, including coalesced notches. */
+export function docsWheelZoomDelta({
+  deltaMode,
+  deltaY,
+  ctrlKey,
+  metaKey,
+}: Pick<WheelEvent, 'deltaMode' | 'deltaY' | 'ctrlKey' | 'metaKey'>): number {
+  if (deltaMode === 2) return -deltaY * 10
+  if (deltaMode === 1) return (-deltaY * 10) / 3
+  const magnitude = Math.abs(deltaY)
+  // Chromium delivers pinch as a modified pixel delta. Retain fractional input
+  // and scale small integer deltas proportionally for high-resolution wheels.
+  if (ctrlKey && !metaKey && magnitude < 60 && !Number.isInteger(deltaY)) return -deltaY * 0.6
+  const notch = magnitude >= 120 && magnitude % 120 === 0 ? 120 : 100
+  return (-deltaY * 10) / notch
 }
 
 export type ZoomFitMode = 'width' | 'text' | 'page' | 'multi'

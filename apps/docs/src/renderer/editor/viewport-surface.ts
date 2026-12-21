@@ -47,9 +47,11 @@ import {
   caretOnLine,
   extendViewportArrow,
   logicalDirection,
+  viewportLineBoundary,
 } from './viewport-arrow'
 import { mountDocumentPresentation, type DocumentPresentation } from './document-presentation'
 import { installSelectionBar, type SelectionBand } from './selection-bar'
+import type { ViewportPointerSelection } from './viewport-pointer-selection'
 import { multiSelectKey } from './multi-select'
 import { projectViewportDecorations } from './viewport-decorations'
 import {
@@ -114,6 +116,7 @@ export interface ViewportSurfaceOptions {
     'clipboardTextParser' | 'handlePaste' | 'transformPasted' | 'transformPastedHTML'
   > & { beforePaste?: NonNullable<EditorProps['handleDOMEvents']>['paste'] }
   selectionBand?(): SelectionBand | null
+  pointerSelection?: ViewportPointerSelection
   nodeViews?: EditorProps['nodeViews']
   screenPictures?: ScreenPictures
   tableHandles?: {
@@ -128,6 +131,10 @@ export interface ViewportSurfaceOptions {
 export interface ViewportSurface {
   activate(): void
   hitTest(point: { left: number; top: number }): { pos: number; inside: number } | null
+  textPosition(
+    point: { left: number; top: number },
+    element: Element,
+  ): { pos: number; direct: boolean } | undefined
   pageEdge(end: boolean): number | undefined
   reconcile(transactions: readonly Transaction[], retainPaint?: boolean): void
   refreshPresentation(): void
@@ -609,7 +616,7 @@ export function createViewportSurface(
   }
 
   const decorations = (state: EditorState) => {
-    const { editing, geometry, source } = current!
+    const { editing, geometry, source, parked } = current!
     const formatted = [...(options.decorations?.(source, editing) ?? [])]
     if (state.selection instanceof CellSelection)
       state.selection.forEachCell((cell, pos) => {
@@ -625,10 +632,13 @@ export function createViewportSurface(
           formatted.push(Decoration.node(local, local + node.nodeSize, { class: 'selectedCell' }))
       })
     }
-    const clipped = clippedTextSelection(source.selection, editing)
-    if (clipped && !clipped.empty) {
+    // A page can contain the whole paragraph in its editor and clip it to
+    // the lines on that sheet. Paint the projected range on every sheet, even
+    // when both endpoints fit in its editor or focus has moved to another page.
+    const selection = state.selection
+    if (!parked && selection instanceof TextSelection && !selection.empty) {
       formatted.push(
-        Decoration.inline(clipped.from, clipped.to, { class: 'viewport-text-selection' }),
+        Decoration.inline(selection.from, selection.to, { class: 'viewport-text-selection' }),
       )
     }
     return formatted.length ? geometry.add(state.doc, formatted) : geometry
@@ -1023,6 +1033,7 @@ export function createViewportSurface(
       const plugin = multiSelectKey.get(owner.state)
       if (plugin?.props.handleDOMEvents?.mousedown?.call(plugin, owner.view, event)) return true
     }
+    if (options.pointerSelection?.startPress(event)) return true
     const selection = local.state.selection
     pressedRange =
       selection instanceof TextSelection && !selection.empty
@@ -1302,6 +1313,10 @@ export function createViewportSurface(
       )
         return false
       const arrow = arrowDirection(event)
+      if (activeMap()) {
+        const boundary = viewportLineBoundary(editor, current.editing, source.state, event)
+        if (boundary) return moveSelection(boundary)
+      }
       if (
         !event.altKey &&
         !event.metaKey &&
@@ -1602,7 +1617,21 @@ export function createViewportSurface(
         focus: ownerFocusEvent('focus'),
         blur: ownerFocusEvent('blur'),
         mousedown: adoptParkedCaret,
-        click: commitPaintedCaret,
+        click: (local: EditorView, event: MouseEvent) => {
+          const position = options.pointerSelection?.clickedPosition(event)
+          const pos = position === undefined ? undefined : activeMap()?.toLocal(position)
+          // A managed drag suppresses the native mousedown, so ProseMirror
+          // does not invoke its click handlers when the pointer stays in place.
+          if (
+            pos !== undefined &&
+            event.detail === 1 &&
+            local.someProp('handleClick', (handleClick) => handleClick(local, pos, event))
+          ) {
+            event.preventDefault()
+            return true
+          }
+          return commitPaintedCaret(local, event)
+        },
         beforeinput: historyInput,
         compositionstart: startComposition,
         compositionend: finishComposition,
@@ -1618,6 +1647,7 @@ export function createViewportSurface(
         stopSelectionBar = installSelectionBar(options.ownerEditor, {
           dom: view.dom,
           band: options.selectionBand,
+          nearestText,
         })
     }
     const borders = pictureBorders(view, content)
@@ -1651,6 +1681,112 @@ export function createViewportSurface(
     if (!hit || !editing) return null
     const pos = editing.toSource(hit.pos)
     return pos === undefined ? null : { pos, inside: editing.toSource(hit.inside) ?? -1 }
+  }
+  const caretTouchesLine = (local: EditorView, position: number, y: number) =>
+    [1, -1].some((side) => {
+      const { top, bottom } = local.coordsAtPos(position, side)
+      return y >= top && y <= bottom
+    })
+  const textHit = (point: { left: number; top: number }, element: Element) => {
+    const local = view
+    const editing = activeMap()
+    if (!local || !editing || local.dom === element || !local.dom.contains(element)) return
+    const hit = local.posAtCoords(point)
+    if (!hit) return
+    const position = local.state.doc.resolve(hit.pos)
+    if (!position.parent.isTextblock || !local.nodeDOM(position.before())?.contains(element)) return
+    // Positioning can put a paragraph's box over a gap between visual lines.
+    // A browser caret snapped from that gap is not a text hit on this line.
+    if (!caretTouchesLine(local, hit.pos, point.top)) return
+    return editing.toSource(hit.pos)
+  }
+
+  // Chromium may resolve the page root to the first paragraph. Project
+  // whitespace onto a visible text block and then onto one of its laid-out
+  // lines before accepting a caret from the browser.
+  const nearestText = (
+    point: { left: number; top: number },
+    cell?: Element,
+  ): number | undefined => {
+    const editing = activeMap()
+    const local = view
+    if (!editing || !local) return
+    const clip = clipBounds()
+    type Bounds = Pick<DOMRectReadOnly, 'left' | 'right' | 'top' | 'bottom'>
+    const rank = ({ left, right, top, bottom }: Bounds) => ({
+      // Spacing after a visual row belongs to that row until the next begins.
+      row: point.top < top ? 2 : point.top > bottom ? 1 : 0,
+      distance: Math.hypot(
+        Math.max(left - point.left, point.left - right, 0),
+        Math.max(top - point.top, point.top - bottom, 0),
+      ),
+    })
+    type Rank = ReturnType<typeof rank>
+    const closer = (a: Rank, b?: Rank) =>
+      !b || a.row < b.row || (a.row === b.row && a.distance < b.distance)
+    const visibleBounds = ({ left, right, top, bottom }: Bounds): Bounds => ({
+      left,
+      right,
+      top: Math.max(top, clip?.top ?? top),
+      bottom: Math.min(bottom, clip?.bottom ?? bottom),
+    })
+    let nearest: ({ element: HTMLElement; pos: number; bounds: Bounds } & Rank) | undefined
+    local.state.doc.descendants((node, pos) => {
+      if (!node.isTextblock) return
+      const element = local.nodeDOM(pos)
+      if (
+        !(element instanceof HTMLElement) ||
+        (cell && !cell.contains(element)) ||
+        window.getComputedStyle(element).visibility === 'hidden'
+      )
+        return false
+      const bounds = visibleBounds(element.getBoundingClientRect())
+      if (bounds.bottom <= bounds.top || bounds.right <= bounds.left) return false
+      const candidate = rank(bounds)
+      if (closer(candidate, nearest)) nearest = { element, pos, bounds, ...candidate }
+      return false
+    })
+    if (!nearest) return
+    const { element, pos, bounds } = nearest
+    const clamp = (value: number, min: number, max: number) => {
+      const inset = Math.min(0.5, (max - min) / 2)
+      return Math.max(min + inset, Math.min(max - inset, value))
+    }
+    const probe = ({ left, right, top, bottom }: Bounds) => {
+      const y = clamp(point.top, top, bottom)
+      const hit = local.posAtCoords({
+        left: clamp(point.left, left, right),
+        top: y,
+      })
+      const $hit = hit && local.state.doc.resolve(hit.pos)
+      if ($hit?.parent.isTextblock && $hit.before() === pos && caretTouchesLine(local, $hit.pos, y))
+        return editing.toSource($hit.pos)
+    }
+    const direct = probe(bounds)
+    if (direct !== undefined) return direct
+
+    // Block boxes can include paragraph spacing and unpainted lines of a
+    // continued paragraph. Use an actual visible inline rect for those gaps.
+    const range = element.ownerDocument.createRange()
+    range.selectNodeContents(element)
+    let line: ({ bounds: Bounds } & Rank) | undefined
+    for (const rect of range.getClientRects()) {
+      const fragment = visibleBounds(rect)
+      if (fragment.bottom <= fragment.top || fragment.right <= fragment.left) continue
+      const candidate = rank(fragment)
+      if (closer(candidate, line)) line = { bounds: fragment, ...candidate }
+    }
+    if (line) return probe(line.bounds)
+    if (local.state.doc.nodeAt(pos)?.content.size === 0) return editing.toSource(pos + 1)
+  }
+  const textPosition: ViewportSurface['textPosition'] = (point, element) => {
+    const direct = textHit(point, element)
+    if (direct != null) return { pos: direct, direct: true }
+    // Cell padding and a row-spanning cell's empty area still belong to the
+    // pressed cell. A closer paragraph in an adjacent row must not win.
+    const cell = element.closest('td,th')
+    const pos = nearestText(point, cell && view?.dom.contains(cell) ? cell : undefined)
+    if (pos !== undefined) return { pos, direct: false }
   }
   const nodeDOM = (position: number, editing = activeMap()) => {
     const local =
@@ -1790,6 +1926,7 @@ export function createViewportSurface(
   return {
     activate,
     hitTest,
+    textPosition,
     pageEdge(end) {
       if (!current || !activeMap()) return
       const blocks = current.content.blocks

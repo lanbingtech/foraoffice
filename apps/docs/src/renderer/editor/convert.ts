@@ -2414,8 +2414,15 @@ export function runsToInline(runs: Run[], commentEndOffsets?: Record<string, num
         },
       })
     }
-    if (run.xeTerm !== undefined) {
-      nodes.push({ type: 'docXeMark', ...atomMarks, attrs: { term: run.xeTerm } })
+    if (run.xeTerm !== undefined || run.tcInstruction !== undefined) {
+      nodes.push({
+        type: 'docXeMark',
+        ...atomMarks,
+        attrs:
+          run.tcInstruction === undefined
+            ? { term: run.xeTerm ?? '' }
+            : { term: run.xeTerm ?? '', tcInstruction: run.tcInstruction },
+      })
     }
   }
   finishRun()
@@ -3004,6 +3011,20 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
         usedIndexes.add(idx)
         mapAnchor(idx)
         const original = originalByIndex.get(idx)!
+        if (node.attrs?.genXml) {
+          changedCount++
+          const field = node.attrs.fieldDisplay as FieldDisplay | null
+          const xml = String(node.attrs.genXml)
+          pushBlock({
+            kind: 'xml',
+            docxIndex: idx,
+            xml:
+              field?.kind === 'tocLine' && field.right
+                ? patchFieldParagraphXml(xml, { right: field.right })
+                : xml,
+          })
+          continue
+        }
         if (original.blockRevision && !revision && original.originalXml) {
           changedCount++
           pushBlock({ kind: 'xml', xml: unwrapBlockRevisionXml(original.originalXml) })
@@ -3384,17 +3405,30 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
     const generated = pmNodeToGeneratedBlock(node)
     const idx = node.attrs?.docxIndex as number | null
     const original = idx !== null && idx !== undefined ? originalByIndex.get(idx) : undefined
+    const existingHiddenBookmarks = new Set(original?.hiddenBookmarks ?? [])
+    const addedBookmarks = generated.hiddenBookmarks?.filter(
+      (name) => !existingHiddenBookmarks.has(name),
+    )
+    const canPreserveBookmarkRanges =
+      !!addedBookmarks?.length &&
+      [...existingHiddenBookmarks].every((name) => generated.hiddenBookmarks?.includes(name))
     if (
       original &&
       !usedIndexes.has(idx!) &&
       node.attrs?.sectionBoundary !== false &&
       signatureOfBlock(
         original.imageParagraph ? { ...original, ...original.imageParagraph } : original,
-      ) === signatureOfGenerated(generated)
+      ) ===
+        signatureOfGenerated(
+          canPreserveBookmarkRanges
+            ? { ...generated, hiddenBookmarks: original.hiddenBookmarks }
+            : generated,
+        )
     ) {
       usedIndexes.add(idx!)
       mapAnchor(idx!)
-      pushBlock({ kind: 'original', docxIndex: idx! })
+      if (canPreserveBookmarkRanges) changedCount++
+      pushBlock({ kind: 'original', docxIndex: idx!, addedBookmarks })
     } else {
       changedCount++
       // an in-place edit consumes its original anchor: it is replaced, not
@@ -3445,6 +3479,7 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
         kind: 'xml',
         xml: side === 'open' ? add + xml : xml + add,
         docxIndex: emit.idx,
+        addedBookmarks: sb.addedBookmarks,
         ...(sb.revision ? { revision: sb.revision } : {}),
       }
     } else if (sb.kind === 'generated') {
@@ -3473,6 +3508,7 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
         kind: 'xml',
         xml: before ? frag + xml : xml + frag,
         docxIndex: sb.docxIndex,
+        addedBookmarks: sb.addedBookmarks,
         ...(sb.revision ? { revision: sb.revision } : {}),
       }
     } else if (sb.kind === 'generated') {
@@ -4485,6 +4521,7 @@ export function inlineToRuns(content: PmNode[]): Run[] {
         prev &&
         (prev.noteRef ||
           prev.xeTerm !== undefined ||
+          prev.tcInstruction !== undefined ||
           prev.math ||
           prev.sym ||
           prev.ruby ||
@@ -4510,7 +4547,12 @@ export function inlineToRuns(content: PmNode[]): Run[] {
       continue
     }
     if (node.type === 'docXeMark') {
-      runs.push({ ...atomBase(node), text: '', xeTerm: String(node.attrs?.term ?? '') })
+      const tcInstruction = node.attrs?.tcInstruction as string | null
+      runs.push({
+        ...atomBase(node),
+        text: '',
+        ...(tcInstruction ? { tcInstruction } : { xeTerm: String(node.attrs?.term ?? '') }),
+      })
       continue
     }
     if (node.type === 'docInlineMath') {
@@ -4759,6 +4801,7 @@ function mergeRuns(runs: Run[]): Run[] {
       prev?.emptySdtXml ||
       run.noteRef ||
       run.xeTerm !== undefined ||
+      run.tcInstruction !== undefined ||
       run.instrField !== undefined ||
       run.sdtCheckboxXml !== undefined ||
       run.math ||
@@ -4767,6 +4810,7 @@ function mergeRuns(runs: Run[]): Run[] {
       run.image ||
       prev?.noteRef ||
       prev?.xeTerm !== undefined ||
+      prev?.tcInstruction !== undefined ||
       prev?.instrField !== undefined ||
       prev?.sdtCheckboxXml !== undefined ||
       prev?.math ||
@@ -4816,6 +4860,7 @@ function runStyleKey(run: Run): string {
     revisionKey(run),
     run.noteRef ? [run.noteRef.kind, run.noteRef.id] : null,
     run.xeTerm ?? null,
+    run.tcInstruction ?? null,
     run.refField ?? null,
     run.instrField ?? null,
     run.fldBeginXml ?? null,
@@ -4901,6 +4946,7 @@ function normalizedRuns(runs: Run[]): unknown[] {
           revisionKey(r),
           r.noteRef ? [r.noteRef.kind, r.noteRef.id] : null,
           r.xeTerm ?? null,
+          r.tcInstruction ?? null,
           r.refField ?? null,
           r.instrField ?? null,
           r.zoteroFieldPart ?? null,

@@ -14,8 +14,10 @@ import { createModelMeasureWindow, reuseModelMeasureOffsets } from './editor/mod
 import {
   modelViewportPages,
   type ModelViewportBody,
+  prepareVisibleModelPages,
   readModelViewportPage,
   readRetainedModelViewportPage,
+  visibleLayoutThrough,
 } from './editor/model-viewport-layout'
 import { locateModelViewportTarget } from './editor/model-viewport-navigation'
 import { configureLayoutEnvironment } from './model-layout-environment'
@@ -30,7 +32,12 @@ import {
   type WirePageSettings,
 } from './model-layout-protocol'
 import type { ModelFlowSource } from './pagination-model'
-import { sameLayoutValue, sameRemeasurePlan, type ModelLayoutSeed } from './pagination-model-edit'
+import {
+  paragraphReplacement,
+  sameLayoutValue,
+  sameRemeasurePlan,
+  type ModelLayoutSeed,
+} from './pagination-model-edit'
 import {
   paginateModelDocument,
   paginateTablePrefix,
@@ -618,7 +625,7 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
           })
         }
         send({
-          type: 'grid-paint',
+          type: 'viewport-paint',
           revision: begin.revision,
           basePublication: gridBase.publication,
           pages: preparedPages,
@@ -637,19 +644,39 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
     const source = sourceFor(signal)
     try {
       const previous = gridBase ?? completed[0]
+      const visible = begin.visiblePages
+      const frames =
+        begin.stageVisible &&
+        visible?.length &&
+        previous &&
+        previous.publication === begin.basePublication &&
+        previous.fontEpoch === fontEpoch &&
+        sameLayoutSettings(previous.begin, begin)
+          ? modelViewportPages(previous.layout, settings, init!.fallback)
+          : undefined
+      const through =
+        previous && frames && visible
+          ? visibleLayoutThrough(previous.layout, frames, visible, source.doc)
+          : undefined
+      const structural = previous && paragraphReplacement(previous.layout.document, source.doc)
       // An unedited node can receive different contextual spacing or note metadata.
       const compatible =
         previous &&
         previous.fontEpoch === fontEpoch &&
         sameLayoutSettings(previous.begin, begin) &&
-        previous.items.length === items.length &&
+        (structural || previous.items.length === items.length) &&
         (gridBase ||
-          previous.items.every(
-            (old, i) =>
-              old === items[i] ||
-              (sameLayoutValue(old.meta, items[i].meta) &&
-                sameRemeasurePlan(old.node, items[i].node, old.plan, items[i].plan)),
-          ))
+          items.every((item, i) => {
+            if (structural && i >= structural.from && i < structural.to) return true
+            const oldIndex =
+              structural && i >= structural.to ? i + structural.oldTo - structural.to : i
+            const old = previous.items[oldIndex]
+            return (
+              old === item ||
+              (sameLayoutValue(old.meta, item.meta) &&
+                sameRemeasurePlan(old.node, item.node, old.plan, item.plan))
+            )
+          }))
       let natural: ModelLayoutSeed | undefined
       const complete = await paginateModelDocument(
         source,
@@ -668,7 +695,35 @@ export function runModelLayoutPort(port: MessagePort, disposed: () => void) {
         begin.prefix
           ? (layout) => publish(begin, signal, layout, settings, sourceFor, true)
           : undefined,
-        { retainPaint: true },
+        {
+          retainPaint: true,
+          visible:
+            previous && frames && visible && through !== undefined
+              ? {
+                  through,
+                  async publish(layout) {
+                    const pages = await prepareVisibleModelPages(
+                      source,
+                      layout,
+                      previous.layout,
+                      frames,
+                      visible,
+                      settings,
+                      init!.fallback,
+                      init!.mirrorMargins,
+                    )
+                    signal.throwIfAborted()
+                    if (pages)
+                      send({
+                        type: 'viewport-paint',
+                        revision: begin.revision,
+                        basePublication: previous.publication,
+                        pages,
+                      })
+                  },
+                }
+              : undefined,
+        },
       )
       const keyboardBoundaries = await measureLayoutKeyboardBoundaries(
         { ...source, rowFills: complete.rowFills },

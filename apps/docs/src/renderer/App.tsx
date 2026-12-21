@@ -43,6 +43,7 @@ import { DOMParser as PmDOMParser, Slice as PmSlice } from '@tiptap/pm/model'
 import {
   EditorState,
   NodeSelection,
+  Selection,
   TextSelection,
   type Command,
   type Transaction,
@@ -52,7 +53,6 @@ import {
   ImageViewer,
   aiPanelInitiallyOpen,
   rememberAiPanelOpen,
-  createZoomWheelClassifier,
   useAiSidebarEnabled,
 } from '@genoffice/ui/editor'
 import { commentAnchors, commentIdsAt, wordRangeAtCaret } from './editor/comments'
@@ -62,7 +62,10 @@ import {
   toggleAllFieldCodes,
   type FieldRange,
 } from './editor/field-codes'
-import { linkTarget } from './editor/link-actions'
+import { documentBookmarks, linkTarget, tocLinkAnchor } from './editor/link-actions'
+import { revealDocumentSelection } from './editor/document-presentation'
+import { editToc, hasTocAt, type TocAction } from './editor/toc-fields'
+import { TocUpdateDialog } from './components/TocDialog'
 import { FieldDialog } from './components/FieldDialog'
 import { DocumentCanvas } from './components/DocumentCanvas'
 import { locatePageLead } from './editor/page-lead-anchor'
@@ -258,7 +261,7 @@ import {
   type LineAnchor,
   hfPartWidthPx,
   buildPageCuts,
-  headingPagesOf,
+  headingPageLabelsOf,
   pageCutSignature,
   applyGapLedger,
   pagePaperEdges,
@@ -661,7 +664,7 @@ import {
   clampDocsZoom,
   DOCS_ZOOM_MAX,
   DOCS_ZOOM_MIN,
-  nextDocsZoom,
+  docsWheelZoomDelta,
   stepDocsZoom,
   type ZoomFitMode,
 } from './wheel-zoom'
@@ -2537,31 +2540,38 @@ export function App({
     return () => cancelRespellKick()
   }, [editor, spellcheck, spellcheckActive, respellNonce])
 
-  // Ctrl/⌘+wheel zoom: Chromium delivers a trackpad pinch as ctrlKey wheel
-  // events with small fractional deltas (kept continuous), while a mouse notch
-  // steps ten percentage points. Must be non-passive to preventDefault.
-  // The viewport point under the cursor is stashed for the zoom layout effect
-  // below so the content there stays put (public #238); set only when the zoom
-  // actually changes, else a clamped tick would leave a stale anchor behind.
+  // Accumulate every Ctrl/⌘+wheel delta and commit at most once per frame.
   const zoomAnchorRef = useRef<{ vx: number; vy: number } | null>(null)
   useEffect(() => {
-    const zoomWheel = createZoomWheelClassifier()
+    let frame = 0
+    let delta = 0
+    let pointer: { x: number; y: number } | undefined
+    const flush = () => {
+      frame = 0
+      const amount = delta
+      delta = 0
+      const rect = scrollContainerRef.current?.getBoundingClientRect()
+      const anchor =
+        rect && pointer ? { vx: pointer.x - rect.left, vy: pointer.y - rect.top } : null
+      setZoom((zoom) => {
+        const next = clampDocsZoom(zoom + amount)
+        if (next !== zoom) zoomAnchorRef.current = anchor
+        return next
+      })
+    }
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey && !e.metaKey) return
       if (!(e.target as HTMLElement | null)?.closest?.('.editor-scroll')) return
       e.preventDefault()
-      const intent = zoomWheel.feed(e, e.timeStamp)
-      if (!intent) return
-      const rect = scrollContainerRef.current?.getBoundingClientRect()
-      const anchor = rect ? { vx: e.clientX - rect.left, vy: e.clientY - rect.top } : null
-      setZoom((z) => {
-        const next = nextDocsZoom(z, intent, e.deltaY)
-        if (next !== z) zoomAnchorRef.current = anchor
-        return next
-      })
+      delta += docsWheelZoomDelta(e)
+      pointer = { x: e.clientX, y: e.clientY }
+      if (!frame) frame = requestAnimationFrame(flush)
     }
     window.addEventListener('wheel', onWheel, { passive: false })
-    return () => window.removeEventListener('wheel', onWheel)
+    return () => {
+      cancelAnimationFrame(frame)
+      window.removeEventListener('wheel', onWheel)
+    }
   }, [])
 
   // Keep the document point under the anchor (cursor for wheel zoom, viewport
@@ -3614,10 +3624,15 @@ export function App({
     [editor, fieldValue],
   )
 
-  /** F9: recompute all inline field caches (PAGE/NUMPAGES/date-time/file name); REF/TOC are recomputed when Word opens the file */
+  const [tocUpdate, setTocUpdate] = useState<{ editor: Editor; pos: number } | null>(null)
+  /** F9 updates the selected TOC or refreshes supported inline fields. */
   const updateFields = useCallback(() => {
     if (!editor) return
     const { state, view } = editor
+    if (editor.isEditable && hasTocAt(state.doc, doc?.parsed.blocks ?? [], state.selection.from)) {
+      setTocUpdate({ editor, pos: state.selection.from })
+      return
+    }
     const { tr, count } = refreshFieldValues(state, fieldValue)
     if (!count) {
       setStatus((t) => t('appNoFieldsToUpdate'))
@@ -3625,7 +3640,7 @@ export function App({
     }
     view.dispatch(tr)
     setStatus((t) => t('appFieldsUpdated', { n: count }))
-  }, [editor, fieldValue])
+  }, [editor, fieldValue, doc])
 
   // editorRef: lets the handlePaste closure (the useEditor config exists before the instance) reach the instance
   useEffect(() => {
@@ -5033,7 +5048,7 @@ export function App({
                 tr,
                 headings,
                 displays,
-                tocBookmarkPages(doc.parsed.blocks, layout),
+                tocBookmarkPages(doc.parsed.blocks, layout, current.doc),
               )
             ) {
               modelOwner.dispatch(tr.setMeta('addToHistory', false))
@@ -5157,25 +5172,43 @@ export function App({
     showNativeBody,
   ])
 
-  // real TOC page-number backfill: each heading's (docHeading) page from the
-  // current pass's PageCut list. Returns page numbers matching docHeadings in
-  // document order 1:1; null when not computable (page numbers left blank).
-  const headingPages = useCallback((): Array<number | undefined> | null => {
-    if (!editor || !section) return null
-    const layout = layoutNow()
-    if (!layout || layout.cuts.length === 0) return null
-    if (modelOwner && layout.pageStarts?.document !== editor.state.doc) return null
-    const { pages, misses } = headingPagesOf(
-      layout.blocks,
-      layout.cuts,
-      collectHeadings(editor.state.doc, editor.storage.listNumbering?.styles).map((h) =>
-        modelOwner ? h.pos : (editor.view.nodeDOM(h.pos) as HTMLElement | null),
-      ),
-    )
-    const dbg = (window as unknown as { __pageDebug?: Record<string, unknown> }).__pageDebug
-    if (dbg) dbg.headingPageMisses = ((dbg.headingPageMisses as number) ?? 0) + misses
-    return pages
-  }, [editor, section, layoutNow, modelOwner])
+  const headingPages = useCallback(
+    (positions: readonly number[]) => {
+      if (!editor || !section) return null
+      const layout = pageLayoutRef.current
+      if (!layout?.cuts.length) return null
+      if (modelOwner && layout.pageStarts?.document !== editor.state.doc) return null
+      return headingPageLabelsOf(
+        layout.blocks,
+        layout.cuts,
+        positions.map((pos) =>
+          modelOwner ? pos : (editor.view.nodeDOM(pos) as HTMLElement | null),
+        ),
+      )
+    },
+    [editor, section, modelOwner],
+  )
+
+  const runTocAction = useCallback(
+    (action: TocAction, pos: number) => {
+      if (!editor || !editor.isEditable) return
+      const tr = editor.state.tr
+      const changed = editToc(
+        tr,
+        {
+          originals: doc?.parsed.blocks,
+          styles: editor.storage.listNumbering?.styles,
+          pages: headingPages,
+          label: t('ribbonTocFieldLabel'),
+        },
+        action,
+        pos,
+      )
+      if (changed && tr.docChanged) editor.view.dispatch(tr)
+      editor.commands.focus()
+    },
+    [doc, editor, headingPages],
+  )
 
   // status-bar page number: real page slicing (same algorithm as the pagination preview). Edits remeasure with debounce; scrolling only relocates
   useEffect(() => {
@@ -5887,7 +5920,11 @@ export function App({
           return formatPageNumber(nums[idx - 1] ?? idx, fmt)
         })
         const tr = editor.state.tr
-        const pageOfBookmark = tocBookmarkPages(doc?.parsed.blocks ?? [], { blocks, cuts })
+        const pageOfBookmark = tocBookmarkPages(
+          doc?.parsed.blocks ?? [],
+          { blocks, cuts },
+          editor.state.doc,
+        )
         if (applyTocPageDisplays(editor.state.doc, tr, headings, displays, pageOfBookmark))
           tocUpdate = tr
       }
@@ -6759,9 +6796,18 @@ export function App({
         // The commit may replace a TOC NodeView. Apply bookmark displays to
         // the mounted field, keeping the file's cached result on pristine open.
         if (viewMode === 'print' && !readMode && slices.length > 0) {
-          const lines = pm.querySelectorAll<HTMLElement>('.doc-toc-line[data-toc-anchor]')
+          const lines = pm.querySelectorAll<HTMLElement>(
+            '.doc-toc-line[data-toc-anchor], .doc-toc-line[data-toc-page-ref]',
+          )
           if (lines.length)
-            backfillTocAnchors(lines, doc.parsed.blocks, { blocks, cuts }, dirtyRef.current)
+            backfillTocAnchors(
+              lines,
+              doc.parsed.blocks,
+              { blocks, cuts },
+              dirtyRef.current,
+              undefined,
+              editor.state.doc,
+            )
         }
         if (
           viewMode === 'print' &&
@@ -8024,39 +8070,29 @@ export function App({
     updateDarkPage,
   ])
 
-  // Resolve the bookmark anchor against the original block XML, fall back to
-  // matching the heading text of a TOC entry.
   const jumpToAnchor = useCallback(
-    (anchor: string, tocTitle = '') => {
-      let target: Element | null = null
-      if (anchor && doc) {
-        const block = doc.parsed.blocks.find((b) => b.originalXml?.includes(`w:name="${anchor}"`))
-        if (block && block.docxIndex !== null) {
-          target = document.querySelector(`.ProseMirror [data-idx="${block.docxIndex}"]`)
-        }
+    async (anchor: string) => {
+      if (!editor) return
+      const initial = editor.state.doc
+      if (!documentBookmarks(initial).has(anchor) && isPhasedContentPending()) {
+        await waitForFullContent()
+        if (editor.isDestroyed) return
       }
-      const title = tocTitle.replace(/\s+/g, '')
-      if (!target && title) {
-        target =
-          [
-            ...document.querySelectorAll(
-              '.ProseMirror h1, .ProseMirror h2, .ProseMirror h3, .ProseMirror h4, .ProseMirror h5, .ProseMirror h6',
-            ),
-          ].find((h) => (h.textContent ?? '').replace(/\s+/g, '') === title) ?? null
-      }
-      target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      const source = editor.state.doc
+      const pos = documentBookmarks(source).get(anchor)
+      const selection =
+        pos === undefined ? Selection.atStart(source) : TextSelection.near(source.resolve(pos), 1)
+      revealDocumentSelection(editor, selection, { focus: true, align: 'start' })
     },
-    [doc],
+    [editor],
   )
 
   /** ⌘-click / Open Hyperlink: browser for http(s) (main-process openExternal), in-document jump for #bookmark */
   const openLink = useCallback(
-    (href: string, tocTitle = '') => {
+    (href: string) => {
       const target = linkTarget(href)
       if (target?.kind === 'external') window.open(target.url)
-      else if (target?.kind === 'anchor' || tocTitle) {
-        jumpToAnchor(target?.kind === 'anchor' ? target.name : '', tocTitle)
-      }
+      else if (target?.kind === 'anchor') void jumpToAnchor(target.name)
     },
     [jumpToAnchor],
   )
@@ -8090,8 +8126,8 @@ export function App({
         return
       }
       if (!mod) return
-      const line = (e.target as HTMLElement).closest('.doc-toc-line') as HTMLElement | null
-      if (line) jumpToAnchor(line.dataset.tocAnchor ?? '', line.dataset.tocTitle ?? '')
+      const anchor = tocLinkAnchor(e.target as HTMLElement)
+      if (anchor) void jumpToAnchor(anchor)
     },
     [comments, openLink, jumpToAnchor],
   )
@@ -8180,6 +8216,7 @@ export function App({
             return nodePos === -1
           })
           if (nodePos !== -1) {
+            pos = nodePos
             const tr = editor.state.tr.setSelection(NodeSelection.create(editor.state.doc, nodePos))
             editor.view.dispatch(tr)
             selectedNode = true
@@ -8197,17 +8234,14 @@ export function App({
         }
       }
       const anchorEl = (e.target as HTMLElement).closest('a[href]') as HTMLAnchorElement | null
-      const tocLine = (e.target as HTMLElement).closest('.doc-toc-line') as HTMLElement | null
+      const tocAnchor = tocLinkAnchor(e.target as HTMLElement)
       const link = anchorEl
         ? { href: anchorEl.getAttribute('href') ?? '' }
-        : tocLine
-          ? {
-              href: `#${tocLine.dataset.tocAnchor ?? ''}`,
-              toc: true,
-              tocTitle: tocLine.dataset.tocTitle ?? '',
-            }
+        : tocAnchor
+          ? { href: `#${tocAnchor}`, toc: true }
           : null
-      setCtxMenu({ x, y, seq, pos, imageSrc, link })
+      const tocEntry = !!(e.target as HTMLElement).closest('.doc-toc-line')
+      setCtxMenu({ x, y, seq, pos, imageSrc, link, tocEntry })
     },
     [readMode, isProtected, commentsAllowed, editor],
   )
@@ -10897,6 +10931,12 @@ export function App({
           onClose={() => setShowZoomDialog(false)}
         />
       )}
+      {tocUpdate && tocUpdate.editor === editor && (
+        <TocUpdateDialog
+          onClose={() => setTocUpdate(null)}
+          onUpdate={(mode) => runTocAction(mode, tocUpdate.pos)}
+        />
+      )}
       {showTcOptions && (
         <TrackChangesOptionsDialog
           options={tcOptions}
@@ -10937,8 +10977,12 @@ export function App({
           onAdjustListIndents={() => setListDialog('indents')}
           onChangeListLevel={changeListLevel}
           onUpdateFields={updateFields}
+          onUpdateToc={() =>
+            setTocUpdate({ editor, pos: ctxMenu.pos ?? editor.state.selection.from })
+          }
+          onRemoveToc={() => runTocAction('remove', ctxMenu.pos ?? editor.state.selection.from)}
           onEditField={setFieldEdit}
-          onOpenLink={(href) => openLink(href, ctxMenu.link?.tocTitle)}
+          onOpenLink={openLink}
           onRespell={() => requestAnimationFrame(() => setRespellNonce((n) => n + 1))}
           onTableDialog={ribbonActions.onTableDialog}
           sectionContentWidthPx={tableSectionWidthPx}

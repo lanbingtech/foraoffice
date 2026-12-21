@@ -23,7 +23,7 @@ import {
 import { inlinePictureCaretPlugin } from './inline-picture-caret'
 import { COMMIT_GEOMETRY, HOLD_GEOMETRY_PAINT, dragPaperAt } from './geometry-edit'
 import { captureDragScroll, trackMouseGesture } from './mouse-gesture'
-import { createDragGuide } from './drag-guide'
+import { createDragGuide, createDrawingResizePreview } from './drag-guide'
 import { selectBoxAt, selectedBoxPlugin } from './selected-box'
 import { drawingChildInteraction } from './drawing-child-interaction'
 import {
@@ -513,7 +513,10 @@ export const DocXeMark = Node.create({
   atom: true,
   selectable: true,
   addAttributes() {
-    return { term: { default: '' } }
+    return {
+      term: { default: '' },
+      tcInstruction: { default: null, parseHTML: (el) => el.getAttribute('data-tc-instruction') },
+    }
   },
   parseHTML() {
     return [{ tag: 'span[data-xe-term]' }]
@@ -523,8 +526,9 @@ export const DocXeMark = Node.create({
       'span',
       {
         'data-xe-term': String(node.attrs.term),
+        'data-tc-instruction': node.attrs.tcInstruction,
         class: 'doc-xe-mark',
-        title: t('editorIndexEntry', { term: String(node.attrs.term) }),
+        title: node.attrs.tcInstruction ?? t('editorIndexEntry', { term: String(node.attrs.term) }),
       },
     ]
   },
@@ -6516,9 +6520,8 @@ function imageResizePlugin(dragDocument?: FloatingObjectDragDocument): Plugin {
             event.preventDefault()
             view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, boxPos)))
 
-            const zoomEl = document.querySelector('.doc-zoom') as HTMLElement | null
+            const zoomEl = boxWrapper.closest<HTMLElement>('.doc-zoom')
             const zoom = displayedCanvasScale(zoomEl)
-            const startRect = boxEl.getBoundingClientRect()
             const startW = parseFloat(getComputedStyle(boxEl).width) || boxes[0].widthPx || 189
             const startH = parseFloat(getComputedStyle(boxEl).height) || boxes[0].heightPx || 113
             const startX = event.clientX
@@ -6530,27 +6533,30 @@ function imageResizePlugin(dragDocument?: FloatingObjectDragDocument): Plugin {
               w: Math.max(24, startW + (e.clientX - startX) / zoom),
               h: lockH ? startH : Math.max(8, startH + (e.clientY - startY) / zoom),
             })
-            const guide = createDragGuide(
-              boxEl.ownerDocument,
-              'outline',
-              startRect.left,
-              startRect.top,
-              startRect.width,
-              startRect.height,
+            const initialDocument = view.state.doc
+            const owner = boxEl.ownerDocument.defaultView ?? window
+            const { update, paint, release } = createDrawingResizePreview(
+              boxEl,
+              startW,
+              startH,
+              zoom,
             )
-            const dragDocument = view.state.doc
+            const currentGesture = () =>
+              !view.isDestroyed && view.state.doc === initialDocument && view.dom.contains(boxEl)
             const onMove = (e: MouseEvent) => {
+              if (!currentGesture()) return release()
               const { w, h } = sizeAt(e)
-              guide.show(0, 0, w * zoom, h * zoom)
+              update(w, h)
             }
             const onUp = (e: MouseEvent) => {
-              guide.remove()
-              if (view.isDestroyed || view.state.doc !== dragDocument) return
-              const { w, h } = sizeAt(e)
+              if (!currentGesture()) return release()
               const node = view.state.doc.nodeAt(boxPos)
-              if (!node) return
-              const box = (node.attrs.textboxes as TextboxDisplay[] | null)?.[0]
-              if (!box) return
+              const box = (node?.attrs.textboxes as TextboxDisplay[] | null)?.[0]
+              if (!node || !box) {
+                release()
+                return
+              }
+              const { w, h } = sizeAt(e)
               // straight lines keep their zero-height extent: never give them a heightPx
               const next = lockH
                 ? { ...box, widthPx: Math.round(w) }
@@ -6560,14 +6566,21 @@ function imageResizePlugin(dragDocument?: FloatingObjectDragDocument): Plugin {
                     heightPx: Math.round(h),
                     minHeightPx: Math.round(h),
                   }
-              view.dispatch(
-                view.state.tr.setNodeMarkup(boxPos, undefined, {
-                  ...node.attrs,
-                  textboxes: [next],
-                }),
-              )
+              const change = view.state.tr.setNodeMarkup(boxPos, undefined, {
+                ...node.attrs,
+                textboxes: [next],
+              })
+              const source = dragDocument?.readState().doc
+              if (!source) release()
+              else {
+                update(w, h)
+                paint()
+                change.setMeta(COMMIT_GEOMETRY, true).setMeta(HOLD_GEOMETRY_PAINT, { release })
+              }
+              view.dispatch(change)
+              if (source && source === dragDocument?.readState().doc) release()
             }
-            trackMouseGesture(window, { move: onMove, commit: onUp, cancel: guide.remove })
+            trackMouseGesture(owner, { move: onMove, commit: onUp, cancel: release })
             return true
           }
           const handle = target.closest('.img-resize-handle') as HTMLElement | null

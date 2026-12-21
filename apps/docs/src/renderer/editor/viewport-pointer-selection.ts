@@ -8,30 +8,57 @@ import {
   tableEditingKey,
 } from '@tiptap/pm/tables'
 import type { AuthoredDocument } from './authored-document'
+import { multiSelectKey } from './multi-select'
 import { sourceCompositionKey } from './source-composition'
 import { leadingCellAt, rowBorderAt } from './table-border-hover'
 import type { ViewportSurface } from './viewport-surface'
+import { wordUnitAt } from './dblclick-word'
 
-/** A native drag is confined to its contenteditable. Resolve both endpoints
- * in the owner's document so a table split across pages remains one table. */
+type SelectionUnit = 'character' | 'word' | 'paragraph'
+
+export interface ViewportPointerSelection {
+  startPress(event: MouseEvent): boolean
+  clickedPosition(event: MouseEvent): number | undefined
+}
+
+function unitAt(pos: ResolvedPos, unit: SelectionUnit): readonly [number, number] {
+  if (!pos.parent.isTextblock || unit === 'character') return [pos.pos, pos.pos]
+  if (unit === 'paragraph') return [pos.start(), pos.end()]
+  const leaf = '\ufffc'
+  const text = pos.parent.textBetween(0, pos.parent.content.size, leaf, leaf)
+  const word = wordUnitAt(text, Math.min(pos.parentOffset, text.length - 1))
+  return word ? [pos.start() + word[0], pos.start() + word[1]] : [pos.pos, pos.pos]
+}
+
+/** Resolve drag endpoints in the owner document, including within a page with
+ * absolutely positioned text and across pages of a split table. */
 export function installViewportPointerSelection(
-  canvas: HTMLElement,
+  scroller: HTMLElement,
   owner: Pick<AuthoredDocument, 'read' | 'dispatch'>,
-  surfaceAt: (element: Element) => ViewportSurface | undefined,
+  surfaceAt: (
+    element: Element,
+    point?: { left: number; top: number },
+  ) => ViewportSurface | undefined,
   lifetime: AbortSignal,
-): void {
-  const doc = canvas.ownerDocument
+): ViewportPointerSelection {
+  const doc = scroller.ownerDocument
   const events = { capture: true, signal: lifetime }
   let drag:
     | {
-        start: ViewportSurface
         document: EditorState['doc']
+        surface: ViewportSurface
+        unit: SelectionUnit
+        origin: readonly [number, number]
         anchor: number
+        head: number
+        x: number
+        y: number
+        moved: boolean
         anchorCell: ResolvedPos | null
         selectingCells: boolean
-        crossed: boolean
       }
     | undefined
+  let click: { target: EventTarget | null; position: number } | undefined
   const cancel = () => {
     const selectingCells = drag?.selectingCells
     drag = undefined
@@ -41,8 +68,7 @@ export function installViewportPointerSelection(
         owner.dispatch(state.tr.setMeta(tableEditingKey, -1))
     }
   }
-  const hit = (surface: ViewportSurface, event: MouseEvent) =>
-    surface.hitTest({ left: event.clientX, top: event.clientY })
+  const coords = (event: MouseEvent) => ({ left: event.clientX, top: event.clientY })
   // Use the enclosing node first, just as prosemirror-tables does for hits
   // on padding and the boundary between two adjacent cells.
   const cellAt = (document: EditorState['doc'], point: { inside: number; pos: number }) =>
@@ -65,121 +91,189 @@ export function installViewportPointerSelection(
     if (starting) tr.setMeta(tableEditingKey, anchor.pos)
     owner.dispatch(tr)
   }
-  canvas.addEventListener(
+  const startPress = (event: MouseEvent): boolean => {
+    cancel()
+    click = undefined
+    if (
+      event.button !== 0 ||
+      event.altKey ||
+      event.metaKey ||
+      event.ctrlKey ||
+      !(event.target instanceof Element) ||
+      event.target.closest('input,textarea,select,button,[role="button"],img,[draggable="true"]')
+    )
+      return false
+    const editable = event.target.closest('[contenteditable]')
+    const start = surfaceAt(event.target, coords(event))
+    const view = start?.view
+    const { state } = owner.read()
+    if (
+      !start ||
+      !view?.editable ||
+      view.composing ||
+      sourceCompositionKey.getState(state) ||
+      (editable && editable !== view.dom)
+    )
+      return false
+    // A physical border drag belongs to the grid controller, never to the
+    // cross-page content-selection controller.
+    const resize = columnResizingPluginKey.getState(view.state)
+    if (
+      !event.shiftKey &&
+      ((resize?.activeHandle ?? -1) >= 0 ||
+        leadingCellAt(view, event) !== undefined ||
+        rowBorderAt(view, event))
+    )
+      return false
+    const inCell = !!event.target.closest('td,th')
+    const point = inCell ? start.hitTest(coords(event)) : null
+    const text =
+      point && state.doc.resolve(point.pos).parent.inlineContent
+        ? { pos: point.pos, direct: true }
+        : start.textPosition(coords(event), event.target)
+    if (!text) return false
+    const { pos: position, direct } = text
+    if (
+      direct &&
+      event.detail <= 1 &&
+      !event.shiftKey &&
+      !(state.selection instanceof CellSelection) &&
+      state.selection.from <= position &&
+      position < state.selection.to &&
+      selectionUnderPointer(view.dom, event)
+    )
+      return false
+    const cell = point && inCell ? cellAt(state.doc, point) : null
+    const anchorCell =
+      event.shiftKey && cell
+        ? state.selection instanceof CellSelection
+          ? state.selection.$anchorCell
+          : cellAround(state.selection.$anchor)
+        : cell
+    const unit =
+      !direct || event.shiftKey
+        ? 'character'
+        : event.detail === 2
+          ? 'word'
+          : event.detail >= 3
+            ? 'paragraph'
+            : 'character'
+    const origin = event.shiftKey
+      ? ([state.selection.anchor, state.selection.anchor] as const)
+      : unitAt(state.doc.resolve(position), unit)
+    drag = {
+      document: state.doc,
+      surface: start,
+      unit,
+      origin,
+      anchor: origin[0],
+      head: event.shiftKey ? position : origin[1],
+      x: event.clientX,
+      y: event.clientY,
+      moved: false,
+      anchorCell,
+      selectingCells: false,
+    }
+    // Own the mouse press before Chromium or ProseMirror start another
+    // gesture. Both can otherwise paint or commit a different range on gaps.
+    event.preventDefault()
+    if (
+      event.shiftKey &&
+      anchorCell &&
+      cell &&
+      inSameTable(anchorCell, cell) &&
+      (cell.pos !== anchorCell.pos || state.selection instanceof CellSelection)
+    ) {
+      selectCells(state, cell)
+    } else {
+      const selection = TextSelection.between(
+        state.doc.resolve(drag.anchor),
+        state.doc.resolve(drag.head),
+      )
+      const clearAddedRanges = !editable && multiSelectKey.getState(state)?.ranges.length
+      if (clearAddedRanges || !selection.eq(state.selection)) {
+        const tr = state.tr.setSelection(selection).setMeta('pointer', true)
+        if (clearAddedRanges) tr.setMeta(multiSelectKey, { clear: true })
+        owner.dispatch(tr)
+      }
+    }
+    view.focus()
+    return true
+  }
+  scroller.addEventListener(
     'mousedown',
     (event) => {
-      cancel()
+      // A gutter press has no ProseMirror host to forward it to startPress.
       if (
-        event.button !== 0 ||
-        event.detail > 1 ||
-        event.altKey ||
-        event.metaKey ||
-        event.ctrlKey ||
-        !(event.target instanceof Element) ||
-        event.target.closest('input,textarea,select,button,img,[draggable="true"]')
+        !event.defaultPrevented &&
+        event.target instanceof Element &&
+        !event.target.closest('[contenteditable]')
       )
-        return
-      const start = surfaceAt(event.target)
-      const view = start?.view
-      const { state } = owner.read()
-      if (
-        !start ||
-        !view?.editable ||
-        view.composing ||
-        sourceCompositionKey.getState(state) ||
-        event.target.closest('[contenteditable]') !== view.dom
-      )
-        return
-      // A physical border drag belongs to the grid controller, never to the
-      // cross-page content-selection controller.
-      const resize = columnResizingPluginKey.getState(view.state)
-      if (
-        !event.shiftKey &&
-        ((resize?.activeHandle ?? -1) >= 0 ||
-          leadingCellAt(view, event) !== undefined ||
-          rowBorderAt(view, event))
-      )
-        return
-      const point = hit(start, event)
-      if (
-        !point ||
-        (!event.shiftKey &&
-          !(state.selection instanceof CellSelection) &&
-          state.selection.from <= point.pos &&
-          point.pos < state.selection.to)
-      )
-        return
-      const cell = event.target.closest('td,th') ? cellAt(state.doc, point) : null
-      const anchorCell =
-        event.shiftKey && cell
-          ? state.selection instanceof CellSelection
-            ? state.selection.$anchorCell
-            : cellAround(state.selection.$anchor)
-          : cell
-      drag = {
-        start,
-        document: state.doc,
-        anchor: event.shiftKey ? state.selection.anchor : point.pos,
-        anchorCell,
-        selectingCells: false,
-        crossed: false,
-      }
-      if (
-        event.shiftKey &&
-        anchorCell &&
-        cell &&
-        inSameTable(anchorCell, cell) &&
-        (cell.pos !== anchorCell.pos || state.selection instanceof CellSelection)
-      ) {
-        event.preventDefault()
-        selectCells(state, cell)
-        view.focus()
-      }
+        startPress(event)
     },
-    events,
+    { signal: lifetime },
   )
   const extend = (event: MouseEvent) => {
     if (!drag) return
     const { state } = owner.read()
     if (state.doc !== drag.document || sourceCompositionKey.getState(state)) return cancel()
-    const el = doc.elementFromPoint(event.clientX, event.clientY)
-    if (!el) return
-    const surface = surfaceAt(el)
-    if (
-      !surface?.view?.editable ||
-      surface.view.composing ||
-      el.closest('[contenteditable]') !== surface.view.dom
-    )
-      return
-    if (!drag.anchorCell && !drag.crossed && surface === drag.start) return
-    const point = hit(surface, event)
-    if (!point) return
-    if (drag.anchorCell) {
-      const cell = el.closest('td,th') ? cellAt(state.doc, point) : null
+    if (!drag.moved && drag.x === event.clientX && drag.y === event.clientY) return
+    drag.moved = true
+    const point = coords(event)
+    const el = doc.elementFromPoint(point.left, point.top)
+    const surface = el && surfaceAt(el, point)
+    const view = surface?.view
+    event.preventDefault()
+    if (!view?.editable || view.composing || !surface || !el) return
+    const editable = el.closest('[contenteditable]')
+    if (editable && editable !== view.dom) return
+    const cellHit = drag.anchorCell && el.closest('td,th') ? surface.hitTest(point) : null
+    const text = cellHit ? { pos: cellHit.pos, direct: true } : surface.textPosition(point, el)
+    if (drag.anchorCell && text?.direct) {
+      const cell = cellHit ? cellAt(state.doc, cellHit) : null
       if (cell?.pos !== drag.anchorCell.pos || drag.selectingCells) {
-        event.preventDefault()
         if (cell && inSameTable(drag.anchorCell, cell)) selectCells(state, cell)
         else if (!drag.selectingCells) selectCells(state, drag.anchorCell)
-        if (!surface.view.hasFocus()) surface.view.focus()
+        if (!view.hasFocus()) view.focus()
         return
       }
     }
-    if (!drag.crossed && surface === drag.start) return
-    drag.crossed = true
-    event.preventDefault()
+    if (drag.selectingCells) return
+    if (text) {
+      const position = state.doc.resolve(text.pos)
+      if (position.parent.inlineContent) {
+        const [from, to] = unitAt(position, drag.unit)
+        const [originFrom, originTo] = drag.origin
+        if (from < originFrom) {
+          drag.anchor = originTo
+          drag.head = from
+        } else {
+          drag.anchor = originFrom
+          drag.head = Math.max(originTo, to)
+        }
+      }
+    }
     const selection = TextSelection.between(
       state.doc.resolve(drag.anchor),
-      state.doc.resolve(point.pos),
+      state.doc.resolve(drag.head),
     )
     if (!selection.eq(state.selection))
       owner.dispatch(state.tr.setSelection(selection).setMeta('pointer', true))
-    if (!surface.view.hasFocus()) surface.view.focus()
+    if (text && !view.hasFocus()) view.focus()
   }
   doc.addEventListener(
     'mousemove',
     (event) => {
-      if (event.buttons === 1) extend(event)
-      else cancel()
+      // A hover sample does not end an active press. Release, cancellation
+      // or the next press ends the gesture.
+      if (event.buttons & 1) extend(event)
+    },
+    events,
+  )
+  doc.addEventListener(
+    'mousedown',
+    (event) => {
+      if (event.button === 0) cancel()
     },
     events,
   )
@@ -188,6 +282,14 @@ export function installViewportPointerSelection(
     (event) => {
       if (event.button !== 0) return
       extend(event)
+      if (
+        drag &&
+        !drag.moved &&
+        !drag.selectingCells &&
+        event.target instanceof Node &&
+        drag.surface.view?.dom.contains(event.target)
+      )
+        click = { target: event.target, position: drag.head }
       cancel()
     },
     events,
@@ -196,4 +298,30 @@ export function installViewportPointerSelection(
   doc.addEventListener('pointercancel', cancel, events)
   lifetime.addEventListener('abort', cancel, { once: true })
   doc.defaultView?.addEventListener('blur', cancel, { signal: lifetime })
+  return {
+    startPress,
+    clickedPosition(event: MouseEvent): number | undefined {
+      const position = click?.target === event.target ? click?.position : undefined
+      click = undefined
+      return position
+    },
+  }
+}
+
+function selectionUnderPointer(dom: HTMLElement, event: MouseEvent): boolean {
+  const selection = dom.ownerDocument.getSelection()
+  if (
+    !selection?.rangeCount ||
+    selection.isCollapsed ||
+    !dom.contains(selection.anchorNode) ||
+    !dom.contains(selection.focusNode)
+  )
+    return false
+  return Array.from(selection.getRangeAt(0).getClientRects()).some(
+    (rect) =>
+      event.clientX >= rect.left &&
+      event.clientX <= rect.right &&
+      event.clientY >= rect.top &&
+      event.clientY <= rect.bottom,
+  )
 }

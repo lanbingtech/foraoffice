@@ -143,6 +143,73 @@ async function withHostedDocument(
   }
 }
 
+test('an edit shows the correct adjacent page while the document layout is pending', async () => {
+  const anchor = 'Insert a paragraph here'
+  const next = 'Text that moves to the next page'
+  const tail = 'Tail of the full document'
+  const paragraph = (text: string, line = 300, extra = '') =>
+    `<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="${line}" w:lineRule="exact"/>${extra}</w:pPr><w:r><w:t>${text}</w:t></w:r></w:p>`
+  const filler = (count: number) =>
+    Array.from({ length: count }, (_, i) => paragraph(`Filler ${i + 1}`)).join('')
+  const original = Buffer.from(
+    await buildDocx({
+      bodyXml:
+        paragraph(anchor) +
+        filler(18) +
+        paragraph(next, 600, '<w:keepLines/>') +
+        filler(180) +
+        paragraph(tail),
+      sectPrXml:
+        '<w:sectPr><w:pgSz w:w="11906" w:h="7920"/><w:pgMar w:top="720" w:right="850" w:bottom="720" w:left="850" w:header="320" w:footer="320"/></w:sectPr>',
+    }),
+  )
+  await withHostedDocument(
+    original,
+    async (page) => {
+      const viewport = page.locator('[data-model-viewport]')
+      await expect(viewport).toHaveAttribute('aria-busy', 'false')
+      await page.waitForFunction(() => document.fonts.status === 'loaded')
+      const following = viewport.getByText(next, { exact: true })
+      await expect(
+        viewport.locator('[data-doc-page="1"]').getByText(next, { exact: true }),
+      ).toBeVisible()
+      const proof = await page.evaluateHandle((text) => {
+        type State = {
+          editor: { state: { doc: object } }
+          pageLayout(): { pageStarts?: { document: object } } | undefined
+        }
+        const docs = (window as unknown as { __aidocs: State }).__aidocs
+        const mark = performance.mark.bind(performance)
+        const result: { page?: string | null; fullPending?: boolean } = {}
+        performance.mark = (name, options) => {
+          if (name === 'docs:layout:visible-revision') {
+            result.page = Array.from(document.querySelectorAll('.editor-scroll p[data-idx]'))
+              .find((element) => element.textContent === text && !element.closest('[inert]'))
+              ?.closest('[data-doc-page]')
+              ?.getAttribute('data-doc-page')
+            result.fullPending = docs.pageLayout()?.pageStarts?.document !== docs.editor.state.doc
+            performance.mark = mark
+          }
+          return mark(name, options)
+        }
+        return result
+      }, next)
+      await viewport.getByText(anchor, { exact: true }).click()
+      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowRight' : 'End')
+      await page.keyboard.press('Enter')
+      await expect.poll(() => proof.jsonValue()).toEqual({ page: '2', fullPending: true })
+      await expect(following).toBeInViewport()
+      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowDown' : 'Control+End')
+      await expect(viewport.getByText(tail, { exact: true })).toBeInViewport()
+    },
+    false,
+    {
+      bounded: true,
+      beforeNavigate: (page) => page.setViewportSize({ width: 1350, height: 1180 }),
+    },
+  )
+})
+
 test('an adjacent page prepares a screen raster without idle time and saves the authored picture', async () => {
   const original = await JSZip.loadAsync(
     await buildDocx({
@@ -2880,16 +2947,14 @@ test('dragging either picture on a later page keeps the picture selected and the
             Math.abs((await scroller.evaluate((element) => element.scrollTop)) - scrollTop),
           )
           .toBeLessThanOrEqual(2)
-        await expect
-          .poll(async () => {
-            const landed = await image.boundingBox()
-            return landed
-              ? Math.max(Math.abs(landed.x - start.x - 40), Math.abs(landed.y - start.y - 18))
-              : Infinity
-          })
-          .toBeLessThanOrEqual(4)
-        const landed = (await image.boundingBox())!
-        landing = { x: landed.x, y: landed.y, scrollTop }
+        await expect(async () => {
+          const landed = await image.boundingBox()
+          if (!landed) throw new Error('The dragged picture has no rendered bounds')
+          expect(
+            Math.max(Math.abs(landed.x - start.x - 40), Math.abs(landed.y - start.y - 18)),
+          ).toBeLessThanOrEqual(4)
+          landing = { x: landed.x, y: landed.y, scrollTop }
+        }).toPass({ timeout: 15_000 })
         const data = await page.evaluate(async () => {
           const { editor, fixture } = window as unknown as FixtureWindow
           return (await editor.documents.save()) ? fixture.saved : []
@@ -3399,7 +3464,11 @@ for (const restart of ['continuous', 'newPage'] as const) {
 
 for (const { kind, grouped, bounded } of [false, true].flatMap((grouped) =>
   (['move', 'resize', 'rotate'] as const).flatMap((kind) =>
-    (grouped ? [false, true] : [false]).map((bounded) => ({ kind, grouped, bounded })),
+    (grouped || kind === 'resize' ? [false, true] : [false]).map((bounded) => ({
+      kind,
+      grouped,
+      bounded,
+    })),
   ),
 )) {
   const surface = bounded ? ' from the bounded editor' : ''
@@ -3432,6 +3501,8 @@ for (const { kind, grouped, bounded } of [false, true].flatMap((grouped) =>
       }
       const start = await bounds()
       const angle = () => turns.evaluate((el) => (el as HTMLElement).style.transform)
+      const shapeWidth = () => visual.evaluate((el) => (el as HTMLElement).style.width)
+      const originalWidth = await shapeWidth()
       const originalAngle = await angle()
       const grip = (await locator.boundingBox())!
       const x = grip.x + (kind === 'move' ? 20 : grip.width / 2)
@@ -3448,7 +3519,8 @@ for (const { kind, grouped, bounded } of [false, true].flatMap((grouped) =>
       if (kind === 'rotate') expect(await angle()).not.toEqual(originalAngle)
       else if (kind === 'resize') {
         await expect(page.locator('.doc-drag-guide')).toBeVisible({ timeout: 2000 })
-        expect(await bounds()).toEqual(start)
+        await expect.poll(bounds).not.toEqual(start)
+        expect(await shapeWidth()).toEqual(originalWidth)
       } else expect(await bounds()).not.toEqual(start)
       await page.keyboard.press('Escape')
       await page.mouse.up()
@@ -3458,10 +3530,51 @@ for (const { kind, grouped, bounded } of [false, true].flatMap((grouped) =>
       await begin()
       await page.mouse.move(x + dx, y + 48, { steps: 8 })
       await page.mouse.up()
-      if (kind === 'rotate') await expect.poll(angle).not.toEqual(originalAngle)
-      else await expect.poll(bounds).not.toEqual(start)
-      after = await bounds()
-      afterAngle = await angle()
+      if (kind === 'rotate') {
+        // The old page can be retained while the native editor takes over.
+        // Read the angle and rectangle together from the visible drawing.
+        await expect(async () => {
+          const snapshot = await page.evaluate(() => {
+            const draws = document.querySelectorAll<HTMLElement>('.editor-scroll .doc-textbox')
+            for (const box of draws) {
+              if (
+                box.closest('[data-retained-paper]') ||
+                getComputedStyle(box).visibility !== 'visible'
+              )
+                continue
+              const { x, y, width, height } = box.getBoundingClientRect()
+              const rotator = box.closest<HTMLElement>('.box-rotator')
+              if (rotator && width && height) {
+                return {
+                  bounds: [x, y, width, height].map(Math.round),
+                  angle: rotator.style.transform,
+                }
+              }
+            }
+            return null
+          })
+          expect(snapshot).not.toBeNull()
+          expect(snapshot!.angle).not.toEqual(originalAngle)
+          after = snapshot!.bounds
+          afterAngle = snapshot!.angle
+        }).toPass({ timeout: 15_000 })
+      } else {
+        await expect.poll(bounds).not.toEqual(start)
+        after = await bounds()
+        afterAngle = await angle()
+      }
+      if (kind === 'resize') {
+        await expect.poll(shapeWidth).not.toEqual(originalWidth)
+        await expect(visual).not.toHaveCSS('scale', /\d/)
+        const undo = process.platform === 'darwin' ? 'Meta+z' : 'Control+z'
+        await page.keyboard.press(undo)
+        const size = async () => (await bounds()).slice(2)
+        await expect.poll(size).toEqual(start.slice(2))
+        await page.keyboard.press(
+          process.platform === 'darwin' ? 'Meta+Shift+z' : 'Control+Shift+z',
+        )
+        await expect.poll(size).toEqual(after.slice(2))
+      }
       if (kind === 'move') {
         expect(Math.abs(after[0] - start[0] - dx)).toBeLessThanOrEqual(2)
         expect(Math.abs(after[1] - start[1] - 48)).toBeLessThanOrEqual(2)
@@ -3558,9 +3671,14 @@ for (const { kind, bounded } of headerPictureDragCases) {
       if (kind === 'resize') await expect(page.locator('.doc-drag-guide')).toBeVisible()
       await page.mouse.up()
       const i = kind === 'resize' ? 2 : 0
-      await expect.poll(async () => (await bounds())[i] - start[i]).toBeGreaterThan(25)
+      await expect(async () => {
+        const landed = await visual.boundingBox()
+        if (!landed) throw new Error('The edited header picture has no rendered bounds')
+        const current = [landed.x, landed.y, landed.width, landed.height].map(Math.round)
+        expect(current[i] - start[i]).toBeGreaterThan(25)
+        after = current
+      }).toPass({ timeout: 15_000 })
       if (bounded) await expect(editingStory).toBeVisible()
-      after = await bounds()
       saved = Buffer.from(
         await page.evaluate(async () => {
           const { editor, fixture } = window as unknown as FixtureWindow

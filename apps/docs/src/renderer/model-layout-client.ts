@@ -25,7 +25,7 @@ import {
 } from './pagination-model-tail'
 
 type Source = Pick<ModelFlowSource, 'doc' | 'plans' | 'metaOf' | 'marginTopPx' | 'hasVertical'>
-type GridPaint = Extract<LayoutResponse, { type: 'grid-paint' }>['pages']
+type ViewportPaint = Extract<LayoutResponse, { type: 'viewport-paint' }>['pages']
 type Page = Extract<LayoutResponse, { type: 'page' }>['body']
 type Target = Extract<LayoutResponse, { type: 'locate' }>['target']
 type Reply = Extract<LayoutResponse, { type: 'page' | 'locate' }>
@@ -143,7 +143,7 @@ export function connectModelLayout(
         settings: ModelPageSettings
         grid: boolean
         publish: (layout: WireLayout, partial: boolean, publication: number) => void
-        paintGrid?: (pages: GridPaint) => void
+        paintViewport?: (pages: ViewportPaint) => void
         releaseOpening?: () => void
         resolve: () => void
         reject: (error: Error) => void
@@ -202,9 +202,9 @@ export function connectModelLayout(
       }
       return
     }
-    if (data.type === 'grid-paint') {
+    if (data.type === 'viewport-paint') {
       if (solve?.revision === data.revision && received?.publication === data.basePublication)
-        solve.paintGrid?.(data.pages)
+        solve.paintViewport?.(data.pages)
       return
     }
     if (data.type === 'layout') {
@@ -335,7 +335,8 @@ export function connectModelLayout(
       publish: (layout: WireLayout, partial: boolean, publication: number) => void,
       gridEdit?: TableGridEdit,
       visiblePages?: readonly number[],
-      paintGrid?: (pages: GridPaint) => void,
+      paintViewport?: (pages: ViewportPaint) => void,
+      stageVisible?: boolean,
     ) {
       if (!readyState) await ready
       if (closed) throw closed
@@ -359,7 +360,7 @@ export function connectModelLayout(
           settings,
           grid: !!grid,
           publish,
-          paintGrid,
+          paintViewport,
           releaseOpening,
           resolve,
           reject,
@@ -372,8 +373,10 @@ export function connectModelLayout(
           revision,
           from,
           remove,
-          ...(grid ? { gridPos: grid.pos, basePublication: received?.publication } : {}),
+          ...(grid ? { gridPos: grid.pos } : {}),
+          basePublication: received?.publication,
           visiblePages,
+          stageVisible,
           prefix,
           settings: {
             ...geometry,

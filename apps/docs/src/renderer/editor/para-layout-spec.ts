@@ -1258,6 +1258,9 @@ export function fromPmNode(
   if (Array.isArray(node.attrs.bookmarks) && node.attrs.bookmarks.length > 0) {
     attrs['data-bookmarks'] = (node.attrs.bookmarks as string[]).join(' ')
   }
+  if (Array.isArray(node.attrs.hiddenBookmarks) && node.attrs.hiddenBookmarks.length > 0) {
+    attrs['data-hidden-bookmarks'] = (node.attrs.hiddenBookmarks as string[]).join(' ')
+  }
   const classes: string[] = []
   if (node.attrs.aiChanged) classes.push('ai-changed')
   // textless paragraph: table-cell CSS shrinks these to the Latin line height

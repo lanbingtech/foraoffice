@@ -469,7 +469,7 @@ export function fieldInstructions(xml: string): string[] {
   return out
 }
 
-export function onlyXeFields(xml: string): boolean {
+export function onlyEditableFields(xml: string): boolean {
   // fldSimple instructions fold too (extractRuns turns XE / REF / simple
   // fields into the same runs as the fldChar form); one without w:instr can't
   const simple = [...xml.matchAll(/<w:fldSimple\b([^>]*)>/g)].map(
@@ -485,7 +485,7 @@ export function onlyXeFields(xml: string): boolean {
   const simpleOk = simple.every((raw) => {
     const text = decodeEntities(raw!)
     return (
-      /^\s*XE[\s"]/.test(text) ||
+      /^\s*(?:XE|TC)[\s"]/.test(text) ||
       /^\s*REF\s/.test(text) ||
       SIMPLE_INLINE_FIELD_RE.test(text) ||
       MERGEFIELD_INSTR_RE.test(text)
@@ -500,7 +500,7 @@ export function onlyXeFields(xml: string): boolean {
     }
     return (
       text.trim() === '' ||
-      /^\s*XE[\s"]/.test(text) ||
+      /^\s*(?:XE|TC)[\s"]/.test(text) ||
       /^\s*REF\s/.test(text) ||
       ZOTERO_INLINE_FIELD_RE.test(text) ||
       SIMPLE_INLINE_FIELD_RE.test(text) ||
@@ -1019,7 +1019,15 @@ function sameStyle(a: Run, b: Run): boolean {
   )
     return false
   // reference markers, index entries, cross-references and inline math are atomic; never merge
-  if (a.noteRef || b.noteRef || a.xeTerm !== undefined || b.xeTerm !== undefined) return false
+  if (
+    a.noteRef ||
+    b.noteRef ||
+    a.xeTerm !== undefined ||
+    b.xeTerm !== undefined ||
+    a.tcInstruction !== undefined ||
+    b.tcInstruction !== undefined
+  )
+    return false
   if (a.refField !== undefined || b.refField !== undefined) return false
   if (a.instrField !== undefined || b.instrField !== undefined) return false
   if (a.sdtCheckboxXml !== undefined || b.sdtCheckboxXml !== undefined) return false

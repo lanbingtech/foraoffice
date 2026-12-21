@@ -1,7 +1,7 @@
 import type { Editor } from '@tiptap/core'
 import { Schema } from '@tiptap/pm/model'
 import { EditorState, TextSelection, type Plugin, type Transaction } from '@tiptap/pm/state'
-import { Decoration } from '@tiptap/pm/view'
+import { Decoration, type EditorView } from '@tiptap/pm/view'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createViewportSurface,
@@ -115,6 +115,14 @@ function fixture(isEditable = true, plugins: Plugin[] = [], withOwner = false) {
 
 function placed(blocks: ViewportContent['blocks']): ViewportContent {
   return { canvas, blocks }
+}
+
+function selectNative(view: EditorView, anchor: number, head = anchor) {
+  const from = view.domAtPos(anchor, 1)
+  const to = view.domAtPos(head, 1)
+  view.dom.ownerDocument
+    .getSelection()!
+    .setBaseAndExtent(from.node, from.offset, to.node, to.offset)
 }
 
 describe('model-backed editing surface', () => {
@@ -262,10 +270,8 @@ describe('model-backed editing surface', () => {
       line.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
       // The browser places its caret before reporting selectionchange. A pending
       // selectionToDOM from the drag may run immediately after mouseup.
-      const native = window.getSelection()!
-      native.collapse(line.firstChild!, 2)
-      if (timing === 'before mouseup')
-        native.setBaseAndExtent(line.firstChild!, 1, line.firstChild!, 0)
+      selectNative(view, 3)
+      if (timing === 'before mouseup') selectNative(view, 2, 1)
       line.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }))
       expect([read().state.selection.anchor, read().state.selection.head]).toEqual([8, 8])
       view.dispatch(view.state.tr.insertText('!'))
@@ -289,15 +295,14 @@ describe('model-backed editing surface', () => {
       // A 2px drag across a narrow character can still be classified as a click.
       const native = window.getSelection()!
       const line = view.dom.querySelector('p')!
-      const text = line.firstChild!
       vi.spyOn(view, 'posAtCoords').mockReturnValue({ pos: 2, inside: 0 })
       line.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 20, buttons: 1 }))
       line.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 18, buttons: 1 }))
-      native.setBaseAndExtent(text, 1, text, 0)
+      selectNative(view, 2, 1)
       line.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: 18 }))
       expect(native.toString()).toBe('D')
       expect([read().state.selection.anchor, read().state.selection.head]).toEqual([7, 6])
-      native.collapse(text, 2)
+      selectNative(view, 3)
       for (const event of [
         { shiftKey: true },
         { metaKey: true },

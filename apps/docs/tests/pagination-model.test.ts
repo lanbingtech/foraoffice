@@ -3,7 +3,10 @@ import { EditorState } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { applyModelRowFills } from '../src/renderer/pagination-model-tables'
-import { createModelMeasureWindow } from '../src/renderer/editor/model-measure-window'
+import {
+  createModelMeasureWindow,
+  modelBlockOffsets,
+} from '../src/renderer/editor/model-measure-window'
 import {
   measureModelFlow,
   readNaturalModelWindow,
@@ -332,8 +335,81 @@ describe('model-backed pagination', () => {
         ...cold,
         out: { ...cold.out, fillMs: expect.any(Number), sliceRunMs: expect.any(Number) },
       })
-      const structural = { ...revised, doc: EditorState.create({ doc: changed }).tr.split(17).doc }
-      expect(await remeasureModelEdit(structural, { document: source.doc, flow })).toBeUndefined()
+      const split = EditorState.create({ doc: changed }).tr.split(17).doc
+      const structural = {
+        ...revised,
+        doc: split,
+        window: createModelMeasureWindow(host, EditorState.create({ doc: split })),
+      }
+      const splitFlow = await measureModelFlow(structural)
+      windows.length = 0
+      expect((await remeasureModelEdit(structural, { document: source.doc, flow }))?.flow).toEqual(
+        splitFlow,
+      )
+      expect(windows).toEqual([6])
+      windows.length = 0
+      expect(
+        (await remeasureModelEdit(revised, { document: split, flow: splitFlow }))?.flow,
+      ).toEqual(full)
+      expect(windows).toEqual([5])
+    },
+  )
+
+  it.each([false, true])(
+    'publishes closed edited pages before the final layout, cached %s',
+    async (cached) => {
+      const { source, host, windows } = setup(150)
+      const settings = {
+        sections: [],
+        geoms: [{ contentHeight: 54, forceBreak: false }],
+        hfHeights: [{ headerPx: 0, footerPx: 0 }],
+        endnotes: [],
+        noteSeparatorHeight: 0,
+        bottomOverhang: 0,
+        cuts: {},
+      }
+      let seed: ModelLayoutSeed | undefined
+      const previous = await paginateModelDocument(source, settings, {
+        remember(value) {
+          seed = value
+        },
+      })
+      const start = modelBlockOffsets(source.doc)[36]
+      const doc = EditorState.create({ doc: source.doc }).tr.split(start + 2).doc
+      const updated = {
+        ...source,
+        doc,
+        window: createModelMeasureWindow(host, EditorState.create({ doc })),
+      }
+      const drafts: (typeof previous)[] = []
+      windows.length = 0
+      const final = await paginateModelDocument(
+        updated,
+        settings,
+        {
+          previous: cached ? seed : undefined,
+          completed: cached ? previous : undefined,
+          remember(value) {
+            expect(drafts).toHaveLength(1)
+            expect(value.document).toBe(doc)
+          },
+        },
+        undefined,
+        {
+          visible: {
+            through: modelBlockOffsets(doc)[44],
+            async publish(layout) {
+              drafts.push(layout)
+            },
+          },
+        },
+      )
+      expect(drafts[0].document).toBe(doc)
+      const closed = drafts[0].cuts.slice(0, -1)
+      expect(closed.length).toBeGreaterThan(18)
+      expect(closed.length).toBeLessThan(final.cuts.length)
+      expect(closed).toEqual(final.cuts.slice(0, closed.length))
+      if (cached) expect(drafts[0].retainedPrefix?.pages).toBeGreaterThan(0)
     },
   )
 

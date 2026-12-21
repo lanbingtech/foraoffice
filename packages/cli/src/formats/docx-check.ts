@@ -157,6 +157,8 @@ function checkFields(
   }
   parsed.forEach((block, docxIndex) => {
     for (const keyword of emptyFieldResults(block.originalXml)) {
+      // The TOC warning already accounts for the page-number field of each entry.
+      if (block.fieldDisplay?.kind === 'tocLine' && keyword === 'PAGEREF') continue
       const index = at(docxIndex)
       issues.push({
         code: 'field_not_evaluated',

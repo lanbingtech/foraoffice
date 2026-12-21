@@ -3756,11 +3756,18 @@ th[data-rev-fmt] {
   background: var(--selection-soft, var(--hover));
 }
 
-/* The browser draws its selection in only one editable page at a time. */
+/* Each sheet paints its projected text range while the active editor keeps
+   the native range for editing and the clipboard. */
 @media screen {
   [data-model-viewport] .viewport-text-selection {
     background-color: Highlight;
     color: HighlightText;
+  }
+
+  [data-model-viewport] .viewport-text-selection::selection,
+  [data-model-viewport] .viewport-text-selection *::selection {
+    background-color: transparent;
+    color: currentColor;
   }
 }
 
@@ -6084,6 +6091,14 @@ tr:has(> :is(td, th) .page-gap-cell-spacer) {
    margin (lifted table); collapsing it with the window offset would swallow it */
 .pv-offset {
   display: flow-root;
+}
+
+.pv-flow-box {
+  box-sizing: border-box;
+  border: 0;
+  padding: 0;
+  height: var(--pv-flow-h);
+  margin: var(--pv-flow-mt) 0 var(--pv-flow-mb);
 }
 
 /* header picture watermark (absolute VML shape): drawn once per preview page,
@@ -13028,6 +13043,11 @@ body.docs-crop-active
     min-width: var(--pv-print-selection-width, 0px);
     overflow: visible;
     padding: 0;
+  }
+
+  .pv-flow-box {
+    height: var(--pv-flow-print-h, var(--pv-flow-h));
+    margin: var(--pv-flow-print-mt, var(--pv-flow-mt)) 0 var(--pv-flow-print-mb, var(--pv-flow-mb));
   }
 
   .pv-page {

@@ -280,7 +280,7 @@ test('column resize paints the same visible rows before and after full paginatio
           watched.add(this)
           this.onmessage = function (event: MessageEvent<Reply>) {
             if (
-              event.data.type === 'grid-paint' ||
+              event.data.type === 'viewport-paint' ||
               (event.data.type === 'layout' && !event.data.partial)
             )
               received.push(event.data)
@@ -307,14 +307,14 @@ test('column resize paints the same visible rows before and after full paginatio
     const [early, full] = (await readReplies()) as [
       Extract<
         import('../apps/docs/src/renderer/model-layout-protocol').LayoutResponse,
-        { type: 'grid-paint' }
+        { type: 'viewport-paint' }
       >,
       Extract<
         import('../apps/docs/src/renderer/model-layout-protocol').LayoutResponse,
         { type: 'layout' }
       >,
     ]
-    expect(early.type).toBe('grid-paint')
+    expect(early.type).toBe('viewport-paint')
     expect(full.type).toBe('layout')
     expect(early.revision).toBe(full.revision)
     expect(early.pages).toEqual(full.layout.preparedPages)

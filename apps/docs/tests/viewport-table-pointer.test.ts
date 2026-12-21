@@ -60,6 +60,12 @@ it.each([false, true])(
     const box = { left: 0, top: 0, width: 180, height: 180 }
     const tableBlock = { from: prefix.nodeSize, to: doc.content.size, box }
     const elementFromPoint = Object.getOwnPropertyDescriptor(document, 'elementFromPoint')
+    const pointerSelection = installViewportPointerSelection(
+      canvas,
+      { read, dispatch },
+      (target) => surfaces.find((s) => s.view!.dom.contains(target)),
+      lifetime.signal,
+    )
     try {
       // Two editable bodies and the inert, clipped copy of a repeated header.
       for (const blocks of [
@@ -73,6 +79,7 @@ it.each([false, true])(
         const surface = createViewportSurface(mount, {
           readSource: read,
           dispatch,
+          pointerSelection,
           editable: () => editable,
           requestRange: vi.fn(),
         })
@@ -84,12 +91,6 @@ it.each([false, true])(
         })
         surfaces.push(surface)
       }
-      installViewportPointerSelection(
-        canvas,
-        { read, dispatch },
-        (target) => surfaces.find((s) => s.view!.dom.contains(target)),
-        lifetime.signal,
-      )
       const ends = [0, 7].map((cellIndex, i) => {
         const view = surfaces[i].view!
         const p = view.dom.querySelectorAll('td p')[cellIndex]

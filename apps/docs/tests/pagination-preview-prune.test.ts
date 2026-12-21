@@ -52,6 +52,32 @@ describe('prunedCloneHtml', () => {
     expect(out).toBe('<p id="a"></p><p id="b"></p>')
   })
 
+  it('preserves the clip-edge siblings and destinations in an independent print window', () => {
+    const kids = [
+      kid({ html: '<p>far above</p>', vTop: 8100, vBottom: 8200 }),
+      kid({ html: '<span id="destination"></span>', vTop: 8900, vBottom: 8900, zero: true }),
+      kid({ html: '<p>far above</p>', vTop: 8900, vBottom: 9490 }),
+      kid({ html: '<p>before</p>', vTop: 9500, vBottom: 9850, mt: 10 }),
+      kid({ html: '<table></table>', vTop: 9850, vBottom: 11100 }),
+      kid({ html: '<p>after</p>', vTop: 11200, vBottom: 11300 }),
+      kid({ html: '<p>far below</p>', vTop: 11500, vBottom: 11800 }),
+    ]
+    const boxes = kids.map(({ vTop, vBottom, mt, mb }) => ({
+      height: vBottom - vTop,
+      mt: `${mt}px`,
+      mb: `${mb}px`,
+    }))
+    boxes[2].height -= 1 / 64
+    const printBoxes = boxes.map((box) => ({ ...box }))
+    printBoxes[2].height += 1 / 128
+    const out = prunedCloneHtml(kids, FROM, TO, { boxes, printBoxes, whole: false })
+    expect(out).not.toContain('far ')
+    expect(out).toContain('id="destination"')
+    expect(out).toContain('<p>before</p><table></table><p>after</p>')
+    expect(out).toContain('--pv-flow-h:589.984375px;--pv-flow-mt:0px;--pv-flow-mb:0px;')
+    expect(out).toContain('--pv-flow-print-h:589.9921875px;')
+  })
+
   it('replaces a leading pruned run with a spacer that restores the next block top', () => {
     const kids = [
       kid({ html: '<p id="p"></p>', vTop: 0, vBottom: 500, mb: 5 }),

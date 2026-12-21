@@ -183,7 +183,7 @@ it('keeps an authored grid edit independent of the unchanged tail on the layout 
           [2, 1],
         ]) {
           port2.postMessage({
-            type: 'grid-paint',
+            type: 'viewport-paint',
             revision,
             basePublication,
             pages,

@@ -59,6 +59,11 @@ export interface ModelFlowSource {
   /** Compose page-dependent row heights from retained intrinsic metrics. */
   tableTracks?: boolean
   signal: AbortSignal
+  /** Embedded editing shares a renderer with input and paint. */
+  yieldMeasurement?: () => Promise<void> | undefined
+  /** Limit newly measured background windows by authored content instead of
+   * treating a dense table and an ordinary paragraph as equal work. */
+  measurementWindowBudget?: () => number | undefined
   /** Apply this revision's typography, section width and natural measuring state
    * at 100% scale, and wait for any outstanding layout-affecting resources. */
   prepare: ((window: MountedModelWindow, rowFills?: ModelRowFills) => Promise<void>) & {
@@ -76,7 +81,7 @@ export interface ModelFlowSource {
 
 async function mount(source: ModelFlowSource, first: number, end: number, opening = false) {
   source.signal.throwIfAborted()
-  if (!opening) await yieldModelTask()
+  if (!opening) await (source.yieldMeasurement?.() ?? yieldModelTask())
   source.signal.throwIfAborted()
   const window = source.window.render(
     Math.max(0, first - 1),
@@ -250,6 +255,19 @@ export async function readNaturalModelWindow(
   let capacity = resumeAt === undefined ? standardCapacity : resumeAt - first
   if (capacity < 1 || capacity > standardCapacity + (first === 0 && !opening ? 1 : 0))
     capacity = standardCapacity
+  const workBudget = opening ? undefined : source.measurementWindowBudget?.()
+  if (workBudget !== undefined) {
+    let work = source.doc.maybeChild(first - 1)?.nodeSize ?? 0
+    const limit = Math.min(size, first + capacity)
+    for (let i = first; i < limit; i++) {
+      work += source.doc.child(i).nodeSize
+      const trailing = i + 1 < size ? source.doc.child(i + 1).nodeSize : 0
+      if (work + trailing > workBudget) {
+        capacity = Math.max(1, i - first)
+        break
+      }
+    }
+  }
   while (true) {
     let end = Math.min(size, first + capacity)
     if (end + 1 === size && (resumeAt === undefined || capacity === standardCapacity)) end = size
@@ -259,7 +277,10 @@ export async function readNaturalModelWindow(
     const spans = measurementSpans(nodes, mountedFirst + window.view.state.doc.childCount)
     const crossing = spans.find((span) => span.first < end && span.end > end)
     if (crossing) {
-      if (capacity < standardCapacity && resumeAt !== undefined) {
+      if (
+        capacity < standardCapacity &&
+        (resumeAt !== undefined || (workBudget !== undefined && crossing.first <= first))
+      ) {
         capacity = standardCapacity
         continue
       }
@@ -465,7 +486,11 @@ export async function measureModelFlow(
     sourceTo: number,
     prepared?: PreparedModelWindow,
   ) => Promise<void>,
-  { opening = false }: { opening?: boolean } = {},
+  {
+    opening = false,
+    checkpointThrough,
+    periodicCheckpoints = true,
+  }: { opening?: boolean; checkpointThrough?: number; periodicCheckpoints?: boolean } = {},
 ): Promise<MeasuredModelFlow> {
   const blocks: BlockBox[] = []
   const floats: MeasuredModelFlow['floats'] = []
@@ -477,6 +502,7 @@ export async function measureModelFlow(
   let totalHeight = 0
   let firstIsTable = false
   let nextCheckpoint = 2 * (MAX_WINDOW_BLOCKS - 2)
+  let requestedCheckpoint = checkpointThrough
   try {
     for (let first = 0; first < size;) {
       source.signal.throwIfAborted()
@@ -550,7 +576,13 @@ export async function measureModelFlow(
         for (const [pos, facts] of record.paint)
           source.paint.set(pos + posDelta, rebaseBlockPaint(facts, posDelta))
       first = end
-      if (checkpoint && (firstPaper || end >= nextCheckpoint) && end < size) {
+      const atDemand = requestedCheckpoint !== undefined && to >= requestedCheckpoint
+      if (
+        checkpoint &&
+        (firstPaper || atDemand || (periodicCheckpoints && end >= nextCheckpoint)) &&
+        end < size
+      ) {
+        if (atDemand) requestedCheckpoint = undefined
         if (!firstPaper || end >= nextCheckpoint) nextCheckpoint = end * 2
         const snapshot = blocks.map((block) => ({ ...block }))
         finishSpacing(snapshot, firstIsTable)

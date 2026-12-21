@@ -82,6 +82,8 @@ import { hasLineNumbering, syncPreviewLineNumbers } from '../editor/line-numbers
 import { waitForMeasurementResources } from '../editor/model-measure-presentation'
 import type { RenderPrintPages } from '../file-actions'
 import { activePrintCapture, PDF_PRINT_GROUP_PAGES } from '../print-capture'
+import { supportsDocsPrintScale } from '../host/docs-host'
+import { printZoom } from '../print-zoom'
 import type { CapturedOutputBody } from '../editor/model-viewport-session'
 import type { EditorView } from '@tiptap/pm/view'
 import {
@@ -526,6 +528,65 @@ export interface CloneChild {
   emptyRangeEnd?: boolean
 }
 
+type PrintFlowBox = { height: number; mt: string; mb: string }
+
+/** Measure the clone's own formatting context once per wrap width. The canvas
+ * uses its natural flow coordinates for cuts, while the printer must retain
+ * the clone's actual heights, including fractional differences in margins. */
+function printFlowBoxes(
+  root: HTMLElement,
+  html: string,
+  width: number,
+  blocks: number,
+  zoom: number,
+): PrintFlowBox[] | undefined {
+  const doc = root.ownerDocument
+  const sheet = doc.createElement('div')
+  sheet.className = 'pv-page'
+  sheet.style.cssText = 'position:absolute;visibility:hidden;height:0;pointer-events:none'
+  sheet.inert = true
+  sheet.style.width = `${width}px`
+  sheet.style.zoom = String(zoom)
+  sheet.style.setProperty('--section-content-w', `${width}px`)
+  const clip = doc.createElement('div')
+  clip.className = 'pv-clip'
+  const offset = doc.createElement('div')
+  offset.className = 'pv-offset'
+  const body = doc.createElement('div')
+  body.className = 'doc-page pv-content'
+  body.innerHTML = html
+  if (body.childElementCount !== blocks) return
+  offset.append(body)
+  clip.append(offset)
+  sheet.append(clip)
+  root.append(sheet)
+  try {
+    const boxes: PrintFlowBox[] = []
+    // Keep both edges near the viewport origin. DOMRects lose fractional
+    // precision far down the document, even when the exact height is small.
+    const range = 2 ** 16
+    let translateY = 0
+    for (const el of body.children) {
+      let rect = el.getBoundingClientRect()
+      if (Math.abs(rect.top) > range || Math.abs(rect.bottom) > range) {
+        translateY -= Math.round(rect.top / zoom)
+        sheet.style.transform = `translateY(${translateY}px)`
+        rect = el.getBoundingClientRect()
+      }
+      if (rect.height > range) return
+      const style = getComputedStyle(el)
+      boxes.push({
+        height: rect.height / zoom,
+        mt: style.marginTop,
+        mb: style.marginBottom,
+      })
+    }
+    return boxes
+  } finally {
+    sheet.remove()
+  }
+}
+
 /**
  * Per-page full-document clones cost pages × doc DOM; past this budget (top-level
  * blocks × pages) a 300+-page document OOMs the renderer during preview/export
@@ -577,14 +638,45 @@ export function cloneBlockHtml(
   return tmp.outerHTML
 }
 
-/** pruned clone for one page window: blocks intersecting [from-pad, to+pad] verbatim, pruned runs as spacers */
-export function prunedCloneHtml(kids: CloneChild[], from: number, to: number): string {
-  const lo = from - CLONE_PRUNE_PAD
-  const hi = to + CLONE_PRUNE_PAD
+/** Clone one page's flow window, replacing omitted runs with measured spacers. */
+export function prunedCloneHtml(
+  kids: CloneChild[],
+  from: number,
+  to: number,
+  flow?: {
+    boxes: PrintFlowBox[]
+    printBoxes?: PrintFlowBox[]
+    whole: boolean
+    from?: number
+    to?: number
+  },
+): string {
+  const lo = flow?.whole ? -Infinity : from - CLONE_PRUNE_PAD
+  const hi = flow?.whole ? Infinity : to + CLONE_PRUNE_PAD
+  let inkStart = lo
+  let inkEnd = hi
+  if (flow) {
+    // Preserve the real siblings at both clip edges. These supply the same
+    // collapsed margins, contextual paragraph styles and cut-table borders.
+    const first = flow.from ?? from
+    const last = flow.to ?? to
+    inkStart = first
+    inkEnd = last
+    let before: CloneChild | undefined
+    for (const child of kids) {
+      if (child.zero) continue
+      if (child.vBottom <= first) before = child
+      if (child.vTop >= last) {
+        inkEnd = child.vBottom
+        break
+      }
+    }
+    if (before) inkStart = before.vTop
+  }
   const parts: string[] = []
   let lastKept: CloneChild | null = null
   let pruned = false
-  for (const c of kids) {
+  for (const [index, c] of kids.entries()) {
     const outside = c.vBottom <= lo || c.vTop >= hi
     if (!c.zero && outside) {
       pruned = true
@@ -603,7 +695,18 @@ export function prunedCloneHtml(kids: CloneChild[], from: number, to: number): s
     }
     // Keep the spacer boundaries even for omitted ends. Blink rounds each
     // spacer's height independently, so merging several can shift later text.
-    if (!(c.emptyRangeEnd && outside)) parts.push(c.html)
+    if (!c.zero && flow && (c.vBottom <= inkStart || c.vTop >= inkEnd)) {
+      // Keep the block's real margin collapse in this formatting context.
+      // One combined spacer can shift a boundary by a printer pixel.
+      const { height, mt, mb } = flow.boxes[index]
+      const print = flow.printBoxes?.[index]
+      const printStyle = print
+        ? `--pv-flow-print-h:${print.height}px;--pv-flow-print-mt:${print.mt};--pv-flow-print-mb:${print.mb};`
+        : ''
+      parts.push(
+        `<div class="pv-flow-box" style="--pv-flow-h:${height}px;--pv-flow-mt:${mt};--pv-flow-mb:${mb};${printStyle}"></div>`,
+      )
+    } else if (!(c.emptyRangeEnd && outside)) parts.push(c.html)
     // zero-height markers anchor positions too: skipping them here made every
     // following marker's spacer re-span the full distance from the last real
     // block, inflating the clone flow (blank pages past the drift)
@@ -1339,9 +1442,37 @@ export function PaginationPreview(props: PreviewProps) {
   /** Top Y of the endnote area (virtual coordinates); null = no endnotes */
   const [endnotesTop, setEndnotesTop] = useState<number | null>(null)
   const [html, setHtml] = useState('')
-  /** non-null = pruned-clone mode (large documents): per-page windows instead of full clones */
-  const [cloneKids, setCloneKids] = useState<CloneChild[] | null>(null)
-  const [mountedPages, setMountedPages] = useState<ReadonlySet<number>>(() => new Set())
+  /** A captured revision can supply lighter page windows for grouped output. */
+  const [clone, setClone] = useState<{
+    kids: CloneChild[]
+    flows: Map<number, Map<number, PrintFlowBox[]>>
+    overBudget: boolean
+  } | null>(null)
+  const [{ pages: mountedPages, zoom: groupZoom }, setMountedGroup] = useState({
+    pages: new Set<number>(),
+    zoom: 1,
+  })
+  const cloneHtml = (from: number, to: number, width?: number, lift = 0, extend = 0) => {
+    if (!clone) return html
+    const measure = width === undefined ? undefined : clone.flows.get(width)
+    const boxes = measure?.get(1)
+    const printBoxes = measure?.get(groupZoom)
+    if ((!boxes || !printBoxes) && !clone.overBudget) return html
+    return prunedCloneHtml(
+      clone.kids,
+      from,
+      to,
+      boxes && printBoxes
+        ? {
+            boxes,
+            printBoxes: groupZoom === 1 ? undefined : printBoxes,
+            whole: !clone.overBudget,
+            from: from - lift,
+            to: to + extend,
+          }
+        : undefined,
+    )
+  }
   const scrollRef = useRef<HTMLDivElement>(null)
   const captureSignal = useRef<AbortSignal | null>(null)
   const [cellPageBoxes, setCellPageBoxes] = useState<CellPageBox[]>([])
@@ -1654,7 +1785,24 @@ export function PaginationPreview(props: PreviewProps) {
       }
       const snapshotBlock = (el: HTMLElement) => cloneBlockHtml(el, targetBlocks.get(el))
       setCellPageBoxes(collectCellPageBoxes(pm))
-      if (shouldPruneClones(computed.length, kidEls.length, pm.getElementsByTagName('*').length)) {
+      const independentFlow =
+        initial.current.backgroundOutput &&
+        computed.length > PDF_PRINT_GROUP_PAGES &&
+        !floats.length &&
+        !hasLineNumbering(live) &&
+        !sectionVertical(section) &&
+        !live.some((sec) => sectionVertical(sec.settings)) &&
+        !computed.some((slice) => slice.regions) &&
+        // Fallback ordered lists depend on siblings. Drop caps and fixed-height
+        // lines may paint outside their measured blocks.
+        !pm.querySelector('.doc-li-ordered:not([data-marker]), .has-drop-cap, .doc-lh-fixed') &&
+        !blocks.some(
+          (block) =>
+            block.floated || block.floatTable || block.lifted || block.el?.dataset.anchorDy,
+        )
+      const elementCount = pm.getElementsByTagName('*').length
+      const overBudget = shouldPruneClones(computed.length, kidEls.length, elementCount)
+      if (overBudget || independentFlow) {
         const metas: CloneChild[] = []
         // These body-level OOXML range ends are empty passthrough nodes. A
         // bookmark destination lives on the start, not on its matching end.
@@ -1704,10 +1852,44 @@ export function PaginationPreview(props: PreviewProps) {
               rangeEnds.has(el),
           })
         }
-        setCloneKids(metas)
-        setHtml('')
+        const useMeasuredWindow =
+          !!independentFlow &&
+          metas.every((child, i) => {
+            // DOMRects use single-precision coordinates in Blink. At the end
+            // of a long flow their precision can be coarser than a layout unit.
+            const rounding = Math.max(1 / 64, Math.abs(child.vTop) * 2 ** -23)
+            return (
+              child.mt >= 0 &&
+              child.mb >= 0 &&
+              (!i || child.vTop >= metas[i - 1].vBottom - rounding)
+            )
+          })
+        const flows = new Map<number, Map<number, PrintFlowBox[]>>()
+        if (useMeasuredWindow && scrollRef.current) {
+          const body = metas.map((child) => child.html).join('')
+          const widths = new Set(
+            (live.length ? live.map((info) => info.settings) : [section]).map(
+              (settings) => sectionPageBox(settings).contentWidth,
+            ),
+          )
+          const zooms = new Set(
+            supportsDocsPrintScale() ? [1, printZoom(), printZoom(undefined, 'printer')] : [1],
+          )
+          if (widths.size * zooms.size * elementCount <= CLONE_PRUNE_ELEMENT_BUDGET) {
+            for (const width of widths) {
+              const byZoom = new Map<number, PrintFlowBox[]>()
+              for (const zoom of zooms) {
+                const boxes = printFlowBoxes(scrollRef.current, body, width, metas.length, zoom)
+                if (boxes) byZoom.set(zoom, boxes)
+              }
+              if (byZoom.has(1)) flows.set(width, byZoom)
+            }
+          }
+        }
+        setClone(overBudget || flows.size ? { kids: metas, flows, overBudget } : null)
+        setHtml(overBudget ? '' : kidEls.map(snapshotBlock).join(''))
       } else {
-        setCloneKids(null)
+        setClone(null)
         setHtml(kidEls.map(snapshotBlock).join(''))
       }
       return true
@@ -1759,7 +1941,11 @@ export function PaginationPreview(props: PreviewProps) {
     // A navigation effect can already be queued when a print or export starts.
     if (activePrintCapture() !== capture)
       throw new DOMException('Print source is busy', 'AbortError')
-    flushSync(() => setMountedPages(new Set(indices)))
+    const zoom =
+      Number(
+        root.closest<HTMLElement>('.pagination-preview')?.style.getPropertyValue('--pv-print-zoom'),
+      ) || 1
+    flushSync(() => setMountedGroup({ pages: new Set(indices), zoom }))
     const first = root.children[indices[0]]
     if (first)
       root.scrollTop += first.getBoundingClientRect().top - root.getBoundingClientRect().top
@@ -2140,13 +2326,12 @@ export function PaginationPreview(props: PreviewProps) {
                       <div
                         className="doc-page pv-content"
                         dangerouslySetInnerHTML={{
-                          __html: cloneKids
-                            ? prunedCloneHtml(
-                                cloneKids,
-                                slice.repeatHeader.top,
-                                slice.repeatHeader.top + slice.repeatHeader.height,
-                              )
-                            : html,
+                          __html: cloneHtml(
+                            slice.repeatHeader.top,
+                            slice.repeatHeader.top + slice.repeatHeader.height,
+                            wrapWOf(slice.section),
+                            seamLift,
+                          ),
                         }}
                       />
                     </div>
@@ -2218,13 +2403,10 @@ export function PaginationPreview(props: PreviewProps) {
                                     <div
                                       className="doc-page pv-content"
                                       dangerouslySetInnerHTML={{
-                                        __html: cloneKids
-                                          ? prunedCloneHtml(
-                                              cloneKids,
-                                              col.repeatHeader.top,
-                                              col.repeatHeader.top + col.repeatHeader.height,
-                                            )
-                                          : html,
+                                        __html: cloneHtml(
+                                          col.repeatHeader.top,
+                                          col.repeatHeader.top + col.repeatHeader.height,
+                                        ),
                                       }}
                                     />
                                   </div>
@@ -2249,13 +2431,10 @@ export function PaginationPreview(props: PreviewProps) {
                                     data-pv-body=""
                                     data-pv-win={col.start}
                                     dangerouslySetInnerHTML={{
-                                      __html: cloneKids
-                                        ? prunedCloneHtml(
-                                            cloneKids,
-                                            col.start,
-                                            tailWindow ? col.start + region.height : col.end,
-                                          )
-                                        : html,
+                                      __html: cloneHtml(
+                                        col.start,
+                                        tailWindow ? col.start + region.height : col.end,
+                                      ),
                                     }}
                                   />
                                 </div>
@@ -2303,14 +2482,14 @@ export function PaginationPreview(props: PreviewProps) {
                         data-pv-win={slice.start}
                         data-pv-cut-inset={openTop + bodyLift || undefined}
                         dangerouslySetInnerHTML={{
-                          __html: cloneKids
-                            ? prunedCloneHtml(
-                                cloneKids,
-                                slice.start,
-                                // last page opens its clip to full capacity; the window must cover it
-                                i === slices.length - 1 ? slice.start + contentH : slice.end,
-                              )
-                            : html,
+                          __html: cloneHtml(
+                            slice.start,
+                            // last page opens its clip to full capacity; the window must cover it
+                            i === slices.length - 1 ? slice.start + contentH : slice.end,
+                            wrapWOf(slice.section),
+                            Math.max(0, openTop + bodyLift),
+                            Math.max(0, seam.extend),
+                          ),
                         }}
                       />
                     </div>
