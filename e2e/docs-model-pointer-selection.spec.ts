@@ -23,7 +23,7 @@ test('mouse drags select, copy and delete across editable pages in both directio
       ]
         .map(
           (text, i) =>
-            `<w:p>${i === 2 || i === 4 ? '<w:pPr><w:pageBreakBefore/></w:pPr>' : ''}<w:r><w:t>${text}</w:t></w:r></w:p>`,
+            `<w:p>${i === 2 || i === 4 ? '<w:pPr><w:pageBreakBefore/></w:pPr>' : i === 0 ? '<w:pPr><w:spacing w:after="480"/></w:pPr>' : ''}<w:r><w:t>${text}</w:t></w:r></w:p>`,
         )
         .join(''),
     }),
@@ -111,6 +111,17 @@ test('mouse drags select, copy and delete across editable pages in both directio
     await page.mouse.move(samePage.x, samePage.y, { steps: 5 })
     await page.mouse.up()
     await expect.poll(async () => (await snapshot()).selected).toBe('page')
+    const clear = await point('Intervening first', 5)
+    await page.mouse.click(clear.x, clear.y)
+    await expect.poll(async () => (await snapshot()).selected).toBe('')
+    await page.mouse.move(a.x, a.y)
+    await page.mouse.down()
+    await page.mouse.move(samePage.x, samePage.y, { steps: 5 })
+    await expect.poll(async () => (await snapshot()).selected).toBe('page')
+    await page.mouse.move(samePage.x, (samePage.y + clear.y) / 2)
+    await page.mouse.up()
+    await expect.poll(async () => (await snapshot()).selected).toBe('page')
+
     const expected = 'page anchor\n\nIntervening first\n\nSecond'
     const before = await snapshot()
     for (const [from, to] of [

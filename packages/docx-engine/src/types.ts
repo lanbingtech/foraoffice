@@ -180,6 +180,8 @@ export interface Run {
    * Word; kept in the run model so marked paragraphs stay editable.
    */
   xeTerm?: string
+  /** Hidden table-of-contents entry instruction. */
+  tcInstruction?: string
   /**
    * The run is a cross-reference (REF field) to the named bookmark; `text`
    * holds the cached display result. Regenerates as a full REF field.
@@ -1254,6 +1256,10 @@ export interface FieldDisplay {
   anchor?: string
   /** Bookmark of a TOC page-number field whose entry has no hyperlink. */
   pageRef?: string
+  /** PAGEREF has a hyperlink on the page number without linking the title. */
+  pageRefHyperlink?: boolean
+  suppressPage?: boolean
+  pageSeparator?: string
   /** tocLine whose whole result is a tracked deletion (left/right hold the deleted text) */
   deleted?: boolean
   /** the deleted tocLine's paragraph mark is deleted too: Word's markup view shows no line at all */

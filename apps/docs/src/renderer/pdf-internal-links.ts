@@ -90,12 +90,14 @@ export function createPdfLinkCollector(blocks: BookmarkBlock[]) {
   }
   const bookmarkIdx = new Set(idxByAnchor.values())
   const byIdx = new Map<number, Target>()
+  const byAnchor = new Map<string, Target>()
   const byTitle = new Map<string, Target>()
   const windows: FlowWindow[] = []
   const sources: Array<{
     win: FlowWindow
     flowY: number
     idx?: number
+    anchor?: string
     title: string
     rect: LinkRect
   }> = []
@@ -119,14 +121,24 @@ export function createPdfLinkCollector(blocks: BookmarkBlock[]) {
         const idx = Number(target.dataset.idx)
         if (bookmarkIdx.has(idx)) measureTarget(byIdx, idx, target, win)
       }
+      for (const target of el.querySelectorAll<HTMLElement>(
+        '[data-bookmarks], [data-hidden-bookmarks]',
+      )) {
+        const names = [target.dataset.bookmarks, target.dataset.hiddenBookmarks].join(' ').trim()
+        if (names)
+          for (const anchor of names.split(/\s+/)) measureTarget(byAnchor, anchor, target, win)
+      }
       for (const target of el.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6')) {
         measureTarget(byTitle, norm(target.textContent ?? ''), target, win)
       }
-      for (const link of el.querySelectorAll<HTMLElement>('a[href^="#"], .doc-toc-line')) {
+      for (const link of el.querySelectorAll<HTMLElement>(
+        'a[href^="#"], .doc-toc-line, [data-toc-page-anchor]',
+      )) {
         const href = link.getAttribute('href')
-        const idx = idxByAnchor.get(href ? href.slice(1) : (link.dataset.tocAnchor ?? ''))
-        const title = href ? '' : norm(link.dataset.tocTitle ?? '')
-        if (idx === undefined && !title) continue
+        const anchor = href ? href.slice(1) : link.dataset.tocPageAnchor || link.dataset.tocAnchor
+        const idx = anchor ? idxByAnchor.get(anchor) : undefined
+        const title = anchor || link.dataset.tocPageRef ? '' : norm(link.dataset.tocTitle ?? '')
+        if (!anchor && !title) continue
         for (const r of link.getClientRects()) {
           const x1 = Math.max(0, r.left - page.left)
           const y1 = Math.max(0, r.top - page.top)
@@ -136,6 +148,7 @@ export function createPdfLinkCollector(blocks: BookmarkBlock[]) {
           sources.push({
             win,
             idx,
+            anchor,
             title,
             flowY: win.start + ((r.top + r.bottom) / 2 - win.cutTop) / win.k,
             rect: {
@@ -155,8 +168,10 @@ export function createPdfLinkCollector(blocks: BookmarkBlock[]) {
     windows.sort(windowOrder)
     sources.sort((a, b) => windowOrder(a.win, b.win))
     const out: PdfInternalLink[] = []
-    for (const { win, flowY, idx, title, rect } of sources) {
-      const target = idx !== undefined ? byIdx.get(idx) : byTitle.get(title)
+    for (const { win, flowY, idx, anchor, title, rect } of sources) {
+      const target =
+        (anchor ? byAnchor.get(anchor) : undefined) ??
+        (idx !== undefined ? byIdx.get(idx) : byTitle.get(title))
       if (!target || windowAt(windows, flowY) !== win) continue
       const dest = windows[pageOfY(windows, target.flowY)]
       const y = dest.cutTop - dest.page.top + (target.flowY + target.inset - dest.start) * dest.k

@@ -12,8 +12,8 @@ import { sourceCompositionKey } from './source-composition'
 import { leadingCellAt, rowBorderAt } from './table-border-hover'
 import type { ViewportSurface } from './viewport-surface'
 
-/** A native drag is confined to its contenteditable. Resolve both endpoints
- * in the owner's document so a table split across pages remains one table. */
+/** Resolve drag endpoints in the owner document, including within a page with
+ * absolutely positioned text and across pages of a split table. */
 export function installViewportPointerSelection(
   canvas: HTMLElement,
   owner: Pick<AuthoredDocument, 'read' | 'dispatch'>,
@@ -24,12 +24,15 @@ export function installViewportPointerSelection(
   const events = { capture: true, signal: lifetime }
   let drag:
     | {
-        start: ViewportSurface
         document: EditorState['doc']
         anchor: number
+        head: number
+        x: number
+        y: number
+        moved: boolean
+        collapseOnClick: boolean
         anchorCell: ResolvedPos | null
         selectingCells: boolean
-        crossed: boolean
       }
     | undefined
   const cancel = () => {
@@ -116,13 +119,21 @@ export function installViewportPointerSelection(
             ? state.selection.$anchorCell
             : cellAround(state.selection.$anchor)
           : cell
+      const anchor = event.shiftKey ? state.selection.anchor : point.pos
       drag = {
-        start,
         document: state.doc,
-        anchor: event.shiftKey ? state.selection.anchor : point.pos,
+        anchor,
+        head: anchor,
+        x: event.clientX,
+        y: event.clientY,
+        moved: false,
+        collapseOnClick:
+          !event.shiftKey &&
+          state.selection instanceof TextSelection &&
+          !state.selection.empty &&
+          state.doc.resolve(point.pos).parent.inlineContent,
         anchorCell,
         selectingCells: false,
-        crossed: false,
       }
       if (
         event.shiftKey &&
@@ -142,38 +153,41 @@ export function installViewportPointerSelection(
     if (!drag) return
     const { state } = owner.read()
     if (state.doc !== drag.document || sourceCompositionKey.getState(state)) return cancel()
+    if (!drag.moved && drag.x === event.clientX && drag.y === event.clientY) return
+    drag.moved = true
     const el = doc.elementFromPoint(event.clientX, event.clientY)
-    if (!el) return
-    const surface = surfaceAt(el)
-    if (
-      !surface?.view?.editable ||
-      surface.view.composing ||
-      el.closest('[contenteditable]') !== surface.view.dom
-    )
-      return
-    if (!drag.anchorCell && !drag.crossed && surface === drag.start) return
-    const point = hit(surface, event)
-    if (!point) return
-    if (drag.anchorCell) {
-      const cell = el.closest('td,th') ? cellAt(state.doc, point) : null
+    const surface = el && surfaceAt(el)
+    const view = surface?.view
+    // A hit on the contenteditable itself is between placed blocks. Chromium
+    // can report position zero there even when the pointer is far down a page.
+    const point =
+      surface &&
+      view?.editable &&
+      !view.composing &&
+      el &&
+      el !== view.dom &&
+      el.closest('[contenteditable]') === view.dom
+        ? hit(surface, event)
+        : null
+    event.preventDefault()
+    if (drag.anchorCell && point) {
+      const cell = el?.closest('td,th') ? cellAt(state.doc, point) : null
       if (cell?.pos !== drag.anchorCell.pos || drag.selectingCells) {
-        event.preventDefault()
         if (cell && inSameTable(drag.anchorCell, cell)) selectCells(state, cell)
         else if (!drag.selectingCells) selectCells(state, drag.anchorCell)
-        if (!surface.view.hasFocus()) surface.view.focus()
+        if (view && !view.hasFocus()) view.focus()
         return
       }
     }
-    if (!drag.crossed && surface === drag.start) return
-    drag.crossed = true
-    event.preventDefault()
+    if (drag.selectingCells) return
+    if (point && state.doc.resolve(point.pos).parent.inlineContent) drag.head = point.pos
     const selection = TextSelection.between(
       state.doc.resolve(drag.anchor),
-      state.doc.resolve(point.pos),
+      state.doc.resolve(drag.head),
     )
     if (!selection.eq(state.selection))
       owner.dispatch(state.tr.setSelection(selection).setMeta('pointer', true))
-    if (!surface.view.hasFocus()) surface.view.focus()
+    if (point && view && !view.hasFocus()) view.focus()
   }
   doc.addEventListener(
     'mousemove',
@@ -183,11 +197,39 @@ export function installViewportPointerSelection(
     },
     events,
   )
+  // Prevent the browser from starting its own text range while this gesture
+  // owns the selection. Native caret clicks, multi-clicks and dragging an
+  // existing selection still use ProseMirror's normal mouse handlers.
+  doc.addEventListener(
+    'selectstart',
+    (event) => {
+      if (drag?.moved) event.preventDefault()
+    },
+    events,
+  )
+  doc.addEventListener(
+    'selectionchange',
+    (event) => {
+      if (drag?.moved && !drag.selectingCells) event.stopImmediatePropagation()
+    },
+    events,
+  )
   doc.addEventListener(
     'mouseup',
     (event) => {
       if (event.button !== 0) return
       extend(event)
+      if (drag?.collapseOnClick && !drag.moved) {
+        const { state } = owner.read()
+        const pos = drag.anchor
+        if (
+          state.doc === drag.document &&
+          (state.selection.anchor !== pos || state.selection.head !== pos)
+        )
+          owner.dispatch(
+            state.tr.setSelection(TextSelection.create(state.doc, pos)).setMeta('pointer', true),
+          )
+      }
       cancel()
     },
     events,

@@ -2516,7 +2516,7 @@ export function startModelViewport(
         owner.editor.storage.listNumbering?.styles,
       )
       const tr = state.tr
-      const pageOfBookmark = tocBookmarkPages(options.tocSource ?? [], layout)
+      const pageOfBookmark = tocBookmarkPages(options.tocSource ?? [], layout, doc)
       return applyTocPageDisplays(doc, tr, headings, displays, pageOfBookmark) ? tr.doc : doc
     },
     async captureOutputBody(

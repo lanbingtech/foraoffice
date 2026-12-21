@@ -12,6 +12,7 @@ export {
   sfntLineMetrics,
 } from './font-table'
 export { decodeEntities } from './parse-xml-text'
+export { fieldInstructions } from './parse-props'
 export { patchDrawingGroups, patchDrawingShapes } from './drawing-edit'
 export { sdtCheckboxGlyphs, sdtCheckboxIsChecked } from './checkbox-control'
 export {
@@ -160,6 +161,7 @@ export {
   type InlinePictureXmlOptions,
   type TableGenOptions,
   type TocEntry,
+  type TocFieldOptions,
 } from './generate'
 export {
   buildChartPartXml,

@@ -134,8 +134,13 @@ describe('applyTocPageDisplays', () => {
         ['i'],
         pages,
       ),
+    ).toBe(true)
+    expect(unmatched.doc.firstChild!.attrs.fieldDisplay.right).toBe('ii')
+    const deleted = editor.state.tr
+    expect(
+      applyTocPageDisplays(editor.state.doc, deleted, headings, ['i', 'ii'], () => undefined),
     ).toBe(false)
-    expect(unmatched.doc.firstChild!.attrs.fieldDisplay.right).toBe('19')
+    expect(deleted.doc.firstChild!.attrs.fieldDisplay.right).toBe('19')
   })
   it('invalidates the previous TOC geometry when a paper change keeps the same document', async () => {
     const { editor } = await openBlankDoc()
@@ -163,6 +168,11 @@ describe('applyTocPageDisplays', () => {
       },
       tocLineNode('Preface', '21'),
       { type: 'docHeading', attrs: { level: 1 }, content: [{ type: 'text', text: 'Preface' }] },
+      {
+        type: 'docHeading',
+        attrs: { level: 1, docxIndex: 7, bookmarks: ['ChapterOne'] },
+        content: [{ type: 'text', text: 'Bookmarked section' }],
+      },
     ] as never)
     const source = editor.state
     const paper = createModelMeasureWindow(document.createElement('div'), source, {

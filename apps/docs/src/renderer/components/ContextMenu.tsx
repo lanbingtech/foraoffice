@@ -16,6 +16,7 @@ import { redactTextBetween, type RedactableNode } from '../ai/redact-view'
 import type { TextboxDisplay } from '@genoffice/docx-engine'
 
 import { useI18n, type StringKey } from '../i18n/locale'
+import { useTocLabels } from './TocDialog'
 import { wordRangeAtCaret } from '../editor/comments'
 import {
   bringForward,
@@ -74,7 +75,8 @@ export interface ContextMenuState {
   /** Chromium's misspelling under the pointer, relayed by the main process after the menu opened */
   spell?: { word: string; suggestions: string[] } | null
   /** hyperlink under the pointer as rendered (a TOC line counts: Word treats its entries as links) */
-  link?: { href: string; toc?: boolean; tocTitle?: string } | null
+  link?: { href: string; toc?: boolean } | null
+  tocEntry?: boolean
   /** thread of the comment balloon the click landed on */
   commentId?: string | null
   /** opened from a margin balloon: `pos` is that item's anchor, not a pointer hit */
@@ -100,6 +102,8 @@ interface EditorContextMenuProps {
   onChangeListLevel?: (ilvl: number) => void
   /** F9 update fields (shown when the cursor is on an inline field) */
   onUpdateFields?: () => void
+  onUpdateToc?: () => void
+  onRemoveToc?: () => void
   /** Edit Field…: open the field-code dialog for that field */
   onEditField?: (field: FieldRange) => void
   /** Open Hyperlink: browser for http(s), in-document jump for #bookmark */
@@ -169,6 +173,8 @@ export function EditorContextMenu({
   onAdjustListIndents,
   onChangeListLevel,
   onUpdateFields,
+  onUpdateToc,
+  onRemoveToc,
   onEditField,
   onOpenLink,
   onRedact,
@@ -181,6 +187,7 @@ export function EditorContextMenu({
   trackChanges,
 }: EditorContextMenuProps) {
   const { t, lang } = useI18n()
+  const tocLabels = useTocLabels()
   const ref = useRef<HTMLDivElement>(null)
   const [submenu, setSubmenu] = useState<string | null>(null)
 
@@ -676,6 +683,18 @@ export function EditorContextMenu({
                 onTableDialog('properties')
               }),
             })}
+        </>
+      )}
+      {menu.tocEntry && (onUpdateToc || onRemoveToc) && (
+        <>
+          <div className="ctx-sep" />
+          {onUpdateToc &&
+            item(t('ribbonTocUpdate'), {
+              disabled: !canEdit,
+              key: 'F9',
+              onClick: run(onUpdateToc),
+            })}
+          {onRemoveToc && item(tocLabels.remove, { disabled: !canEdit, onClick: run(onRemoveToc) })}
         </>
       )}
       {!onPicture && (field || editor.isActive('instrField')) && onUpdateFields && (

@@ -61,6 +61,30 @@ export function removeLink(editor: Editor, range: { from: number; to: number }):
 
 export type LinkTarget = { kind: 'external'; url: string } | { kind: 'anchor'; name: string } | null
 
+const bookmarkIndexes = new WeakMap<PmNode, Map<string, number>>()
+
+/** Word's internal hyperlink targets are identities in the authored document. */
+export function documentBookmarks(doc: PmNode): ReadonlyMap<string, number> {
+  let anchors = bookmarkIndexes.get(doc)
+  if (!anchors) {
+    anchors = new Map<string, number>()
+    doc.descendants((node, position) => {
+      for (const names of [node.attrs.bookmarks, node.attrs.hiddenBookmarks]) {
+        if (!Array.isArray(names)) continue
+        for (const name of names) if (!anchors!.has(name)) anchors!.set(name, position)
+      }
+    })
+    bookmarkIndexes.set(doc, anchors)
+  }
+  return anchors
+}
+
+export function tocLinkAnchor(target: HTMLElement): string | undefined {
+  const page = target.closest<HTMLElement>('[data-toc-page-anchor]')
+  const line = target.closest<HTMLElement>('.doc-toc-line[data-toc-anchor]')
+  return page?.dataset.tocPageAnchor || line?.dataset.tocAnchor
+}
+
 /** what Open Hyperlink does with an address: browser for http(s), in-document jump for #bookmark */
 export function linkTarget(href: string): LinkTarget {
   const text = href.trim()

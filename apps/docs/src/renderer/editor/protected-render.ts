@@ -144,9 +144,12 @@ export function renderFieldSpec(field: FieldDisplay): DomSpec | null {
     const attrs: Record<string, string> = {
       class: `doc-toc-line doc-toc-l${Math.min(field.level ?? 1, 4)}${field.deleted ? ' doc-del' : ''}`,
       'data-toc-title': field.left ?? '',
-      title: jumpHint(),
     }
-    if (field.anchor) attrs['data-toc-anchor'] = field.anchor
+    if (field.anchor) {
+      attrs['data-toc-anchor'] = field.anchor
+      attrs.title = jumpHint()
+    }
+    if (field.pageRef) attrs['data-toc-page-ref'] = field.pageRef
     const titleAttrs: Record<string, string> = { class: 'doc-toc-title', contenteditable: 'false' }
     if (!field.runs && field.runStyleId) titleAttrs['data-style'] = field.runStyleId
     // direct pPr/run metrics of the entry paragraph beat the inherited body size
@@ -215,8 +218,21 @@ export function renderFieldSpec(field: FieldDisplay): DomSpec | null {
           ],
         ]
       : []
-    const pageAttrs = { class: 'doc-toc-page', contenteditable: 'false' }
+    const pageAttrs: Record<string, string> = { class: 'doc-toc-page', contenteditable: 'false' }
     if (field.pageRun) Object.assign(pageAttrs, textSpanSpec(field.pageRun)[1])
+    const linkedPageAttrs =
+      field.pageRefHyperlink && field.pageRef
+        ? { ...pageAttrs, 'data-toc-page-anchor': field.pageRef, title: jumpHint() }
+        : pageAttrs
+    if (field.suppressPage || field.pageSeparator !== undefined) {
+      const tail: DomSpec[] = field.suppressPage
+        ? []
+        : [
+            ['span', { contenteditable: 'false' }, field.pageSeparator ?? ' '],
+            ['span', linkedPageAttrs, field.right ?? ''],
+          ]
+      return ['div', attrs, ['span', bodyAttrs, ...num, ['span', titleAttrs, ...title], ...tail]]
+    }
     const reservedLabel: DomSpec[] = field.layoutPageLabels?.length
       ? [
           [
@@ -258,7 +274,7 @@ export function renderFieldSpec(field: FieldDisplay): DomSpec | null {
               },
               TOC_LEADER_GLYPH[field.leader ?? 'dot'].repeat(220),
             ],
-            ['span', pageAttrs, field.right ?? ''],
+            ['span', linkedPageAttrs, field.right ?? ''],
           ],
           ...reservedLabel,
         ],

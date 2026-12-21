@@ -1,4 +1,5 @@
 // Modified for ForaOffice: preserve supported header/footer textbox containers.
+import { parseFieldTree, type FieldFrame } from './field-tree'
 import JSZip from 'jszip'
 import { isEastAsianLangTag } from './char-class'
 import type { JSZipObject } from 'jszip'
@@ -199,7 +200,7 @@ import {
   mergeRuns,
   mergedBorderLinesOf,
   onlyOleFields,
-  onlyXeFields,
+  onlyEditableFields,
   paraBorderSidesOf,
   paraBordersOf,
   partXmlSpacePreserve,
@@ -1337,7 +1338,7 @@ async function buildBlock(
     }
     // XE (index entry) fields are invisible markers; a paragraph whose only
     // fields are XE stays editable (extractRuns round-trips the markers).
-    if (!onlyXeFields(detect)) return fieldPassthrough()
+    if (!onlyEditableFields(detect)) return fieldPassthrough()
   }
   // TOC-styled paragraphs are part of a TOC field result even when they carry
   // no field chars themselves (entries with literal page numbers). Editing
@@ -4576,6 +4577,7 @@ function foldFieldCodeParagraphs(blocks: Block[], ctx: BuildContext): void {
 
 /** Run keys that are content or field machinery, not formatting a field result inherits */
 const XE_INSTR_RE = /^\s*XE\s+(?:"([^"]*)"|(\S+))/
+const TC_INSTR_RE = /^\s*TC\s/i
 const REF_INSTR_RE = /^\s*REF\s+(?:"([^"]+)"|([^\s\\]+))/
 
 const RESULT_FORMAT_SKIP = new Set([
@@ -4586,6 +4588,7 @@ const RESULT_FORMAT_SKIP = new Set([
   'ruby',
   'noteRef',
   'xeTerm',
+  'tcInstruction',
   'refField',
   'refInstr',
   'instrField',
@@ -4837,6 +4840,8 @@ function extractRuns(
           const ref = REF_INSTR_RE.exec(fieldInstr)
           const hyper = convertibleHyperlink(fieldInstr)
           if (xe) pushFieldRun({ text: '', xeTerm: xe[1] ?? xe[2] }, rev)
+          else if (TC_INSTR_RE.test(fieldInstr))
+            pushFieldRun({ text: '', tcInstruction: fieldInstr }, rev)
           else if (ref) {
             const name = ref[1] ?? ref[2]
             pushFieldRun(
@@ -4934,7 +4939,7 @@ function extractRuns(
             // any other field (HYPERLINK with switches, ASK / FILLIN, the
             // mail-merge control fields NEXT / SKIPIF...): the cached result is
             // still the visible text — keep it as plain runs. Body paragraphs
-            // with these fields stay on the passthrough path (onlyXeFields
+            // with these fields stay on the passthrough path (onlyEditableFields
             // rejects them), so this only feeds display-only contexts such as
             // table cells and textbox content.
             for (const cached of fieldCachedRuns) pushRun(cached, rev)
@@ -5066,7 +5071,7 @@ function extractRuns(
     const xe = XE_INSTR_RE.exec(instr)
     const ref = REF_INSTR_RE.exec(instr)
     const merge = MERGEFIELD_INSTR_RE.exec(instr)
-    if (!xe && !ref && !merge && !SIMPLE_INLINE_FIELD_RE.test(instr)) {
+    if (!xe && !ref && !merge && !TC_INSTR_RE.test(instr) && !SIMPLE_INLINE_FIELD_RE.test(instr)) {
       walk(childrenOf(node), link, rev)
       return
     }
@@ -5081,6 +5086,7 @@ function extractRuns(
       : {}
     const dirty = /^(?:true|1)$/.test(String(attrsOf(node)['w:dirty'] ?? ''))
     if (xe) pushSimpleResult({ text: '', xeTerm: xe[1] ?? xe[2] }, rev)
+    else if (TC_INSTR_RE.test(instr)) pushSimpleResult({ text: '', tcInstruction: instr }, rev)
     else if (ref) {
       const name = ref[1] ?? ref[2]
       pushSimpleResult(
@@ -7418,78 +7424,6 @@ async function parseSettingsFlag(zip: JSZip, tag: string): Promise<boolean> {
   const file = zip.file('word/settings.xml')
   if (!file) return false
   return xmlFlagOn(await file.async('string'), tag)
-}
-
-/** A complex field in the part XML: its own span, its own instruction text and
- *  the fields nested inside it. */
-interface FieldFrame {
-  /** where the begin element starts */
-  start: number
-  /** where the end element ends */
-  end: number
-  /** the field's own instruction text (its own instrText runs only) */
-  instr: string
-  /** where the field's own separate element starts; -1 when it has none */
-  separateStart: number
-  /** where the field's own separate element ends; -1 when it has none */
-  separateEnd: number
-  /** the fields nested inside this one, in the order they appear */
-  children: FieldFrame[]
-}
-
-/** The field tokens of a part: the fldChar markers and the instruction runs.
- *  The element bodies are bounded (a fldChar carries no content, an instrText
- *  carries its instruction), so the scan never walks the whole part twice. */
-const FIELD_TOKEN_RE =
-  /<w:fldChar\b[^>]*?\/>|<w:fldChar\b[^>]*?>\s*<\/w:fldChar>|<w:instrText\b[^>]*>[\s\S]*?<\/w:instrText>/g
-
-/**
- * The complex fields of a part, as a tree. A field's span runs from its begin
- * to the end that closes it — counting the nested fields, so a child's end
- * does not close the parent (genoffice#2458). Each field carries only its own
- * instruction text: a nested child's instruction belongs to the child.
- */
-function parseFieldTree(xml: string): FieldFrame[] {
-  const roots: FieldFrame[] = []
-  const stack: FieldFrame[] = []
-  for (const match of xml.matchAll(FIELD_TOKEN_RE)) {
-    const token = match[0]
-    const at = match.index
-    if (token.startsWith('<w:instrText')) {
-      const top = stack[stack.length - 1]
-      if (top) top.instr += token.replace(/<[^>]+>/g, '')
-      continue
-    }
-    const type = /\bw:fldCharType\s*=\s*["'](begin|separate|end)["']/.exec(token)?.[1]
-    if (type === 'begin') {
-      const frame: FieldFrame = {
-        start: at,
-        end: -1,
-        instr: '',
-        separateStart: -1,
-        separateEnd: -1,
-        children: [],
-      }
-      const parent = stack[stack.length - 1]
-      if (parent) parent.children.push(frame)
-      else roots.push(frame)
-      stack.push(frame)
-      continue
-    }
-    if (type === 'separate') {
-      const top = stack[stack.length - 1]
-      if (top && top.separateEnd < 0) {
-        top.separateStart = at
-        top.separateEnd = at + token.length
-      }
-      continue
-    }
-    if (type === 'end') {
-      const frame = stack.pop()
-      if (frame) frame.end = at + token.length
-    }
-  }
-  return roots
 }
 
 /**

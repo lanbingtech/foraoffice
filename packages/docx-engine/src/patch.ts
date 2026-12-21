@@ -9,6 +9,7 @@ import { REDACT_EL, REDACT_NS, REDACT_PREFIX } from '@genoffice/agent-core/redac
 import {
   applyImageWrap,
   generateParagraphXml,
+  prependParagraphBookmarks,
   inlineRunsXml,
   mergePPrFormat,
   splitXmlChildren,
@@ -397,6 +398,8 @@ export type SaveBlock = (
       offsetEmu?: { x: number; y: number }
     }
 ) & {
+  /** Add point bookmarks to the existing paragraph without rewriting its runs. */
+  addedBookmarks?: string[]
   /** Top-level tracked insertion/deletion wrapper. */
   revision?: { kind: 'ins' | 'del' } & RevisionInfo
 }
@@ -777,6 +780,7 @@ export async function saveDocx(
     finalBlocks.every(
       (fb, i) =>
         fb.kind === 'original' &&
+        !fb.addedBookmarks?.length &&
         fb.docxIndex === visibleOriginalOrder[i] &&
         fb.revision === undefined,
     ) &&
@@ -1984,6 +1988,7 @@ export async function saveDocx(
     } else {
       xml = embedImage(fb.image)
     }
+    if (fb.addedBookmarks?.length) xml = prependParagraphBookmarks(xml, fb.addedBookmarks, genCtx)
     xml = resolveNewPictures(xml)
     // Inject newly created per-section header/footer references into the section's sectPr
     // (the reference must be the first sectPr child)

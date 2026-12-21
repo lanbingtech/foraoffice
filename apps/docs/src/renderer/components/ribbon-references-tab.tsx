@@ -8,15 +8,23 @@ import {
   citationText,
   generateCaptionXml,
   generateIndexFieldXml,
-  generateTocFieldXml,
   type Block,
   type SourceInfo,
-  type TocEntry,
 } from '@genoffice/docx-engine'
 import { Dropdown } from '@genoffice/ui/editor'
 import { PromptModal } from './PromptModal'
-import { collectHeadings } from '../editor/headings'
-import { t, useI18n, type StringKey } from '../i18n/locale'
+import {
+  applySmartTocHeadings,
+  editToc,
+  insertToc,
+  smartTocHeadings,
+  type TocAction,
+  type TocPages,
+  type TocSettings,
+} from '../editor/toc-fields'
+import { SmartTocDialog, TocDialog, useTocLabels } from './TocDialog'
+import { isPhasedContentPending, waitForFullContent } from '../phased-content'
+import { useI18n, type StringKey } from '../i18n/locale'
 import {
   IconBook,
   IconCaption,
@@ -32,120 +40,10 @@ import {
 /** icon size for the big icon-over-label ribbon buttons (slides ribbon parity) */
 import { BIG, TabProps, toggleDropdown } from './ribbon-tabs'
 
-function collectTocEntries(editor: Editor): TocEntry[] {
-  return collectHeadings(editor.state.doc, editor.storage.listNumbering?.styles).map(
-    ({ level, text }) => ({ level, text }),
-  )
-}
-
-/** Heading entries + real page numbers (headingPages and collectTocEntries share document order) */
-function collectTocEntriesWithPages(
-  editor: Editor,
-  headingPages?: () => Array<number | undefined> | null,
-): TocEntry[] {
-  const entries = collectTocEntries(editor)
-  const pages = headingPages?.()
-  if (pages && pages.length === entries.length) {
-    return entries.map((e, i) => ({ ...e, pageNo: pages[i] }))
-  }
-  return entries
-}
-
-/** PM nodes for a freshly generated TOC field (one docProtected per line) */
-function tocFieldNodes(entries: TocEntry[]): Array<Record<string, unknown>> {
-  return generateTocFieldXml(entries).map((xml, i) => ({
-    type: 'docProtected',
-    attrs: {
-      docxIndex: null,
-      blockType: 'passthrough',
-      label: t('ribbonTocFieldLabel'),
-      genXml: xml,
-      fieldDisplay: {
-        kind: 'tocLine',
-        left: entries[i].text,
-        right: entries[i].pageNo !== undefined ? String(entries[i].pageNo) : '',
-        level: entries[i].level,
-      },
-    },
-  }))
-}
-
-const PAGE_BREAK_PARAGRAPH_XML = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
-
-/** OOXML of a top-level PM node: editor-generated fragment or original slice */
-function xmlOfNode(node: { attrs: Record<string, unknown> }, blocks: Block[]): string {
+function xmlOfNode(node: { attrs: Record<string, unknown> }, blocks: Block[]) {
   if (node.attrs.genXml) return String(node.attrs.genXml)
-  const idx = node.attrs.docxIndex
-  if (idx === null || idx === undefined) return ''
-  return blocks.find((b) => b.docxIndex === idx)?.originalXml ?? ''
-}
-
-/**
- * Find the TOC field region (field begin ... matching end, tracked by fldChar
- * depth across top-level blocks) and replace it with a regenerated dirty TOC
- * field built from the current headings.
- */
-function updateTocField(
-  editor: Editor,
-  blocks: Block[],
-  headingPages?: () => Array<number | undefined> | null,
-): void {
-  const entries = collectTocEntriesWithPages(editor, headingPages)
-  if (entries.length === 0) {
-    window.alert(t('ribbonTocNoHeadings'))
-    return
-  }
-
-  const doc = editor.state.doc
-  let from = -1
-  let to = -1
-  let keepPageBreak = false
-  let depth = 0
-  let found = false
-  doc.forEach((node, offset) => {
-    if (found) return
-    const xml = xmlOfNode(node as never, blocks)
-    if (from === -1) {
-      if (/<w:instrText[^>]*>\s*TOC[\s\\]/.test(xml)) {
-        from = offset
-        depth = 0
-      } else {
-        return
-      }
-    }
-    depth += (xml.match(/w:fldCharType="begin"/g) ?? []).length
-    depth -= (xml.match(/w:fldCharType="end"/g) ?? []).length
-    if (depth <= 0) {
-      to = offset + node.nodeSize
-      keepPageBreak = /<w:br\s[^>]*w:type="page"/.test(xml)
-      found = true
-    }
-  })
-
-  const nodes = tocFieldNodes(entries)
-  if (keepPageBreak) {
-    nodes.push({
-      type: 'docProtected',
-      attrs: {
-        docxIndex: null,
-        blockType: 'passthrough',
-        label: t('ribbonPageBreak'),
-        genXml: PAGE_BREAK_PARAGRAPH_XML,
-        fieldDisplay: { kind: 'pageBreak' },
-      },
-    })
-  }
-
-  if (from === -1 || !found) {
-    window.alert(t('ribbonTocNotFound'))
-    return
-  }
-  editor
-    .chain()
-    .focus()
-    .deleteRange({ from, to })
-    .insertContentAt(from, nodes as never)
-    .run()
+  const index = node.attrs.docxIndex
+  return index == null ? '' : (blocks.find((block) => block.docxIndex === index)?.originalXml ?? '')
 }
 
 const CAPTION_LABEL_KEYS = [
@@ -355,8 +253,7 @@ interface ReferencesTabProps extends TabProps {
   /** footnotes/endnotes hold Zotero citation fields the bridge cannot see yet */
   zoteroNoteFields?: boolean
   onAddSource: (source: SourceInfo) => void
-  /** TOC page-number backfill: docHeadings in document order → real page numbers */
-  headingPages?: () => Array<number | undefined> | null
+  headingPages?: TocPages
 }
 
 export function ReferencesTab({
@@ -372,6 +269,12 @@ export function ReferencesTab({
   headingPages,
 }: ReferencesTabProps) {
   const { t } = useI18n()
+  const tocLabels = useTocLabels()
+  const [tocDialog, setTocDialog] = useState(false)
+  const [smartToc, setSmartToc] = useState<{
+    document: Editor['state']['doc']
+    candidates: ReturnType<typeof smartTocHeadings>
+  } | null>(null)
   const [captionOpen, setCaptionOpen] = useState(false)
   const [sourceOpen, setSourceOpen] = useState(false)
   const [zoteroBusy, setZoteroBusy] = useState<ZoteroCommand | null>(null)
@@ -406,17 +309,58 @@ export function ReferencesTab({
     }
   }
 
-  const insertToc = () => {
-    const entries = collectTocEntriesWithPages(editor, headingPages)
-    if (entries.length === 0) {
+  const tocConfig = {
+    originals: blocks,
+    styles: editor.storage.listNumbering?.styles,
+    pages: headingPages,
+    label: t('ribbonTocFieldLabel'),
+  }
+  const addToc = async (settings?: TocSettings, smart?: ReturnType<typeof smartTocHeadings>) => {
+    setDropdown(() => null)
+    if (isPhasedContentPending()) await waitForFullContent()
+    if (editor.isDestroyed || !editor.isEditable) return
+    const { state, view } = editor
+    const selection = state.selection.$from
+    const at = selection.depth ? selection.before(1) : selection.pos
+    const tr = state.tr
+    if (smart && state.doc === smartToc?.document) applySmartTocHeadings(tr, smart)
+    else if (smart) return
+    if (!insertToc(tr, at, tocConfig, settings)) {
       window.alert(t('ribbonTocNoHeadings'))
       return
     }
+    view.dispatch(tr)
+    editor.commands.focus()
+  }
+  const addManualToc = () => {
+    setDropdown(() => null)
     editor
       .chain()
       .focus()
-      .insertContent(tocFieldNodes(entries) as never)
+      .insertContent([
+        {
+          type: 'docParagraph',
+          attrs: { styleId: 'TOCHeading' },
+          content: [{ type: 'text', text: t('ribbonToc') }],
+        },
+        ...[1, 2, 3].map((index) => ({
+          type: 'docParagraph',
+          content: [{ type: 'text', text: tocLabels.manualEntry + ' ' + index }],
+        })),
+      ])
       .run()
+  }
+  const changeToc = async (action: TocAction) => {
+    setDropdown(() => null)
+    if (isPhasedContentPending()) await waitForFullContent()
+    if (editor.isDestroyed || !editor.isEditable) return
+    const tr = editor.state.tr
+    if (!editToc(tr, tocConfig, action)) {
+      window.alert(tocLabels.select)
+      return
+    }
+    if (tr.docChanged) editor.view.dispatch(tr)
+    editor.commands.focus()
   }
 
   const insertCitation = (source: SourceInfo) => {
@@ -453,11 +397,13 @@ export function ReferencesTab({
     setDropdown(() => null)
   }
 
-  const [xePrompt, setXePrompt] = useState<{ initial: string; at: number } | null>(null)
+  const [xePrompt, setXePrompt] = useState<{ initial: string; at: number; toc?: boolean } | null>(
+    null,
+  )
 
-  const markIndexEntry = () => {
+  const markIndexEntry = (toc = false) => {
     const { from, to } = editor.state.selection
-    setXePrompt({ initial: editor.state.doc.textBetween(from, to, ' ').trim(), at: to })
+    setXePrompt({ initial: editor.state.doc.textBetween(from, to, ' ').trim(), at: to, toc })
   }
 
   const submitIndexEntry = (term: string) => {
@@ -467,7 +413,9 @@ export function ReferencesTab({
       .focus()
       .insertContentAt(Math.min(xePrompt.at, editor.state.doc.content.size), {
         type: 'docXeMark',
-        attrs: { term },
+        attrs: xePrompt.toc
+          ? { tcInstruction: ' TC "' + term.replace(/"/g, '') + '" \\l 1 ' }
+          : { term },
       } as never)
       .run()
   }
@@ -475,7 +423,8 @@ export function ReferencesTab({
   const insertIndex = () => {
     const terms: string[] = []
     editor.state.doc.descendants((node) => {
-      if (node.type.name === 'docXeMark') terms.push(String(node.attrs.term))
+      if (node.type.name === 'docXeMark' && !node.attrs.tcInstruction)
+        terms.push(String(node.attrs.term))
     })
     if (terms.length === 0) {
       window.alert(t('ribbonNoIndexEntries'))
@@ -570,28 +519,80 @@ export function ReferencesTab({
 
       <div className="ribbon-group">
         <div className="ribbon-group-items">
-          <button
-            className="rb-big"
-            disabled={!hasDoc}
-            data-tip={t('ribbonTocTip')}
-            onClick={insertToc}
-          >
-            <span className="rb-big-icon">
-              <IconToc size={BIG} />
-            </span>
-            <span>{t('ribbonToc')}</span>
-          </button>
-          <button
-            className="rb-big"
-            disabled={!hasDoc}
-            data-tip={t('ribbonTocUpdateTip')}
-            onClick={() => updateTocField(editor, blocks, headingPages)}
-          >
-            <span className="rb-big-icon">
-              <IconRefresh size={BIG} />
-            </span>
-            <span>{t('ribbonTocUpdate')}</span>
-          </button>
+          <div className="rb-split-wrap">
+            <button
+              className="rb-big"
+              disabled={!hasDoc}
+              data-tip={t('ribbonTocTip')}
+              onClick={() => toggleDropdown(setDropdown, 'tocInsert')}
+            >
+              <span className="rb-big-icon">
+                <IconToc size={BIG} />
+                <IconCaret />
+              </span>
+              <span>{t('ribbonToc')}</span>
+            </button>
+            {dropdown === 'tocInsert' && (
+              <div data-rb-panel="" className="layout-menu">
+                <button onClick={() => addToc()}>{tocLabels.automatic}</button>
+                <button
+                  onClick={() => {
+                    setDropdown(() => null)
+                    const document = editor.state.doc
+                    setSmartToc({ document, candidates: smartTocHeadings(document) })
+                  }}
+                >
+                  {tocLabels.smart}
+                </button>
+                <button onClick={addManualToc}>{tocLabels.manual}</button>
+                <button
+                  onClick={() => {
+                    setDropdown(() => null)
+                    markIndexEntry(true)
+                  }}
+                >
+                  {tocLabels.markEntry}
+                </button>
+                <button
+                  onClick={() => {
+                    setDropdown(() => null)
+                    setTocDialog(true)
+                  }}
+                >
+                  {tocLabels.custom}
+                </button>
+              </div>
+            )}
+          </div>
+          <div className="rb-split-wrap">
+            <button
+              className="rb-big"
+              disabled={!hasDoc}
+              data-tip={t('ribbonTocUpdateTip')}
+              onClick={() => toggleDropdown(setDropdown, 'tocUpdate')}
+            >
+              <span className="rb-big-icon">
+                <IconRefresh size={BIG} />
+                <IconCaret />
+              </span>
+              <span>{t('ribbonTocUpdate')}</span>
+            </button>
+            {dropdown === 'tocUpdate' && (
+              <div data-rb-panel="" className="layout-menu">
+                <button onClick={() => changeToc('pages')}>{tocLabels.pagesOnly}</button>
+                <button onClick={() => changeToc('rebuild')}>{tocLabels.entire}</button>
+                <button onClick={() => changeToc('remove')}>{tocLabels.remove}</button>
+              </div>
+            )}
+          </div>
+          {tocDialog && <TocDialog onClose={() => setTocDialog(false)} onInsert={addToc} />}
+          {smartToc && (
+            <SmartTocDialog
+              candidates={smartToc.candidates}
+              onClose={() => setSmartToc(null)}
+              onInsert={(headings) => void addToc(undefined, headings)}
+            />
+          )}
         </div>
         <div className="ribbon-group-label">{t('ribbonToc')}</div>
       </div>
@@ -729,7 +730,7 @@ export function ReferencesTab({
       )}
       {xePrompt && (
         <PromptModal
-          title={t('ribbonMarkEntryTitle')}
+          title={xePrompt.toc ? tocLabels.markEntry : t('ribbonMarkEntryTitle')}
           placeholder={t('ribbonMarkEntryPh')}
           initial={xePrompt.initial}
           onSubmit={submitIndexEntry}

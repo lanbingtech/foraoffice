@@ -322,6 +322,24 @@ export function headingPagesOf(
   cuts: readonly PageCut[],
   headings: ReadonlyArray<HTMLElement | number | null>,
 ): { pages: Array<number | undefined>; misses: number } {
+  const cutsByHeading = headingCutsOf(blocks, cuts, headings)
+  const pages = cutsByHeading.map((cut) => cut?.pageNo)
+  return { pages, misses: pages.filter((page) => page === undefined).length }
+}
+
+export function headingPageLabelsOf(
+  blocks: readonly BlockBox[],
+  cuts: readonly PageCut[],
+  headings: ReadonlyArray<HTMLElement | number | null>,
+): Array<string | undefined> {
+  return headingCutsOf(blocks, cuts, headings).map((cut) => cut?.display)
+}
+
+function headingCutsOf(
+  blocks: readonly BlockBox[],
+  cuts: readonly PageCut[],
+  headings: ReadonlyArray<HTMLElement | number | null>,
+): Array<PageCut | undefined> {
   const byEl = new Map<HTMLElement, BlockBox>()
   const byPos = new Map<number, BlockBox>()
   const byIdx = new Map<string, BlockBox>()
@@ -332,20 +350,15 @@ export function headingPagesOf(
     if (b.docxIndex !== undefined && !byIdx.has(String(b.docxIndex)))
       byIdx.set(String(b.docxIndex), b)
   }
-  let misses = 0
-  const pages = headings.map((heading) => {
+  return headings.map((heading) => {
     const block =
       typeof heading === 'number'
         ? byPos.get(heading)
         : heading && (byEl.get(heading) ?? byIdx.get(heading.dataset.idx ?? ''))
-    if (!block || !cuts.length) {
-      misses++
-      return undefined
-    }
-    const i = pageOfY(cuts as PageCut[], block.top)
-    return cuts[Math.min(Math.max(i, 0), cuts.length - 1)].pageNo
+    if (!block || !cuts.length) return undefined
+    const i = pageOfY(cuts, block.top)
+    return cuts[Math.min(Math.max(i, 0), cuts.length - 1)]
   })
-  return { pages, misses }
 }
 
 const px1 = (v: number | undefined) => (v === undefined ? '' : v.toFixed(1))

@@ -11,7 +11,8 @@ import type { Editor } from '@tiptap/core'
 import type { Node as PmDocNode, Schema } from '@tiptap/pm/model'
 import type { Transaction } from '@tiptap/pm/state'
 import { TableMap } from '@tiptap/pm/tables'
-import { generateTocFieldXml, type TabStop, type TocEntry } from '@genoffice/docx-engine'
+import type { TabStop } from '@genoffice/docx-engine'
+import { insertToc } from '../editor/toc-fields'
 import { isEastAsianFontName } from '../font-list'
 import { t } from '../i18n/locale'
 import { blockRangePositions, hasDeletionRevision, isTrackedDeleted, liveText } from './doc-utils'
@@ -1425,38 +1426,16 @@ function validateExactImageTarget(op: Op, where: string): string | null {
 }
 
 function runInsertToc(op: Op, env: RunEnv): OpResult {
-  const { tr, schema } = env
+  const { tr } = env
   const afterBlockIndex = Number(op.afterBlockIndex)
   const blocks = topLevelBlocks(tr.doc)
-  const entries: TocEntry[] = []
-  for (const b of blocks) {
-    if (b.node.type.name === 'docHeading' && b.node.textContent.trim()) {
-      entries.push({ level: Number(b.node.attrs.level) || 1, text: b.node.textContent })
-    }
-  }
-  if (entries.length === 0) {
-    throw new Error(
-      'insertToc: the document has no headings (levels 1-6), cannot generate a table of contents',
-    )
-  }
-  if (afterBlockIndex >= blocks.length) {
+  if (afterBlockIndex >= blocks.length)
     throw new Error(`insertToc: afterBlockIndex out of range ${afterBlockIndex}`)
-  }
-  // one protected block per TOC line (same shape as the ribbon's TOC button);
-  // the begin fldChar is dirty so Word recalculates page numbers on open
-  const nodes = generateTocFieldXml(entries).map((xml, i) =>
-    schema.nodes.docProtected.create({
-      docxIndex: null,
-      blockType: 'passthrough',
-      label: 'TOC field',
-      genXml: xml,
-      fieldDisplay: { kind: 'tocLine', left: entries[i].text, right: '', level: entries[i].level },
-    }),
-  )
   const pos =
     afterBlockIndex === -1 ? 0 : blocks[afterBlockIndex].pos + blocks[afterBlockIndex].node.nodeSize
-  tr.insert(pos, nodes)
-  return { op: 'insertToc', matched: entries.length, changed: nodes.length, skippedProtected: 0 }
+  const count = insertToc(tr, pos, { label: t('ribbonTocFieldLabel') })
+  if (!count) throw new Error('insertToc: the document has no headings')
+  return { op: 'insertToc', matched: count, changed: count, skippedProtected: 0 }
 }
 
 // ---- op definitions ----

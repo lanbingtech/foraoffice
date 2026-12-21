@@ -294,8 +294,15 @@ export function fieldDisplayOf(
   // unstyled entries indent through their own w:ind, styled ones through the level ladder;
   // a TOC-styled paragraph without a tab run (title, spacer) is a plain line with no leader
   const tabRun = /<w:tab\s*[/]>|<w:tab>\s*<[/]w:tab>|<w:delText(?:\s|>)/.test(xml)
+  const directLink = decodeEntities(tagAttr(xml, 'w:hyperlink', 'w:anchor') ?? '')
+  const hyperlinkField = xml.includes('HYPERLINK')
+    ? fieldInstructions(xml).find((instruction) => /^\s*HYPERLINK\b/i.test(instruction))
+    : undefined
+  const fieldLink = /\s\\l\s+(?:"([^"]+)"|([^\s\\]+))/i.exec(hyperlinkField ?? '')
+  const anchor = directLink || fieldLink?.[1] || fieldLink?.[2] || ''
+  const pageInstruction = /<w:instrText\b[^>]*>\s*PAGEREF\s/i.exec(xml)
   const tocLevel =
-    styledLevel !== null && tabRun
+    styledLevel !== null && (tabRun || anchor || pageInstruction)
       ? styledLevel
       : unstyledTocEntry(xml, pPr, eff.tabStops)
         ? (styledLevel ?? 1)
@@ -319,19 +326,26 @@ export function fieldDisplayOf(
     // TOC tabs delimit formatted result segments. Use the same runs for the
     // title, the leader and the page number so one script slot cannot style the row.
     const tokens =
-      /<w:(?:t|delText)(?:\s[^>]*)?>([\s\S]*?)<[/]w:(?:t|delText)>|<w:tab\s*[/]>|<w:tab>\s*<[/]w:tab>/g
+      /<w:(?:t|delText)(?:\s[^>]*)?>([\s\S]*?)<[/]w:(?:t|delText)>|<w:tab\s*[/]>|<w:tab>\s*<[/]w:tab>|<w:br\s*[/]>/g
     let pageStart = 0
     let leaderRun: EffectiveRPr | undefined
     for (const match of source.matchAll(/<w:r(?:\s[^>]*)?>([\s\S]*?)<\/w:r>/g)) {
       const runXml = match[1]
-      if (runXml.includes('<w:instrText')) continue
+      if (runXml.includes('<w:instrText')) {
+        if (!pageStart && !deleted && /<w:instrText\b[^>]*>\s*PAGEREF\s/i.test(runXml)) {
+          segs.push([])
+          pageStart = match.index
+        }
+        continue
+      }
       const content = [...runXml.matchAll(tokens)]
       if (!content.length) continue
       const props = resolveRunProps(rPrNodeOf(runXml), eff, ctx)
       const runStart = match.index + match[0].indexOf('>') + 1
       let text = ''
       for (const token of content) {
-        if (token[1] === undefined) {
+        if (token[0].startsWith('<w:br')) text += '\n'
+        else if (token[1] === undefined) {
           if (text) segs.at(-1)!.push(tocRun(text, props))
           text = ''
           segs.push([])
@@ -368,9 +382,9 @@ export function fieldDisplayOf(
       titleRuns.push(...segment)
     }
     const left = textOf(titleRuns)
-    const anchor = decodeEntities(tagAttr(xml, 'w:hyperlink', 'w:anchor') ?? '')
     let pageRef: string | undefined
-    if (pageStart && !anchor && !deleted) {
+    let pageRefHyperlink = false
+    if (pageStart && !deleted) {
       const pageXml = live.slice(pageStart)
       const simple = tagAttr(pageXml, 'w:fldSimple', 'w:instr')
       const instructions = simple ? [decodeEntities(simple)] : fieldInstructions(pageXml)
@@ -379,7 +393,10 @@ export function fieldDisplayOf(
           /^\s*PAGEREF\s+(?:"([^"]+)"|([^\s\\"]+))(?:\s+\\h|\s+\\\*\s+(?:MERGEFORMAT|CHARFORMAT))*\s*$/i.exec(
             instr,
           )
-        if (target) pageRef = target[1] ?? target[2]
+        if (target) {
+          pageRef = target[1] ?? target[2]
+          pageRefHyperlink = !anchor && /\s\\h(?:\s|$)/i.test(instr)
+        }
       }
     }
     // direct pPr/run metrics: Word sizes TOC lines by them while the style
@@ -414,6 +431,9 @@ export function fieldDisplayOf(
       ...(firstLine ? { hangTwips: firstLine } : {}),
       ...(anchor ? { anchor } : {}),
       ...(pageRef ? { pageRef } : {}),
+      ...(pageRefHyperlink ? { pageRefHyperlink } : {}),
+      ...(!pageStart && !right && anchor ? { suppressPage: true } : {}),
+      ...(pageInstruction && !tabRun ? { pageSeparator: ' ' } : {}),
       ...(deleted ? { deleted } : {}),
       ...(deleted && /<w:del\b[^>]*\/>/.test(pPr) ? { markDeleted: true } : {}),
       ...(sz > 0 ? { szHalfPoints: sz } : {}),

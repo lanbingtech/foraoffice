@@ -513,7 +513,10 @@ export const DocXeMark = Node.create({
   atom: true,
   selectable: true,
   addAttributes() {
-    return { term: { default: '' } }
+    return {
+      term: { default: '' },
+      tcInstruction: { default: null, parseHTML: (el) => el.getAttribute('data-tc-instruction') },
+    }
   },
   parseHTML() {
     return [{ tag: 'span[data-xe-term]' }]
@@ -523,8 +526,9 @@ export const DocXeMark = Node.create({
       'span',
       {
         'data-xe-term': String(node.attrs.term),
+        'data-tc-instruction': node.attrs.tcInstruction,
         class: 'doc-xe-mark',
-        title: t('editorIndexEntry', { term: String(node.attrs.term) }),
+        title: node.attrs.tcInstruction ?? t('editorIndexEntry', { term: String(node.attrs.term) }),
       },
     ]
   },

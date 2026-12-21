@@ -6,6 +6,7 @@ import type { EditorView } from '@tiptap/pm/view'
 import { measureTocLeader } from './decoration-extensions'
 import { pageOfY } from '../pagination-slices'
 import { collectHeadings, type HeadingRef, type HeadingStyles } from './headings'
+import { documentBookmarks } from './link-actions'
 
 /**
  * Backfill tocLine fieldDisplay pages from freshly measured heading pages.
@@ -60,7 +61,6 @@ function visitTocPageDisplays(
     if (list) list.push(displays[i])
     else pagesOfTitle.set(key, [displays[i]])
   })
-  if (pagesOfTitle.size === 0) return false
   let changed = false
   const seen = new Map<string, number>()
   doc.forEach((node, offset) => {
@@ -71,8 +71,15 @@ function visitTocPageDisplays(
       right?: string
       anchor?: string
       pageRef?: string
+      suppressPage?: boolean
     } | null
-    if (field?.kind !== 'tocLine') return
+    if (field?.kind !== 'tocLine' || field.suppressPage) return
+    const anchor = field.pageRef ?? field.anchor
+    if (anchor) {
+      const page = pageOfBookmark?.(anchor)
+      if (page !== undefined && update(offset, page)) changed = true
+      return
+    }
     const key = (field.left ?? '').trim()
     const list = pagesOfTitle.get(key)
     // Only fields matched to authored headings participate in automatic save
@@ -80,9 +87,7 @@ function visitTocPageDisplays(
     if (!list) return
     const nth = seen.get(key) ?? 0
     seen.set(key, nth + 1)
-    const anchor = field.pageRef ?? field.anchor
-    const bookmarked = list.length > 1 && anchor ? pageOfBookmark?.(anchor) : undefined
-    const right = bookmarked ?? list[Math.min(nth, list.length - 1)]
+    const right = list[Math.min(nth, list.length - 1)]
     if (right !== undefined && update(offset, right)) changed = true
   })
   return changed
@@ -135,21 +140,42 @@ function previousPageLabels(
   return [...reserve]
 }
 
-export function tocBookmarkPages(source: readonly TocBlock[], { blocks, cuts }: TocGeometry) {
+export function tocBookmarkPages(
+  source: readonly TocBlock[],
+  { blocks, cuts }: TocGeometry,
+  document?: PmNode,
+) {
   // Most documents have no linked TOC. Build the index only when a line uses it.
   let pages: Map<string, string> | undefined
   return (name: string) => {
     if (!cuts.length) return undefined
     if (!pages) {
       pages = new Map()
-      const tops = new Map(blocks.map((b) => [b.docxIndex, b.top]))
-      for (const b of source) {
-        if (b.docxIndex == null || (!b.bookmarks?.length && !b.hiddenBookmarks?.length)) continue
-        const top = tops.get(b.docxIndex)
-        if (top === undefined) continue
-        const page = cuts[pageOfY(cuts, top)].display
-        for (const anchor of b.bookmarks ?? []) pages.set(anchor, page)
-        for (const anchor of b.hiddenBookmarks ?? []) pages.set(anchor, page)
+      const tops = new Map<number, number>()
+      for (const { docxIndex, top } of blocks)
+        if (docxIndex !== undefined && !tops.has(docxIndex)) tops.set(docxIndex, top)
+      if (document) {
+        const byPosition = new Map<number, number>()
+        for (const { sourcePos, top } of blocks)
+          if (sourcePos !== undefined && !byPosition.has(sourcePos)) byPosition.set(sourcePos, top)
+        for (const [name, position] of documentBookmarks(document)) {
+          const resolved = document.resolve(position)
+          const topLevel = resolved.depth ? resolved.before(1) : position
+          const top =
+            byPosition.get(position) ??
+            byPosition.get(topLevel) ??
+            tops.get(document.nodeAt(topLevel)?.attrs.docxIndex)
+          if (top !== undefined) pages.set(name, cuts[pageOfY(cuts, top)].display)
+        }
+      } else {
+        for (const b of source) {
+          if (b.docxIndex == null || (!b.bookmarks?.length && !b.hiddenBookmarks?.length)) continue
+          const top = tops.get(b.docxIndex)
+          if (top === undefined) continue
+          const page = cuts[pageOfY(cuts, top)].display
+          for (const anchor of b.bookmarks ?? []) pages.set(anchor, page)
+          for (const anchor of b.hiddenBookmarks ?? []) pages.set(anchor, page)
+        }
       }
     }
     return pages.get(name)
@@ -162,8 +188,9 @@ export function backfillTocAnchors(
   geometry: TocGeometry,
   dirty: boolean,
   assign = writePage,
+  document?: PmNode,
 ) {
-  backfillTocPageDom(lines, tocBookmarkPages(source, geometry), dirty, assign)
+  backfillTocPageDom(lines, tocBookmarkPages(source, geometry, document), dirty, assign)
 }
 
 /** Pages of the measured headings in document order, including section numbering. */
@@ -196,18 +223,26 @@ export function refreshOutputToc(
   }
   if (dirty) {
     const { headings, displays } = measuredHeadingPages(view.state.doc, geometry, styles)
-    visitTocPageDisplays(view.state.doc, headings, displays, (pos, right) => {
-      const node = view.nodeDOM(pos)
-      const page = node instanceof Element && node.querySelector('.doc-toc-page')
-      return !!page && assign(page, right)
-    })
+    const pageOfBookmark = tocBookmarkPages(source, geometry, view.state.doc)
+    visitTocPageDisplays(
+      view.state.doc,
+      headings,
+      displays,
+      (pos, right) => {
+        const node = view.nodeDOM(pos)
+        const page = node instanceof Element && node.querySelector('.doc-toc-page')
+        return !!page && assign(page, right)
+      },
+      pageOfBookmark,
+    )
   }
   backfillTocAnchors(
-    view.dom.querySelectorAll('.doc-toc-line[data-toc-anchor]'),
+    view.dom.querySelectorAll('.doc-toc-line[data-toc-anchor], .doc-toc-line[data-toc-page-ref]'),
     source,
     geometry,
     dirty,
     assign,
+    view.state.doc,
   )
   const updated = []
   if (checkReflow) {
@@ -242,7 +277,9 @@ export function backfillTocPageDom(
     if (!pageEl) continue
     const live = el.hasAttribute('data-toc-live')
     if (!dirty && !live && (pageEl.textContent ?? '').trim() !== '') continue
-    const text = pageTextOf(el.getAttribute('data-toc-anchor') ?? '')
+    const text = pageTextOf(
+      el.getAttribute('data-toc-page-ref') ?? el.getAttribute('data-toc-anchor') ?? '',
+    )
     if (text === undefined) continue
     // a page we filled ourselves keeps following the layout on later passes
     if (!dirty && !live) el.setAttribute('data-toc-live', '')
