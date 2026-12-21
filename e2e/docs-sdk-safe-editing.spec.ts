@@ -3532,10 +3532,39 @@ for (const { kind, grouped, bounded } of [false, true].flatMap((grouped) =>
       await begin()
       await page.mouse.move(x + dx, y + 48, { steps: 8 })
       await page.mouse.up()
-      if (kind === 'rotate') await expect.poll(angle).not.toEqual(originalAngle)
-      else await expect.poll(bounds).not.toEqual(start)
-      after = await bounds()
-      afterAngle = await angle()
+      if (kind === 'rotate') {
+        // The old page can be retained while the native editor takes over.
+        // Read the angle and rectangle together from the visible drawing.
+        await expect(async () => {
+          const snapshot = await page.evaluate(() => {
+            const draws = document.querySelectorAll<HTMLElement>('.editor-scroll .doc-textbox')
+            for (const box of draws) {
+              if (
+                box.closest('[data-retained-paper]') ||
+                getComputedStyle(box).visibility !== 'visible'
+              )
+                continue
+              const { x, y, width, height } = box.getBoundingClientRect()
+              const rotator = box.closest<HTMLElement>('.box-rotator')
+              if (rotator && width && height) {
+                return {
+                  bounds: [x, y, width, height].map(Math.round),
+                  angle: rotator.style.transform,
+                }
+              }
+            }
+            return null
+          })
+          expect(snapshot).not.toBeNull()
+          expect(snapshot!.angle).not.toEqual(originalAngle)
+          after = snapshot!.bounds
+          afterAngle = snapshot!.angle
+        }).toPass({ timeout: 15_000 })
+      } else {
+        await expect.poll(bounds).not.toEqual(start)
+        after = await bounds()
+        afterAngle = await angle()
+      }
       if (kind === 'resize') {
         await expect.poll(shapeWidth).not.toEqual(originalWidth)
         await expect(visual).not.toHaveCSS('scale', /\d/)

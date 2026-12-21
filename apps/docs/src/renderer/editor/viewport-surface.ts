@@ -1704,7 +1704,10 @@ export function createViewportSurface(
   // Chromium may resolve the page root to the first paragraph. Project
   // whitespace onto a visible text block and then onto one of its laid-out
   // lines before accepting a caret from the browser.
-  const nearestText = (point: { left: number; top: number }): number | undefined => {
+  const nearestText = (
+    point: { left: number; top: number },
+    cell?: Element,
+  ): number | undefined => {
     const editing = activeMap()
     const local = view
     if (!editing || !local) return
@@ -1733,6 +1736,7 @@ export function createViewportSurface(
       const element = local.nodeDOM(pos)
       if (
         !(element instanceof HTMLElement) ||
+        (cell && !cell.contains(element)) ||
         window.getComputedStyle(element).visibility === 'hidden'
       )
         return false
@@ -1778,7 +1782,10 @@ export function createViewportSurface(
   const textPosition: ViewportSurface['textPosition'] = (point, element) => {
     const direct = textHit(point, element)
     if (direct != null) return { pos: direct, direct: true }
-    const pos = nearestText(point)
+    // Cell padding and a row-spanning cell's empty area still belong to the
+    // pressed cell. A closer paragraph in an adjacent row must not win.
+    const cell = element.closest('td,th')
+    const pos = nearestText(point, cell && view?.dom.contains(cell) ? cell : undefined)
     if (pos !== undefined) return { pos, direct: false }
   }
   const nodeDOM = (position: number, editing = activeMap()) => {
