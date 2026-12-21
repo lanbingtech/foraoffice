@@ -124,13 +124,23 @@ test.describe('docs measurement unit preference', () => {
         .toBeCloseTo(75.6, 0)
 
       // Layout indent field: unit display, any-unit input, negative allowed
-      await page.locator('.doc-page p', { hasText: 'Units paragraph' }).first().click()
+      const para = page.locator('.doc-page p', { hasText: 'Units paragraph' }).first()
+      const textLeft = () =>
+        para.evaluate((paragraph) => {
+          const paper = paragraph.closest<HTMLElement>('[data-doc-page], .page-wrap')!
+          const frame = paper.getBoundingClientRect()
+          const zoom = frame.width / paper.offsetWidth
+          const range = document.createRange()
+          range.selectNodeContents(paragraph)
+          return (range.getBoundingClientRect().left - frame.left) / zoom
+        })
+      const unindented = await textLeft()
+      await para.click()
       const indentLeft = page.getByRole('textbox', { name: 'Indent Left' })
       await expect(indentLeft).toHaveValue('0 cm')
       await indentLeft.fill('1"')
       await indentLeft.press('Enter')
-      const para = page.locator('.doc-page p', { hasText: 'Units paragraph' }).first()
-      await expect(para).toHaveCSS('margin-inline-start', '96px')
+      await expect.poll(async () => (await textLeft()) - unindented).toBeCloseTo(96, 0)
       await expect(page.getByRole('textbox', { name: 'Indent Left' })).toHaveValue('2.54 cm')
 
       // points: the same field re-renders in pt
