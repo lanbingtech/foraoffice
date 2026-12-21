@@ -67,35 +67,74 @@ export function caretOnLine(view: EditorView, x: number) {
   return best
 }
 
-/** Resolve a visual Shift+arrow movement while the editing host owns the caret.
- * The caller commits the source selection before a deferred selectionchange. */
-export function extendViewportArrow(
+/** Read a visual caret move while the input host still owns the DOM range. */
+function nativeCaretDestination(
   view: EditorView,
   editing: EditingViewport,
-  source: EditorState,
-  arrow: Arrow,
+  head: number,
+  direction: 'left' | 'right' | 'backward' | 'forward',
+  granularity: 'line' | 'character' | 'lineboundary',
 ) {
   const native = view.dom.ownerDocument.getSelection()
-  const local = editing.toLocal(source.selection.head)
+  const local = editing.toLocal(head)
   if (local === undefined || !view.hasFocus() || !native?.modify) return
   const { anchorNode, anchorOffset, focusNode, focusOffset } = native
   if (!anchorNode || !focusNode) return
   const { node, offset } = view.domAtPos(local)
   try {
     native.collapse(node, offset)
-    const vertical = arrow === 'up' || arrow === 'down'
-    native.modify(
-      'extend',
-      arrow === 'up' ? 'backward' : arrow === 'down' ? 'forward' : arrow,
-      vertical ? 'line' : 'character',
-    )
+    native.modify('extend', direction, granularity)
     if (!native.focusNode || !view.dom.contains(native.focusNode)) return
-    const head = editing.toSource(view.posAtDOM(native.focusNode, native.focusOffset))
-    if (head !== undefined && head !== source.selection.head)
-      return TextSelection.between(source.selection.$anchor, source.doc.resolve(head))
+    return editing.toSource(view.posAtDOM(native.focusNode, native.focusOffset))
   } finally {
     native.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset)
   }
+}
+
+/** The caller commits the source selection before a deferred selectionchange. */
+export function extendViewportArrow(
+  view: EditorView,
+  editing: EditingViewport,
+  source: EditorState,
+  arrow: Arrow,
+) {
+  const head = nativeCaretDestination(
+    view,
+    editing,
+    source.selection.head,
+    arrow === 'up' ? 'backward' : arrow === 'down' ? 'forward' : arrow,
+    arrow === 'up' || arrow === 'down' ? 'line' : 'character',
+  )
+  if (head !== undefined && head !== source.selection.head)
+    return TextSelection.between(source.selection.$anchor, source.doc.resolve(head))
+}
+
+/** Resolve line-boundary keys before a browser selection can be restored
+ * during the focus handoff from a model-owned pointer press. */
+export function viewportLineBoundary(
+  view: EditorView,
+  editing: EditingViewport,
+  source: EditorState,
+  event: KeyboardEvent,
+) {
+  if (event.altKey || event.ctrlKey || !(source.selection instanceof TextSelection)) return
+  const mac = /mac/i.test(view.dom.ownerDocument.defaultView?.navigator.platform ?? '')
+  let direction: 'left' | 'right' | 'backward' | 'forward'
+  if (mac && event.metaKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight'))
+    direction = event.key === 'ArrowLeft' ? 'left' : 'right'
+  else if (!mac && !event.metaKey && (event.key === 'Home' || event.key === 'End'))
+    direction = event.key === 'Home' ? 'backward' : 'forward'
+  else return
+  const head = nativeCaretDestination(
+    view,
+    editing,
+    source.selection.head,
+    direction,
+    'lineboundary',
+  )
+  if (head === undefined) return
+  const $head = source.doc.resolve(head)
+  return TextSelection.between(event.shiftKey ? source.selection.$anchor : $head, $head)
 }
 
 /** A native view can move within its window. Only bridge an outer edge where

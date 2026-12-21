@@ -47,6 +47,7 @@ import {
   caretOnLine,
   extendViewportArrow,
   logicalDirection,
+  viewportLineBoundary,
 } from './viewport-arrow'
 import { mountDocumentPresentation, type DocumentPresentation } from './document-presentation'
 import { installSelectionBar, type SelectionBand } from './selection-bar'
@@ -1312,6 +1313,10 @@ export function createViewportSurface(
       )
         return false
       const arrow = arrowDirection(event)
+      if (activeMap()) {
+        const boundary = viewportLineBoundary(editor, current.editing, source.state, event)
+        if (boundary) return moveSelection(boundary)
+      }
       if (
         !event.altKey &&
         !event.metaKey &&
@@ -1613,11 +1618,17 @@ export function createViewportSurface(
         blur: ownerFocusEvent('blur'),
         mousedown: adoptParkedCaret,
         click: (local: EditorView, event: MouseEvent) => {
-          const pos = options.pointerSelection?.clickedPosition(event)
-          const owner = options.ownerEditor
-          if (pos !== undefined && owner && event.detail === 1) {
-            const queue = aiQueueAnchorsKey.get(owner.state)
-            queue?.props.handleClick?.call(queue, owner.view, pos, event)
+          const position = options.pointerSelection?.clickedPosition(event)
+          const pos = position === undefined ? undefined : activeMap()?.toLocal(position)
+          // A managed drag suppresses the native mousedown, so ProseMirror
+          // does not invoke its click handlers when the pointer stays in place.
+          if (
+            pos !== undefined &&
+            event.detail === 1 &&
+            local.someProp('handleClick', (handleClick) => handleClick(local, pos, event))
+          ) {
+            event.preventDefault()
+            return true
           }
           return commitPaintedCaret(local, event)
         },
