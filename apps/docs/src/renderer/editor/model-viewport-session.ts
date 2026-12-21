@@ -2172,6 +2172,7 @@ export function startModelViewport(
         { sectionAt: prepare.sectionAt },
       )
       source.yieldMeasurement = yieldMeasurement
+      source.measurementWindowBudget = () => (urgent ? undefined : 4_096)
       const publishPrefix = async (layout: Layout, prepared?: PreparedModelWindow) => {
         const published = publish(layout, true, { prepared })
         if (published && !initialPresented) await paintFirstPage(published)
