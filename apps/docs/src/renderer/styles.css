@@ -6086,6 +6086,14 @@ tr:has(> :is(td, th) .page-gap-cell-spacer) {
   display: flow-root;
 }
 
+.pv-flow-box {
+  box-sizing: border-box;
+  border: 0;
+  padding: 0;
+  height: var(--pv-flow-h);
+  margin: var(--pv-flow-mt) 0 var(--pv-flow-mb);
+}
+
 /* header picture watermark (absolute VML shape): drawn once per preview page,
    behind the body text. Document content: renders identically in both themes. */
 .pv-watermark-img {
@@ -13028,6 +13036,11 @@ body.docs-crop-active
     min-width: var(--pv-print-selection-width, 0px);
     overflow: visible;
     padding: 0;
+  }
+
+  .pv-flow-box {
+    height: var(--pv-flow-print-h, var(--pv-flow-h));
+    margin: var(--pv-flow-print-mt, var(--pv-flow-mt)) 0 var(--pv-flow-print-mb, var(--pv-flow-mb));
   }
 
   .pv-page {
