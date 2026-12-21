@@ -107,3 +107,73 @@ test('document End preserves the same terminal content as the native Docs editor
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('document End waits for an edited revision in the paged viewport', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'docs-keyboard-pending-layout-'))
+  const userDataDir = join(dir, 'profile')
+  await mkdir(userDataDir)
+  const launched = await launchShell({
+    userDataDir,
+    onboardingSeen: true,
+    recordVideo: false,
+    videoDir: 'docs-keyboard-pending-layout',
+  })
+  try {
+    const context = launched.app.context()
+    await context.addInitScript(() => {
+      if (location.hostname === 'docs')
+        sessionStorage.setItem('foraoffice.docs.modelViewport', 'isolated')
+    })
+    const file = join(dir, 'pending-layout.docx')
+    await writeFile(
+      file,
+      await buildDocx({
+        bodyXml:
+          '<w:p><w:r><w:t>Origin</w:t></w:r></w:p>' +
+          '<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>Last text</w:t></w:r></w:p>',
+      }),
+    )
+    await launched.page.evaluate(
+      (file) =>
+        (
+          window as unknown as { aiOffice: { openPath(path: string): Promise<void> } }
+        ).aiOffice.openPath(file),
+      file,
+    )
+    const docs = () => context.pages().find((page) => page.url().includes('://docs/index'))
+    await expect.poll(() => !!docs()).toBe(true)
+    const page = docs()!
+    const viewport = page.locator('[data-model-viewport]')
+    await expect(viewport).toHaveAttribute('aria-busy', 'false')
+    await viewport
+      .locator('.ProseMirror p')
+      .filter({ hasText: /^Origin$/ })
+      .click()
+    await page.evaluate((mac) => {
+      const { editor } = (window as unknown as { __aidocs: { editor: Editor } }).__aidocs
+      const input = document.activeElement!
+      editor.view.dispatch(editor.state.tr.insertText('X', 1))
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: mac ? 'ArrowDown' : 'End',
+          metaKey: mac,
+          ctrlKey: !mac,
+          bubbles: true,
+          cancelable: true,
+        }),
+      )
+    }, process.platform === 'darwin')
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const { state } = (window as unknown as { __aidocs: { editor: Editor } }).__aidocs.editor
+          return [state.doc.firstChild?.textContent, state.selection.$head.parent.textContent]
+        }),
+      )
+      .toEqual(['XOrigin', 'Last text'])
+    await expect(viewport.locator('.ProseMirror-focused')).toContainText('Last text')
+  } finally {
+    await closeAndSaveVideo(launched, 'docs-keyboard-pending-layout')
+    await rm(dir, { recursive: true, force: true })
+  }
+})

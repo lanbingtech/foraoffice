@@ -332,8 +332,23 @@ describe('model-backed pagination', () => {
         ...cold,
         out: { ...cold.out, fillMs: expect.any(Number), sliceRunMs: expect.any(Number) },
       })
-      const structural = { ...revised, doc: EditorState.create({ doc: changed }).tr.split(17).doc }
-      expect(await remeasureModelEdit(structural, { document: source.doc, flow })).toBeUndefined()
+      const split = EditorState.create({ doc: changed }).tr.split(17).doc
+      const structural = {
+        ...revised,
+        doc: split,
+        window: createModelMeasureWindow(host, EditorState.create({ doc: split })),
+      }
+      const splitFlow = await measureModelFlow(structural)
+      windows.length = 0
+      expect((await remeasureModelEdit(structural, { document: source.doc, flow }))?.flow).toEqual(
+        splitFlow,
+      )
+      expect(windows).toEqual([6])
+      windows.length = 0
+      expect(
+        (await remeasureModelEdit(revised, { document: split, flow: splitFlow }))?.flow,
+      ).toEqual(full)
+      expect(windows).toEqual([5])
     },
   )
 

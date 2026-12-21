@@ -128,7 +128,7 @@ type Publication = {
   onPresented?: () => void
   readPage(index: number): ReturnType<typeof readModelViewportPage>
   locate(position: number, active?: number): ReturnType<typeof locateModelViewportTarget>
-  localBoundary?(edge: 'start' | 'end'): number | null
+  localBoundary?(edge: DocumentBoundaryMove['edge']): number | null
   sectionCounts: number[]
   settings: ModelPageSettings
 }
@@ -423,7 +423,7 @@ export function startModelViewport(
       },
       { signal: lifetime.signal },
     )
-  let editTimer = 0
+  let editFrame = 0
   let foregroundOutputs = 0
   let outputIdle: Promise<void> | undefined
   let finishOutput: (() => void) | undefined
@@ -518,6 +518,7 @@ export function startModelViewport(
   let dispatching: number | undefined
   let active: number | undefined
   let sequence = 0
+  type BoundaryNavigation = DocumentBoundaryMove & { origin: number }
   let navigation:
     | {
         document: EditorState['doc']
@@ -529,6 +530,7 @@ export function startModelViewport(
         caretX?: number
         selection: EditorState['selection']
         extend?: boolean
+        boundary?: BoundaryNavigation
       }
     | undefined
   let navigationSequence = 0
@@ -564,6 +566,36 @@ export function startModelViewport(
       navigationSequence++
     }
     schedule()
+  }
+
+  function keyboardBoundary(current: Publication, edge: DocumentBoundaryMove['edge']) {
+    return current.layout.keyboardBoundaries?.[edge] ?? current.localBoundary?.(edge)
+  }
+
+  function navigateBoundary(origin: number, edge: DocumentBoundaryMove['edge'], extend: boolean) {
+    const { state } = owner.read()
+    if (result && !result.settings.openingOnly && completedOutputLayout(result, state.doc)) {
+      // Update the authored caret before the next input, even on an unmounted paper.
+      const position = keyboardBoundary(result, edge)
+      if (position != null) return position
+      if (!options.onUnavailable) return undefined
+      options.onUnavailable(origin, 'document-keyboard-boundary', {
+        keyboardBoundary: { edge, extend },
+      })
+      return 'handled' as const
+    }
+    // Pending geometry is a layout demand, not a loss of viewport support.
+    navigation = {
+      document: state.doc,
+      selection: state.selection,
+      position: state.selection.head,
+      boundary: { edge, extend, origin },
+      focus: true,
+    }
+    navigationSequence++
+    if (result) demandCurrentLayout(result, state.doc)
+    schedule()
+    return 'handled' as const
   }
 
   function startTableMove(from: number, start: TableMoveStart): (() => void) | undefined {
@@ -849,19 +881,7 @@ export function startModelViewport(
       },
       editable: () => editor.options.editable !== false,
       requestRange: navigate,
-      documentBoundary: (edge, extend) => {
-        const layout = completedOutputLayout(result, owner.read().state.doc)
-        const position =
-          layout && (layout.keyboardBoundaries?.[edge] ?? result?.localBoundary?.(edge))
-        if (position != null) return position
-        if (!options.onUnavailable) return undefined
-        // The incoming editor is mounted hidden while the outgoing paper
-        // stays visible. Resolve the native key after that handoff.
-        options.onUnavailable(index, 'document-keyboard-boundary', {
-          keyboardBoundary: { edge, extend },
-        })
-        return 'handled'
-      },
+      documentBoundary: (edge, extend) => navigateBoundary(index, edge, extend),
       nodeViews,
       screenPictures,
       decorations: projectEditorDecorations,
@@ -1028,7 +1048,7 @@ export function startModelViewport(
     const explicit = navigation?.document === doc || endDemand?.doc === doc
     const mounted = (index: number) => (mounts.get(index)?.publication ?? -1) >= 0
     if (!explicit && [...viewportWindow(extent).visible].every(mounted)) return
-    win.clearTimeout(editTimer)
+    win.cancelAnimationFrame(editFrame)
     void completeLayout()
   }
 
@@ -1269,12 +1289,35 @@ export function startModelViewport(
           break
         }
         attempted = current
-        const request = preparation ? undefined : navigation
-        if (request && owner.read().state.doc !== request.document) navigation = undefined
+        const serial = navigationSequence
+        let request = preparation ? undefined : navigation
+        if (request && document !== request.document) navigation = request = undefined
+        if (request?.boundary) {
+          const { state } = owner.read()
+          if (!request.selection.eq(state.selection)) navigation = request = undefined
+          else if (current.partial || current.settings.openingOnly) request = undefined
+          else {
+            const { edge, extend, origin } = request.boundary
+            const position = keyboardBoundary(current, edge)
+            if (position == null) {
+              navigation = request = undefined
+              if (options.onUnavailable) {
+                options.onUnavailable(origin, 'document-keyboard-boundary', {
+                  keyboardBoundary: { edge, extend },
+                })
+                break
+              }
+            } else {
+              const head = document.resolve(position)
+              const selection = TextSelection.between(extend ? state.selection.$anchor : head, head)
+              request = navigation = { ...request, position, selection, boundary: undefined }
+              owner.dispatch(state.tr.setSelection(selection))
+            }
+          }
+        }
         let focusPage: number | undefined
         let lineY: number | undefined
         let fallbackReveal: EditorState['selection'] | undefined
-        const serial = navigationSequence
         if (request && navigation === request && request.document === current.layout.document) {
           const page = request.page === undefined ? undefined : current.pages[request.page]
           const target =
@@ -1860,7 +1903,7 @@ export function startModelViewport(
     const run = ++generation
     controller?.abort()
     if (foregroundOutputs !== 0 || canvasParked()) {
-      win.clearTimeout(editTimer)
+      win.cancelAnimationFrame(editFrame)
       controller = undefined
       completeLayout = undefined
       return
@@ -1878,9 +1921,17 @@ export function startModelViewport(
       const publish = (
         layout: Layout,
         partial: boolean,
-        remotePublication?: number,
-        prepared?: PreparedModelWindow,
-        preparedPages?: WireLayout['preparedPages'],
+        {
+          remotePublication,
+          prepared,
+          preparedPages,
+          localBoundary,
+        }: {
+          remotePublication?: number
+          prepared?: PreparedModelWindow
+          preparedPages?: WireLayout['preparedPages']
+          localBoundary?: Publication['localBoundary']
+        } = {},
       ) => {
         signal.throwIfAborted()
         if (disposed || run !== generation) return
@@ -1953,6 +2004,7 @@ export function startModelViewport(
                 ? remote.locate(snapshot.revision, remotePublication, position, active)
                 : locateModelViewportTarget(reader!, layout, pages, position, active),
             ),
+          localBoundary,
         }
         const preserveEnd = !partial && endDemand?.doc === snapshot.state.doc && atScrollEnd()
         result = published
@@ -1966,9 +2018,9 @@ export function startModelViewport(
         }
         options.onPages?.(pages)
         if (!partial) options.onLayout(layout, pages)
-        if (grid || preserveEnd || navigation?.document === snapshot.state.doc) {
-          // The requested page already has geometry. Begin reading it before
-          // the next animation frame, while ordinary paints remain coalesced.
+        if (grid || preserveEnd || preparedBodies || navigation?.document === snapshot.state.doc) {
+          // Publish ready visible bodies in this task. Other pages still
+          // coalesce reads with viewport changes on the next frame.
           pending = true
           void paint()
         } else schedule()
@@ -1993,13 +2045,10 @@ export function startModelViewport(
           !result || result.partial,
           signal,
           ({ preparedPages, ...geometry }, partial, id) => {
-            const published = publish(
-              { ...geometry, document: snapshot.state.doc },
-              partial,
-              id,
-              undefined,
+            const published = publish({ ...geometry, document: snapshot.state.doc }, partial, {
+              remotePublication: id,
               preparedPages,
-            )
+            })
             if (settings.openingOnly && published && !initialPresented && !openingPaint) {
               openingPaint = paintFirstPage(published)
               void openingPaint.catch(() => {}) // The remote solve may still be accepting source.
@@ -2017,7 +2066,7 @@ export function startModelViewport(
       }
       const source = options.source(snapshot.state, measure!.host, signal)
       const publishPrefix = async (layout: Layout, prepared?: PreparedModelWindow) => {
-        const published = publish(layout, true, undefined, prepared)
+        const published = publish(layout, true, { prepared })
         if (published && !initialPresented) await paintFirstPage(published)
       }
       try {
@@ -2078,7 +2127,13 @@ export function startModelViewport(
           !result || result.partial ? publishPrefix : undefined,
           { opening: !initialPresented, retainPaint: true },
         )
-        publish(complete, false)
+        publish(complete, false, {
+          localBoundary: (edge) =>
+            (edge === 'end' && complete.cuts.at(-1)?.lead.kind === 'tail') ||
+            (edge === 'start' && complete.cuts[0]?.blank)
+              ? null
+              : readHostedTextBoundary(source, edge),
+        })
         if (grid) markGridPublication(complete.slices.length, complete.out)
         if (result && result.layout === complete) {
           const { doc, plans, metaOf, hasVertical, marginTopPx } = source
@@ -2091,17 +2146,12 @@ export function startModelViewport(
             width,
             height,
           }
-          result.localBoundary = (edge) =>
-            (edge === 'end' && complete.cuts.at(-1)?.lead.kind === 'tail') ||
-            (edge === 'start' && complete.cuts[0]?.blank)
-              ? null
-              : readHostedTextBoundary(source, edge)
         }
       } finally {
         source.window.destroy()
       }
     }
-    win.clearTimeout(editTimer)
+    win.cancelAnimationFrame(editFrame)
     let calculation: Promise<void> | undefined
     const start = () =>
       (calculation ??= calculate().catch((error) => {
@@ -2112,14 +2162,16 @@ export function startModelViewport(
       }))
     completeLayout = start
     if (commit && remote) void start()
-    else if (commit) {
+    else if (commit || host.ownerDocument.hidden || (result && remote)) {
+      // Start isolated layout in parallel with screen work. The shared DOM
+      // engine below instead coalesces ordinary invalidations at the frame.
       queueMicrotask(() => {
         if (!signal.aborted) void start()
       })
     } else if (result) {
-      // The visible editor has already accepted ordinary input. Coalesce its
-      // revisions before measuring hidden flow so rapid edits can keep painting.
-      editTimer = win.setTimeout(start, 80)
+      // Coalesce authored revisions within a frame. Measurement itself yields
+      // between bounded DOM windows; navigation can start this solve sooner.
+      editFrame = win.requestAnimationFrame(start)
     } else void start()
   }
   function reconfigure(next: ModelViewportOptions, force = false) {
@@ -2218,7 +2270,7 @@ export function startModelViewport(
   scroller.addEventListener('scroll', onScroll, { passive: true })
   function pauseIncompleteLayout() {
     if (completedOutputLayout(result, owner.read().state.doc)) return
-    win.clearTimeout(editTimer)
+    win.cancelAnimationFrame(editFrame)
     remote?.cancel(revision)
     controller?.abort()
     controller = undefined
@@ -2246,7 +2298,7 @@ export function startModelViewport(
       handingOffPaint = true
       controller?.abort()
       if (revision >= 0) remote?.cancel(revision)
-      win.clearTimeout(editTimer)
+      win.cancelAnimationFrame(editFrame)
       const minHeight = host.style.minHeight
       host.style.minHeight = `${host.offsetHeight}px`
       host.dataset.nativePaintPending = ''
@@ -2314,7 +2366,7 @@ export function startModelViewport(
         if (outputIdle) await outputIdle
         if (disposed || owner.read().state.doc !== doc || !completeLayout) return doc
         current = completeLayout
-        win.clearTimeout(editTimer)
+        win.cancelAnimationFrame(editFrame)
         await current()
       } while (current !== completeLayout)
       const layout = completedOutputLayout(result, doc)
@@ -2409,7 +2461,7 @@ export function startModelViewport(
       scroller.removeEventListener('scroll', onScroll)
       win.cancelAnimationFrame(scheduled)
       if (adjacentPreparation !== undefined) win.clearTimeout(adjacentPreparation)
-      win.clearTimeout(editTimer)
+      win.cancelAnimationFrame(editFrame)
       for (const mount of mounts.values()) removePage(mount)
       mounts.clear()
       screenPictures.destroy()

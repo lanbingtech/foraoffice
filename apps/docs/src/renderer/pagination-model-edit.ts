@@ -28,8 +28,9 @@ export type LocalFlowInputs = Pick<
 
 /** Positions rebase after a text edit. Contextual spacing, breaks and metadata must not. */
 export function sameLocalFlowInputs(previous: LocalFlowInputs, current: LocalFlowInputs) {
+  const structural = paragraphReplacement(previous.doc, current.doc)
   if (
-    previous.doc.childCount !== current.doc.childCount ||
+    (!structural && previous.doc.childCount !== current.doc.childCount) ||
     previous.hasVertical !== current.hasVertical ||
     previous.marginTopPx !== current.marginTopPx ||
     !previous.plans ||
@@ -44,7 +45,9 @@ export function sameLocalFlowInputs(previous: LocalFlowInputs, current: LocalFlo
     return { geometry, meta }
   }
   for (let i = 0; i < current.doc.childCount; i++) {
-    const before = previous.doc.child(i)
+    if (structural && i >= structural.from && i < structural.to) continue
+    const oldIndex = structural && i >= structural.to ? i + structural.oldTo - structural.to : i
+    const before = previous.doc.child(oldIndex)
     const after = current.doc.child(i)
     const old = facts(previous, before)
     const next = facts(current, after)
@@ -83,6 +86,37 @@ function textOnly(node: PmNode) {
     if (!child.isText) plain = false
   })
   return plain
+}
+
+function plainParagraph(node: PmNode) {
+  return (
+    ['docParagraph', 'paragraph', 'docHeading', 'heading'].includes(node.type.name) &&
+    textOnly(node)
+  )
+}
+
+/** Locate a structural text edit by the unchanged blocks on either side. A
+ * paragraph insertion or removal also measures its neighbor's margin seam. */
+export function paragraphReplacement(before: PmNode, after: PmNode) {
+  if (before.childCount === after.childCount) return
+  let from = 0
+  let oldTo = before.childCount
+  let to = after.childCount
+  while (from < oldTo && from < to && before.child(from).eq(after.child(from))) from++
+  while (from < oldTo && from < to && before.child(oldTo - 1).eq(after.child(to - 1))) {
+    oldTo--
+    to--
+  }
+  if (from === oldTo || from === to) {
+    if (from > 0) from--
+    else if (oldTo < before.childCount && to < after.childCount) {
+      oldTo++
+      to++
+    } else return
+  }
+  for (let i = from; i < oldTo; i++) if (!plainParagraph(before.child(i))) return
+  for (let i = from; i < to; i++) if (!plainParagraph(after.child(i))) return
+  return { from, oldTo, to }
 }
 
 function isLocalTableTextEdit(
@@ -144,18 +178,21 @@ export async function remeasureModelEdit(
 ) {
   const { doc } = source
   const old = seed.document
-  if (doc.childCount !== old.childCount || source.hasVertical || source.rowFills?.size) return
+  const structural = paragraphReplacement(old, doc)
+  if (
+    (!structural && doc.childCount !== old.childCount) ||
+    source.hasVertical ||
+    source.rowFills?.size
+  )
+    return
   const start = grid?.pos ?? old.content.findDiffStart(doc.content)
   if (start === null) return undefined
-  const index = grid?.index ?? old.resolve(start).index(0)
+  const index = structural?.from ?? grid?.index ?? old.resolve(start).index(0)
   const before = old.maybeChild(index)
   const after = doc.maybeChild(index)
   if (!before || !after) return
   const paragraph =
-    ['docParagraph', 'paragraph', 'docHeading', 'heading'].includes(before.type.name) &&
-    before.sameMarkup(after) &&
-    textOnly(before) &&
-    textOnly(after)
+    !structural && before.sameMarkup(after) && plainParagraph(before) && textOnly(after)
   const measuredRows = grid?.measuredRows
   const tableResize =
     !paragraph &&
@@ -167,7 +204,10 @@ export async function remeasureModelEdit(
   const pos = grid?.pos ?? old.resolve(start).posAtIndex(index, 0)
   let last = index
   let tableTextEdit = false
-  if (grid) {
+  if (structural) {
+    if (grid) return
+    last = structural.to - 1
+  } else if (grid) {
     if (!tableResize || (measuredRows === undefined && before.nodeSize !== after.nodeSize)) return
   } else {
     const tail = old.content.findDiffEnd(doc.content)
@@ -195,11 +235,12 @@ export async function remeasureModelEdit(
   const to = offsets[end]
   const sizeDelta = doc.content.size - old.content.size
   const editEnd = offsets[last + 1] - sizeDelta
+  const blockDelta = doc.childCount - old.childCount
   const prevWindow = seed.flow.blocks.filter(
     (b) => b.sourcePos !== undefined && b.sourcePos >= from && b.sourcePos < to - sizeDelta,
   )
   if (
-    prevWindow.length !== end - first ||
+    prevWindow.length !== end - first - blockDelta ||
     prevWindow.some((b) => !independent(b)) ||
     seed.flow.floats.some((f) => f.sourcePos >= from && f.sourcePos < to - sizeDelta)
   )
@@ -217,7 +258,7 @@ export async function remeasureModelEdit(
   })
   const measured = sample.blocks
   if (
-    measured.length !== prevWindow.length ||
+    measured.length !== end - first ||
     sample.floats.length ||
     measured.some((b) => !independent(b))
   )
@@ -237,7 +278,7 @@ export async function remeasureModelEdit(
   )
     return
   const offset = first === 0 ? 0 : prevWindow[local - 1].top - measured[local - 1].top
-  const oldLast = prevWindow[lastLocal]
+  const oldLast = prevWindow[lastLocal - blockDelta]
   const newLast = measured[lastLocal]
   const dy = newLast.top + offset + newLast.domHeight! - oldLast.top - oldLast.domHeight!
   if (
@@ -247,49 +288,64 @@ export async function remeasureModelEdit(
     return
   for (const i of [local - 1, lastLocal + 1]) {
     if (i < 0 || i >= measured.length) continue
-    const previous = prevWindow[i],
+    const afterEdit = i > local
+    const previous = prevWindow[afterEdit ? i - blockDelta : i],
       next = measured[i]
     if (
-      next.sourcePos !== previous.sourcePos! + (i > local ? sizeDelta : 0) ||
+      next.sourcePos !== previous.sourcePos! + (afterEdit ? sizeDelta : 0) ||
       !near(next.domHeight!, previous.domHeight!) ||
       previous.widthPx !== next.widthPx ||
       previous.fixedWidthPx !== next.fixedWidthPx ||
-      !near(next.top + offset, previous.top + (i > local ? dy : 0))
+      !near(next.top + offset, previous.top + (afterEdit ? dy : 0))
     )
       return
   }
-  const replacements = new Map<number, BlockBox>()
-  for (let i = local; i <= lastLocal; i++) {
-    const previous = prevWindow[i]
-    const next = measured[i]
-    if (next.sourcePos !== previous.sourcePos) return
-    replacements.set(previous.sourcePos!, { ...next, top: next.top + offset })
-  }
+  if (!structural)
+    for (let i = local; i <= lastLocal; i++)
+      if (measured[i].sourcePos !== prevWindow[i].sourcePos) return
+  const replacements = measured
+    .slice(local, lastLocal + 1)
+    .map((b) => ({ ...b, top: b.top + offset }))
   let oldHeight = 0
   let totalHeight = 0
   const blocks: BlockBox[] = []
   for (const b of seed.flow.blocks) {
     if (b.sourcePos === undefined || b.domHeight === undefined) return
+    oldHeight = Math.max(
+      oldHeight,
+      b.top + (b.leadFoldPx ?? 0) + (b.floatShiftPx ?? 0) + b.domHeight,
+    )
+    if (b.sourcePos >= pos && b.sourcePos < editEnd) {
+      if (b.sourcePos === pos) for (const replacement of replacements) blocks.push(replacement)
+      continue
+    }
     const block =
-      replacements.get(b.sourcePos) ??
-      (b.sourcePos >= editEnd && (dy !== 0 || sizeDelta !== 0)
+      b.sourcePos >= editEnd && (dy !== 0 || sizeDelta !== 0 || blockDelta !== 0)
         ? {
             ...b,
             top: b.top + dy,
             sourcePos: b.sourcePos + sizeDelta,
             ...(b.floatBottom !== undefined && { floatBottom: b.floatBottom + dy }),
+            ...(blockDelta !== 0 &&
+              b.measureSpan && {
+                measureSpan: {
+                  first: b.measureSpan.first + blockDelta,
+                  end: b.measureSpan.end + blockDelta,
+                },
+              }),
           }
-        : b)
-    oldHeight = Math.max(
-      oldHeight,
-      b.top + (b.leadFoldPx ?? 0) + (b.floatShiftPx ?? 0) + b.domHeight,
-    )
+        : b
     totalHeight = Math.max(
       totalHeight,
       block.top + (block.leadFoldPx ?? 0) + (block.floatShiftPx ?? 0) + block.domHeight!,
     )
     blocks.push(block)
   }
+  for (const block of replacements)
+    totalHeight = Math.max(
+      totalHeight,
+      block.top + (block.leadFoldPx ?? 0) + (block.floatShiftPx ?? 0) + block.domHeight!,
+    )
   if (!near(oldHeight, seed.flow.totalHeight)) return
   const floats = seed.flow.floats.map((f) =>
     f.sourcePos < editEnd
