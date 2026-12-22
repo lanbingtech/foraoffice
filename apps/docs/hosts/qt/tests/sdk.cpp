@@ -74,6 +74,35 @@ std::unique_ptr<foraoffice::DocsQtEditor> instructionEditor(QTemporaryDir& works
 class SdkTests final : public QObject {
     Q_OBJECT
 private slots:
+    void modalBackdropsUseTheNativePlatformPolicy() {
+        QTemporaryDir workspace;
+        auto editor = instructionEditor(workspace);
+        QSignalSpy ready(editor.get(), &foraoffice::DocsQtEditor::ready);
+        QSignalSpy failed(editor.get(), &foraoffice::DocsQtEditor::failed);
+        editor->show();
+        QTRY_VERIFY_WITH_TIMEOUT(!ready.isEmpty() || !failed.isEmpty(), 90000);
+        QVERIFY2(!ready.isEmpty(), failed.isEmpty() ? "Editor did not become ready" : qPrintable(failed.front()[0].toString()));
+        QVERIFY(call(*editor, "documents.new").value("result").toBool());
+#ifdef Q_OS_WIN
+        const QString expectedFilter = QStringLiteral("none");
+#else
+        const QString expectedFilter = QStringLiteral("blur(4px)");
+#endif
+        for (const auto* command : {"paragraph-dialog", "font-dialog"}) {
+            editor->triggerMenuCommand(QString::fromLatin1(command));
+            QTRY_VERIFY_WITH_TIMEOUT(script(*editor, "!!document.querySelector('.modal-backdrop .modal')").value("result").toBool(), 5000);
+            const auto style = script(*editor, R"JS((() => {
+                const style = getComputedStyle(document.querySelector('.modal-backdrop'));
+                return { filter: style.backdropFilter, background: style.backgroundColor };
+            })())JS").value("result").toObject();
+            QCOMPARE(style.value("filter").toString(), expectedFilter);
+            const auto background = style.value("background").toString();
+            QVERIFY(!background.isEmpty() && background != "rgba(0, 0, 0, 0)" && background != "transparent");
+            QVERIFY(script(*editor, "(()=>{document.querySelector('.modal-backdrop .modal-actions .btn-ghost').click();return true})()").value("result").toBool());
+            QTRY_VERIFY_WITH_TIMEOUT(script(*editor, "document.querySelector('.modal-backdrop') === null").value("result").toBool(), 5000);
+        }
+    }
+
     void changesLanguageWithoutReplacingTheLiveDocument() {
         QTemporaryDir workspace;
         auto editor = instructionEditor(workspace);
