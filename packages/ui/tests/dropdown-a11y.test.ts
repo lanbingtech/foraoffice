@@ -163,6 +163,21 @@ describe('Dropdown active option exposure', () => {
     expect(activeOption(host)!.textContent).toBe('Gamma')
   })
 
+  it('cancels option click activation inside a label while picking and closing', () => {
+    act(() => root.render(createElement('label', null, 'Value', createElement(Harness))))
+    press(host, 'ArrowDown')
+    const option = host.querySelector<HTMLButtonElement>('[role="option"][data-value="b"]')!
+    const click = new MouseEvent('click', { bubbles: true, cancelable: true })
+    act(() => {
+      option.dispatchEvent(click)
+    })
+    expect(click.defaultPrevented).toBe(true)
+    expect(onPick).toHaveBeenCalledExactlyOnceWith('b')
+    expect(trigger(host).dataset.value).toBe('b')
+    expect(trigger(host).getAttribute('aria-expanded')).toBe('false')
+    expect(listbox(host)).toBeNull()
+  })
+
   it('gives each instance its own ids', () => {
     act(() => {
       root.render(
