@@ -64,7 +64,7 @@ import {
 } from './editor/field-codes'
 import { documentBookmarks, linkTarget, tocLinkAnchor } from './editor/link-actions'
 import { revealDocumentSelection } from './editor/document-presentation'
-import { editToc, hasTocAt, type TocAction } from './editor/toc-fields'
+import { editToc, tocUpdatePosition, type TocAction } from './editor/toc-fields'
 import { TocUpdateDialog } from './components/TocDialog'
 import { FieldDialog } from './components/FieldDialog'
 import { DocumentCanvas } from './components/DocumentCanvas'
@@ -3625,14 +3625,20 @@ export function App({
   )
 
   const [tocUpdate, setTocUpdate] = useState<{ editor: Editor; pos: number } | null>(null)
+  const requestTocUpdate = useCallback(
+    (pos?: number) => {
+      if (!editor?.isEditable) return false
+      const at = tocUpdatePosition(editor.state, doc?.parsed.blocks ?? [], pos)
+      if (at === undefined) return false
+      setTocUpdate({ editor, pos: at })
+      return true
+    },
+    [editor, doc],
+  )
   /** F9 updates the selected TOC or refreshes supported inline fields. */
   const updateFields = useCallback(() => {
-    if (!editor) return
+    if (!editor || requestTocUpdate(editor.state.selection.from)) return
     const { state, view } = editor
-    if (editor.isEditable && hasTocAt(state.doc, doc?.parsed.blocks ?? [], state.selection.from)) {
-      setTocUpdate({ editor, pos: state.selection.from })
-      return
-    }
     const { tr, count } = refreshFieldValues(state, fieldValue)
     if (!count) {
       setStatus((t) => t('appNoFieldsToUpdate'))
@@ -3640,7 +3646,7 @@ export function App({
     }
     view.dispatch(tr)
     setStatus((t) => t('appFieldsUpdated', { n: count }))
-  }, [editor, fieldValue, doc])
+  }, [editor, fieldValue, requestTocUpdate])
 
   // editorRef: lets the handlePaste closure (the useEditor config exists before the instance) reach the instance
   useEffect(() => {
@@ -5190,8 +5196,9 @@ export function App({
   )
 
   const runTocAction = useCallback(
-    (action: TocAction, pos: number) => {
-      if (!editor || !editor.isEditable) return
+    async (action: TocAction, pos: number) => {
+      if (isPhasedContentPending()) await waitForFullContent()
+      if (!editor?.isEditable || editor.isDestroyed || editorRef.current !== editor) return
       const tr = editor.state.tr
       const changed = editToc(
         tr,
@@ -9345,6 +9352,7 @@ export function App({
         setTableDialog(kind)
     },
     onToggleTableGridlines: toggleTableGridlines,
+    onUpdateToc: requestTocUpdate,
     onOpen: () => void openFile(),
     onSave: () => void save(false),
     onSaveAs: () => void save(true),
@@ -10977,9 +10985,7 @@ export function App({
           onAdjustListIndents={() => setListDialog('indents')}
           onChangeListLevel={changeListLevel}
           onUpdateFields={updateFields}
-          onUpdateToc={() =>
-            setTocUpdate({ editor, pos: ctxMenu.pos ?? editor.state.selection.from })
-          }
+          onUpdateToc={() => requestTocUpdate(ctxMenu.pos ?? editor.state.selection.from)}
           onRemoveToc={() => runTocAction('remove', ctxMenu.pos ?? editor.state.selection.from)}
           onEditField={setFieldEdit}
           onOpenLink={openLink}

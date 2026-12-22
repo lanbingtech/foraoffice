@@ -1,5 +1,5 @@
 import type { Node as PmNode, Schema } from '@tiptap/pm/model'
-import type { Transaction } from '@tiptap/pm/state'
+import type { EditorState, Transaction } from '@tiptap/pm/state'
 import {
   decodeEntities,
   fieldInstructions,
@@ -171,8 +171,15 @@ function tocFields(blocks: TocBlock[]): TocField[] {
   return fields
 }
 
-export function hasTocAt(doc: PmNode, originals: readonly Block[], pos: number) {
-  return tocFields(documentBlocks(doc, originals)).some(({ from, to }) => pos >= from && pos < to)
+function tocFieldForEdit(blocks: TocBlock[], selection: number, at?: number) {
+  const fields = tocFields(blocks)
+  const position = at ?? selection
+  const selected = fields.find(({ from, to }) => position >= from && position < to)
+  return selected ?? (at === undefined && fields.length === 1 ? fields[0] : undefined)
+}
+
+export function tocUpdatePosition(state: EditorState, originals: readonly Block[], at?: number) {
+  return tocFieldForEdit(documentBlocks(state.doc, originals), state.selection.from, at)?.from
 }
 
 function attribute(tag: string, name: string) {
@@ -436,10 +443,7 @@ export function editToc(
   at?: number,
 ): boolean {
   const blocks = documentBlocks(tr.doc, config.originals ?? [])
-  const fields = tocFields(blocks)
-  const position = at ?? tr.selection.from
-  const selected = fields.find(({ from, to }) => position >= from && position < to)
-  const field = selected ?? (at === undefined && fields.length === 1 ? fields[0] : undefined)
+  const field = tocFieldForEdit(blocks, tr.selection.from, at)
   if (!field) return false
   if (action === 'remove') {
     tr.delete(field.from, field.to)

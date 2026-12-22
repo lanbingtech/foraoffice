@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { defaultTocSettings, type smartTocHeadings, type TocSettings } from '../editor/toc-fields'
 import { useI18n } from '../i18n/locale'
 import { useModalKeys } from './modal-keys'
@@ -139,24 +139,35 @@ export function TocUpdateDialog({
 }) {
   const { t } = useI18n()
   const labels = useTocLabels()
-  const modalKeys = useModalKeys(onClose)
+  const dialog = useRef<HTMLDialogElement>(null)
   const [mode, setMode] = useState<'pages' | 'rebuild'>('pages')
+  useLayoutEffect(() => {
+    const panel = dialog.current
+    panel?.showModal()
+    return () => panel?.close()
+  }, [])
+  const close = () => {
+    dialog.current?.close()
+    onClose()
+  }
   return (
-    <div
-      className="modal-backdrop"
-      ref={modalKeys.ref}
-      onKeyDown={modalKeys.onKeyDown}
-      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
+    <dialog
+      className="toc-update-dialog"
+      ref={dialog}
+      aria-label={t('ribbonTocUpdate')}
+      onCancel={(event) => {
+        event.preventDefault()
+        close()
+      }}
+      onKeyDown={(event) => event.stopPropagation()}
+      onMouseDown={(event) => event.target === event.currentTarget && close()}
     >
       <form
         className="modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t('ribbonTocUpdate')}
         onSubmit={(event) => {
           event.preventDefault()
+          close()
           onUpdate(mode)
-          onClose()
         }}
       >
         <h2>{t('ribbonTocUpdate')}</h2>
@@ -179,7 +190,7 @@ export function TocUpdateDialog({
           {labels.entire}
         </label>
         <div className="modal-actions">
-          <button type="button" className="btn-ghost" onClick={onClose}>
+          <button type="button" className="btn-ghost" onClick={close}>
             {t('appCancel')}
           </button>
           <button type="submit" className="btn-primary">
@@ -187,7 +198,7 @@ export function TocUpdateDialog({
           </button>
         </div>
       </form>
-    </div>
+    </dialog>
   )
 }
 
