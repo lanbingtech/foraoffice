@@ -257,7 +257,12 @@ export function Dropdown<K extends string>({
                 // can't blur focus-scoped hosts (the PDF text editor commits its
                 // draft on focus leaving the edit bar)
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => pick(o)}
+                onClick={(e) => {
+                  // Picking unmounts the option; a surrounding label can then
+                  // activate the trigger again as the click's default action.
+                  e.preventDefault()
+                  pick(o)
+                }}
               >
                 {o.render ?? o.label}
               </button>

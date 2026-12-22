@@ -103,6 +103,40 @@ private slots:
         }
     }
 
+    void paragraphDropdownsCloseAfterPicking() {
+        QTemporaryDir workspace;
+        auto editor = instructionEditor(workspace);
+        QSignalSpy ready(editor.get(), &foraoffice::DocsQtEditor::ready);
+        QSignalSpy failed(editor.get(), &foraoffice::DocsQtEditor::failed);
+        editor->show();
+        QTRY_VERIFY_WITH_TIMEOUT(!ready.isEmpty() || !failed.isEmpty(), 90000);
+        QVERIFY2(!ready.isEmpty(), failed.isEmpty() ? "Editor did not become ready" : qPrintable(failed.front()[0].toString()));
+        QVERIFY(call(*editor, "documents.new").value("result").toBool());
+        editor->triggerMenuCommand("paragraph-dialog");
+        QTRY_VERIFY_WITH_TIMEOUT(script(*editor, "!!document.querySelector('.modal .gs-dd-btn')").value("result").toBool(), 5000);
+        const auto result = script(*editor, R"JS((async () => {
+            const nextTask = () => new Promise(resolve => setTimeout(resolve, 0));
+            const picks = [[0, 'center'], [1, 'double'], [2, '1'], [3, 'firstLine'], [4, 'chars']];
+            for (const [index, value] of picks) {
+                const trigger = document.querySelectorAll('.modal .gs-dd-btn')[index];
+                trigger.click();
+                await nextTask();
+                const option = trigger.parentElement.querySelector(`[role="option"][data-value="${value}"]`);
+                if (!option) throw new Error(`Missing option ${value}`);
+                const click = new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 });
+                option.dispatchEvent(click);
+                await nextTask();
+                if (!click.defaultPrevented || trigger.dataset.value !== value ||
+                    trigger.getAttribute('aria-expanded') !== 'false' ||
+                    trigger.parentElement.querySelector('[role="listbox"]')) {
+                    throw new Error(`Dropdown did not pick and close: ${value}`);
+                }
+            }
+            return true;
+        })())JS");
+        QVERIFY2(result.value("result").toBool(), qPrintable(result.value("error").toString()));
+    }
+
     void changesLanguageWithoutReplacingTheLiveDocument() {
         QTemporaryDir workspace;
         auto editor = instructionEditor(workspace);
