@@ -357,6 +357,7 @@ interface RibbonProps {
   onAddSource: (source: SourceInfo) => void
   /** TOC page-number backfill: docHeadings in document order → real page numbers (null when not computable) */
   headingPages?: import('../editor/toc-fields').TocPages
+  onUpdateToc?: () => boolean
   zoom: number
   onZoom: (zoom: number) => void
   /** compute zoom from the current window size (Word: page width / whole page) */
@@ -890,6 +891,7 @@ function RibbonInner({
   zoteroNoteFields,
   onAddSource,
   headingPages,
+  onUpdateToc,
   zoom,
   onZoom,
   onZoomFit,
@@ -4869,6 +4871,7 @@ function RibbonInner({
             zoteroNoteFields={zoteroNoteFields}
             onAddSource={onAddSource}
             headingPages={headingPages}
+            onUpdateToc={onUpdateToc}
           />
         ) : tab === 'mailings' ? (
           <MailingsTab

@@ -18,7 +18,6 @@ import {
   editToc,
   insertToc,
   smartTocHeadings,
-  type TocAction,
   type TocPages,
   type TocSettings,
 } from '../editor/toc-fields'
@@ -254,6 +253,7 @@ interface ReferencesTabProps extends TabProps {
   zoteroNoteFields?: boolean
   onAddSource: (source: SourceInfo) => void
   headingPages?: TocPages
+  onUpdateToc?: () => boolean
 }
 
 export function ReferencesTab({
@@ -267,6 +267,7 @@ export function ReferencesTab({
   zoteroNoteFields,
   onAddSource,
   headingPages,
+  onUpdateToc,
 }: ReferencesTabProps) {
   const { t } = useI18n()
   const tocLabels = useTocLabels()
@@ -350,12 +351,12 @@ export function ReferencesTab({
       ])
       .run()
   }
-  const changeToc = async (action: TocAction) => {
+  const removeToc = async () => {
     setDropdown(() => null)
     if (isPhasedContentPending()) await waitForFullContent()
     if (editor.isDestroyed || !editor.isEditable) return
     const tr = editor.state.tr
-    if (!editToc(tr, tocConfig, action)) {
+    if (!editToc(tr, tocConfig, 'remove')) {
       window.alert(tocLabels.select)
       return
     }
@@ -561,30 +562,24 @@ export function ReferencesTab({
                 >
                   {tocLabels.custom}
                 </button>
+                <button onClick={removeToc}>{tocLabels.remove}</button>
               </div>
             )}
           </div>
-          <div className="rb-split-wrap">
-            <button
-              className="rb-big"
-              disabled={!hasDoc}
-              data-tip={t('ribbonTocUpdateTip')}
-              onClick={() => toggleDropdown(setDropdown, 'tocUpdate')}
-            >
-              <span className="rb-big-icon">
-                <IconRefresh size={BIG} />
-                <IconCaret />
-              </span>
-              <span>{t('ribbonTocUpdate')}</span>
-            </button>
-            {dropdown === 'tocUpdate' && (
-              <div data-rb-panel="" className="layout-menu">
-                <button onClick={() => changeToc('pages')}>{tocLabels.pagesOnly}</button>
-                <button onClick={() => changeToc('rebuild')}>{tocLabels.entire}</button>
-                <button onClick={() => changeToc('remove')}>{tocLabels.remove}</button>
-              </div>
-            )}
-          </div>
+          <button
+            className="rb-big"
+            disabled={!hasDoc || !onUpdateToc}
+            data-tip={t('ribbonTocUpdateTip')}
+            onClick={() => {
+              setDropdown(() => null)
+              if (!onUpdateToc?.()) window.alert(tocLabels.select)
+            }}
+          >
+            <span className="rb-big-icon">
+              <IconRefresh size={BIG} />
+            </span>
+            <span>{t('ribbonTocUpdate')}</span>
+          </button>
           {tocDialog && <TocDialog onClose={() => setTocDialog(false)} onInsert={addToc} />}
           {smartToc && (
             <SmartTocDialog
