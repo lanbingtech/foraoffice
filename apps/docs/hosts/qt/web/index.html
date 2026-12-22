@@ -15,6 +15,10 @@
         height: 100%;
         margin: 0;
       }
+      /* Windows Qt WebEngine can present stale GPU tiles when a backdrop is blurred. */
+      .qt-windows .modal-backdrop {
+        backdrop-filter: none;
+      }
     </style>
     <title>ForaOffice Docs</title>
   </head>

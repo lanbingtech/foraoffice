@@ -1,5 +1,7 @@
 import { mountDocsEditor, createQtDocsHost } from '/sdk/editor.js'
 
+if (navigator.platform.startsWith('Win')) document.documentElement.classList.add('qt-windows')
+
 try {
   const channel = await window.docsQtChannel
   const host = createQtDocsHost(channel)
