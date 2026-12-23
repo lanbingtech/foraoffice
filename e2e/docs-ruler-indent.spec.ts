@@ -55,6 +55,25 @@ async function dragBy(page: Page, handle: Locator, dx: number, alt = false): Pro
   if (alt) await page.keyboard.up('Alt')
 }
 
+function paragraphGeometry(paragraph: Locator) {
+  return paragraph.evaluate((element) => {
+    // The paged surface can place blocks absolutely with zero CSS margins.
+    const paper = element.closest<HTMLElement>('[data-doc-page], .page-wrap')!
+    const frame = paper.getBoundingClientRect()
+    const zoom = frame.width / paper.offsetWidth
+    const box = element.getBoundingClientRect()
+    const text = document.createTreeWalker(element, NodeFilter.SHOW_TEXT).nextNode()!
+    const firstChar = document.createRange()
+    firstChar.setStart(text, 0)
+    firstChar.setEnd(text, 1)
+    return {
+      left: Math.round((box.left - frame.left) / zoom),
+      right: Math.round((frame.right - box.right) / zoom),
+      firstLine: Math.round((firstChar.getBoundingClientRect().left - box.left) / zoom),
+    }
+  })
+}
+
 test.describe('docs ruler indent and margin handles', () => {
   let dir: string
   let docPath: string
@@ -89,7 +108,8 @@ test.describe('docs ruler indent and margin handles', () => {
       const ruler = page.locator('.ruler')
       await expect(ruler).toBeVisible()
 
-      const first = page.locator('.doc-page p', { hasText: 'First paragraph' }).first()
+      const paragraphs = page.locator('.doc-live .doc-page p:visible')
+      const first = paragraphs.filter({ hasText: 'First paragraph' }).first()
       await first.click({ position: { x: 20, y: 8 } })
       const rulerBox = (await ruler.boundingBox())!
       const pxPerInch = (rulerBox.width / PAGE_WIDTH_TWIPS) * 1440
@@ -100,34 +120,33 @@ test.describe('docs ruler indent and margin handles', () => {
 
       // first-line marker: only the first line moves, one undo step
       await dragBy(page, marker('First Line Indent'), pxPerInch)
-      await expect(first).toHaveCSS('text-indent', '96px')
-      await expect(first).toHaveCSS('margin-inline-start', '0px')
+      await expect.poll(() => paragraphGeometry(first)).toMatchObject({ left: 96, firstLine: 96 })
       const mod = process.platform === 'darwin' ? 'Meta' : 'Control'
       await page.keyboard.press(`${mod}+z`)
-      await expect(first).toHaveCSS('text-indent', '0px')
+      await expect.poll(() => paragraphGeometry(first)).toMatchObject({ firstLine: 0 })
       await page.keyboard.press(`${mod}+Shift+z`)
-      await expect(first).toHaveCSS('text-indent', '96px')
+      await expect.poll(() => paragraphGeometry(first)).toMatchObject({ firstLine: 96 })
 
       // hanging marker: wrapped lines move, the first line stays put
       await dragBy(page, marker('Hanging Indent'), pxPerInch / 2)
-      await expect(first).toHaveCSS('margin-inline-start', '48px')
-      await expect(first).toHaveCSS('text-indent', '48px')
+      await expect.poll(() => paragraphGeometry(first)).toMatchObject({ left: 144, firstLine: 48 })
       await expect(marker('First Line Indent')).toHaveAttribute('aria-valuenow', '2880')
 
       // left box: both move together
       await dragBy(page, marker('Left Indent'), pxPerInch / 2)
-      await expect(first).toHaveCSS('margin-inline-start', '96px')
-      await expect(first).toHaveCSS('text-indent', '48px')
+      await expect.poll(() => paragraphGeometry(first)).toMatchObject({ left: 192, firstLine: 48 })
 
       // right marker snaps to 1/16 in; Option drags unsnapped
       await dragBy(page, marker('Right Indent'), -pxPerInch)
-      await expect(first).toHaveCSS('margin-inline-end', '96px')
+      await expect.poll(() => paragraphGeometry(first)).toMatchObject({ right: 192 })
       await dragBy(page, marker('Right Indent'), -pxPerInch / 24, true)
-      await expect(first).toHaveCSS('margin-inline-end', '100px')
+      await expect.poll(() => paragraphGeometry(first)).toMatchObject({ right: 196 })
 
       // the second paragraph is untouched
-      const second = page.locator('.doc-page p', { hasText: 'Second paragraph' }).first()
-      await expect(second).toHaveCSS('margin-inline-start', '0px')
+      const second = paragraphs.filter({ hasText: 'Second paragraph' }).first()
+      await expect
+        .poll(() => paragraphGeometry(second))
+        .toEqual({ left: 96, right: 96, firstLine: 0 })
 
       // margin boundary: the section's left margin grows, the markers ride along
       const leftMargin = page.locator('.ruler-margin-handle[data-side="left"]')
@@ -135,17 +154,7 @@ test.describe('docs ruler indent and margin handles', () => {
       await dragBy(page, leftMargin, pxPerInch / 2)
       await expect(marker('Left Margin')).toHaveAttribute('aria-valuenow', '2160')
       await expect(ruler.locator('.ruler-zone').first()).toHaveCSS('width', '144px')
-      await expect
-        .poll(() =>
-          second.evaluate((text) => {
-            const paper = text.closest<HTMLElement>('.doc-page')!
-            const frame = paper.getBoundingClientRect()
-            return (
-              (text.getBoundingClientRect().left - frame.left) / (frame.width / paper.offsetWidth)
-            )
-          }),
-        )
-        .toBeCloseTo(144, 0)
+      await expect.poll(() => paragraphGeometry(second)).toMatchObject({ left: 144 })
       await expect(marker('Left Indent')).toHaveAttribute('aria-valuenow', '3600')
 
       // in a table the markers measure from the cell and the margin handles hide

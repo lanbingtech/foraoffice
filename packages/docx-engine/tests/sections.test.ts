@@ -298,7 +298,7 @@ describe('readSections enumerates all sections', () => {
     expect(rewritten).toBe(
       '<w:sectPr>' +
         '<w:pgSz w:w="11906" w:h="16838"/>' +
-        '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/>' +
+        '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>' +
         '</w:sectPr>',
     )
     expect(applySectionStartType('<w:sectPr/>', 'continuous')).toBe(

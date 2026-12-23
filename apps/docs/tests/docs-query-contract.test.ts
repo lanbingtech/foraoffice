@@ -145,7 +145,7 @@ it('describes nested cell objects without permitting their implicit replacement'
       id: expect.stringContaining(`structure:${result.documentId}:${result.revision}:`),
     }),
   )
-  expect(item.supportedOperations).toEqual([])
+  expect(item.supportedOperations).toEqual(['setTableCellFormat'])
   expect(item.complete).toBe(true)
   const before = editor.getJSON()
   expect(
@@ -649,7 +649,10 @@ it('queries a logical cell and edits it without manual table coordinates', async
   })
   expect(q.isError).not.toBe(true)
   const item = JSON.parse(q.output).items[0]
-  expect(item).toMatchObject({ type: 'docTableCell', supportedOperations: ['setTableCellText'] })
+  expect(item).toMatchObject({
+    type: 'docTableCell',
+    supportedOperations: ['setTableCellText', 'setTableCellFormat'],
+  })
   const incompatible = await client.execute({
     id: 'wrong-kind',
     name: 'apply_ops',

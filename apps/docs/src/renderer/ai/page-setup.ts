@@ -7,6 +7,8 @@ import {
   applyTitlePg,
   type SectionInfo,
   type SectionSettings,
+  type ThemeColors,
+  type ThemeFonts,
 } from '@genoffice/docx-engine'
 
 /**
@@ -60,8 +62,17 @@ export interface AiPageSetupAccess {
   current(index: number): SectionInfo | undefined
   /** returns an error message, or null on success */
   set(index: number, resolved: ResolvedPageSetup): string | null
+  documentFormat?(): DocumentPageFormat
+  setDocumentFormat?(patch: Partial<DocumentPageFormat>): string | null
   /** insert a section break after a top-level block (-1 = before the first block) */
   insertBreak(type: SectionBreakType, afterBlockIndex: number): string | null
+}
+
+export interface DocumentPageFormat {
+  mirrorMargins: boolean
+  pageColor: string | null
+  themeFonts?: ThemeFonts | null
+  themeColors?: ThemeColors | null
 }
 
 const TWIPS_PER: Record<string, number> = {
@@ -335,6 +346,87 @@ export function resolvePageSetup(
       colWidths,
     },
   }
+  if (input.pageBorder !== undefined) {
+    const spec = input.pageBorder
+    if (typeof spec === 'boolean') {
+      out.settings.pageBorder = spec
+      if (!spec) delete out.settings.pageBorderProps
+    } else {
+      if (!spec || typeof spec !== 'object' || Array.isArray(spec))
+        return { error: 'pageBorder must be a boolean or a border object' }
+      const { offsetFrom, display, behindText, sides } = spec as Record<string, unknown>
+      if (offsetFrom !== undefined && offsetFrom !== 'page' && offsetFrom !== 'text')
+        return { error: 'pageBorder.offsetFrom must be page or text' }
+      if (
+        display !== undefined &&
+        !['allPages', 'firstPage', 'notFirstPage'].includes(String(display))
+      )
+        return { error: 'Invalid page border display mode' }
+      if (behindText !== undefined && typeof behindText !== 'boolean')
+        return { error: 'pageBorder.behindText must be boolean' }
+      if (sides !== undefined && (!sides || typeof sides !== 'object' || Array.isArray(sides)))
+        return { error: 'pageBorder.sides must be an object' }
+      const base = cur.pageBorderProps
+      const nextSides: NonNullable<NonNullable<SectionSettings['pageBorderProps']>['sides']> = {
+        ...base?.sides,
+      }
+      for (const [key, side] of Object.entries(sides ?? {})) {
+        if (!['top', 'right', 'bottom', 'left'].includes(key))
+          return { error: 'Invalid page border side' }
+        const edge = key as keyof typeof nextSides
+        if (side === null) {
+          delete nextSides[edge]
+          continue
+        }
+        if (!side || typeof side !== 'object' || Array.isArray(side))
+          return { error: `Invalid ${key} page border` }
+        const { style, widthPt, spacePt, color, art, shadow, frame } = side as Record<
+          string,
+          unknown
+        >
+        if (
+          typeof style !== 'string' ||
+          !/^[A-Za-z][A-Za-z0-9]*$/.test(style) ||
+          typeof widthPt !== 'number' ||
+          !(widthPt > 0 && widthPt <= 96) ||
+          typeof spacePt !== 'number' ||
+          !(spacePt >= 0 && spacePt <= 31) ||
+          (color !== undefined && (typeof color !== 'string' || !/^#?[\da-f]{6}$/i.test(color))) ||
+          [art, shadow, frame].some((flag) => flag !== undefined && typeof flag !== 'boolean')
+        )
+          return { error: `Invalid ${key} page border` }
+        nextSides[edge] = {
+          val: style,
+          widthPt,
+          spacePt,
+          ...(color && { color: String(color).replace(/^#/, '').toUpperCase() }),
+          ...(art === true && { art: true }),
+          ...(shadow === true && { shadow: true }),
+          ...(frame === true && { frame: true }),
+        }
+      }
+      const lines = Object.values(nextSides)
+      if (!lines.length && sides === undefined && !base) {
+        for (const key of ['top', 'right', 'bottom', 'left'] as const)
+          nextSides[key] = { val: 'single', widthPt: 0.5, spacePt: 24 }
+      }
+      out.settings.pageBorder = Object.keys(nextSides).length > 0
+      out.settings.pageBorderProps = out.settings.pageBorder
+        ? {
+            sides: nextSides,
+            offsetFrom: offsetFrom ?? base?.offsetFrom ?? 'page',
+            display:
+              display === 'allPages'
+                ? undefined
+                : ((display as 'firstPage' | 'notFirstPage' | undefined) ?? base?.display),
+            zOrder: behindText === true ? 'back' : behindText === false ? undefined : base?.zOrder,
+            spacePt: Math.max(...Object.values(nextSides).map((side) => side.spacePt)),
+            widthPt: Math.max(...Object.values(nextSides).map((side) => side.widthPt)),
+          }
+        : undefined
+    }
+    touched = true
+  }
   if (input.titlePg !== undefined) {
     if (typeof input.titlePg !== 'boolean') return { error: 'titlePg must be true or false' }
     out.titlePg = input.titlePg
@@ -350,10 +442,13 @@ export function resolvePageSetup(
       } else return { error: 'pageNumberStart must be a non-negative integer or null' }
     }
     if (input.pageNumberFormat !== undefined) {
-      if (!PAGE_NUMBER_FORMATS.has(String(input.pageNumberFormat))) {
+      if (
+        input.pageNumberFormat !== null &&
+        !PAGE_NUMBER_FORMATS.has(String(input.pageNumberFormat))
+      ) {
         return { error: `pageNumberFormat must be one of ${[...PAGE_NUMBER_FORMATS].join(', ')}` }
       }
-      fmt = String(input.pageNumberFormat)
+      fmt = input.pageNumberFormat === null ? undefined : String(input.pageNumberFormat)
     }
     out.pgNum = { ...(fmt !== undefined ? { fmt } : {}), ...(start !== undefined ? { start } : {}) }
     touched = true

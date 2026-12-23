@@ -13,6 +13,7 @@ import type {
   TabStop,
   TableCell,
   TableModel,
+  TableParagraph,
 } from './types'
 import { escapeXmlAttr, escapeXmlText, findChild, xmlParser, type XNode } from './xml-utils'
 import { parseFieldTree, type FieldFrame } from './field-tree'
@@ -728,9 +729,11 @@ function patchCellXml(tcXml: string, paras: readonly CellParaPatch[]): string | 
           : `<w:p>${firstPPr}<w:r>${rPr}${cellRunContentXml(entry)}</w:r>${keep}</w:p>`
       }
       const template = originals[Math.min(i, originals.length - 1)] ?? ''
-      const pPr = entry.format
-        ? mergeCellParaFormat(pPrOf(template), entry.format, entry.original)
-        : pPrOf(template)
+      const pPr =
+        entry.rawPPr ??
+        (entry.format
+          ? mergeCellParaFormat(pPrOf(template), entry.format, entry.original)
+          : pPrOf(template))
       const emitted = entry.xml ?? runsXml(entry.runs, null)
       const emittedMedia = new Set(mediaRIds(emitted))
       const keep = aligned
@@ -775,6 +778,8 @@ export type CellParaPatch =
       /** paragraph format: only the pPr groups that differ from `original` are rebuilt (mergeCellParaFormat) */
       format?: ParaFormat
       original?: ParaFormat
+      /** Source properties with local edits already merged. */
+      rawPPr?: string
     }
   | null
 
@@ -1520,7 +1525,7 @@ interface PPrChild {
 /** w:spacing element for a ParaFormat ('' when nothing is set) — shared by body and table-cell paragraphs */
 function paraSpacingXml(format: ParaFormat): string {
   const attrs: string[] = []
-  if (format.spaceBefore && format.spaceBefore > 0) {
+  if (format.spaceBefore !== undefined && format.spaceBefore >= 0) {
     attrs.push(`w:before="${Math.round(format.spaceBefore)}"`)
   }
   // explicit "0" must be written back: a bare literal would not override a
@@ -1547,7 +1552,11 @@ function paraSpacingXml(format: ParaFormat): string {
 function formatPPrChildren(format: ParaFormat | undefined): PPrChild[] {
   if (!format) return []
   const out: PPrChild[] = []
-  if (format.pageBreakBefore) out.push({ name: 'w:pageBreakBefore', xml: '<w:pageBreakBefore/>' })
+  if (format.pageBreakBefore !== undefined)
+    out.push({
+      name: 'w:pageBreakBefore',
+      xml: onOffXml('w:pageBreakBefore', format.pageBreakBefore),
+    })
   for (const tag of PPR_FLAG_TAGS) {
     const v = format[PPR_FLAG_FIELDS[tag]]
     if (v !== undefined) out.push({ name: tag, xml: v ? `<${tag}/>` : `<${tag} w:val="0"/>` })
@@ -1582,7 +1591,7 @@ function formatPPrChildren(format: ParaFormat | undefined): PPrChild[] {
       xml: `<w:shd w:val="clear" w:color="auto" w:fill="${escapeXmlAttr(format.shadingFill)}"/>`,
     })
   }
-  if (format.bidi) out.push({ name: 'w:bidi', xml: '<w:bidi/>' })
+  if (format.bidi !== undefined) out.push({ name: 'w:bidi', xml: onOffXml('w:bidi', format.bidi) })
   const spacing = paraSpacingXml(format)
   if (spacing) out.push({ name: 'w:spacing', xml: spacing })
   const indAttrs: string[] = []
@@ -1596,13 +1605,14 @@ function formatPPrChildren(format: ParaFormat | undefined): PPrChild[] {
   // a character-unit special indent rides along its twips twin (Word writes
   // both; the *Chars attribute wins and rescales with the first run's size —
   // CJK "first line: 2 characters", issue #1892)
-  if (format.charIndents?.firstLine !== undefined)
+  if (format.charIndents?.firstLine)
     indAttrs.push(`w:firstLineChars="${Math.round(format.charIndents.firstLine)}"`)
   if (format.indentFirstLine !== undefined) {
     if (format.indentFirstLine >= 0)
       indAttrs.push(`w:firstLine="${Math.round(format.indentFirstLine)}"`)
     else indAttrs.push(`w:hanging="${Math.round(-format.indentFirstLine)}"`)
   }
+  if (format.charIndents?.firstLine === 0) indAttrs.push('w:firstLineChars="0"')
   if (indAttrs.length > 0) out.push({ name: 'w:ind', xml: `<w:ind ${indAttrs.join(' ')}/>` })
   if (format.align) {
     let jc: string = format.align === 'justify' ? 'both' : format.align
@@ -1731,9 +1741,10 @@ function rawSpacingUnchanged(raw: string | undefined, f: ParaFormat): boolean {
   const before = parseInt(rawAttr(raw, 'w:before') ?? '', 10)
   const afterStr = rawAttr(raw, 'w:after')
   const after = parseInt(afterStr ?? '', 10)
-  const rawBefore = before > 0 ? before : undefined
+  const rawBefore = before >= 0 ? before : undefined
   const rawAfter = afterStr !== undefined && after >= 0 ? after : undefined
-  const fBefore = f.spaceBefore && f.spaceBefore > 0 ? Math.round(f.spaceBefore) : undefined
+  const fBefore =
+    f.spaceBefore !== undefined && f.spaceBefore >= 0 ? Math.round(f.spaceBefore) : undefined
   const fAfter =
     f.spaceAfter !== undefined && f.spaceAfter >= 0 ? Math.round(f.spaceAfter) : undefined
   if (rawBefore !== fBefore || rawAfter !== fAfter) return false
@@ -1917,7 +1928,7 @@ function pprGroupUnchanged(
 ): boolean {
   switch (tag) {
     case 'w:pageBreakBefore':
-      return rawBool(raw) === !!f.pageBreakBefore
+      return rawOnOff(raw) === f.pageBreakBefore
     case 'w:keepNext':
     case 'w:keepLines':
     case 'w:widowControl':
@@ -1930,7 +1941,7 @@ function pprGroupUnchanged(
       return raw !== undefined && rawBool(raw) === v
     }
     case 'w:bidi':
-      return rawBool(raw) === !!f.bidi
+      return rawOnOff(raw) === f.bidi
     case 'w:jc': {
       const val = rawAttr(raw, 'w:val')
       let rawAlign = val ? JC_TO_ALIGN[val] : undefined
@@ -2045,7 +2056,24 @@ const CELL_MODELED_ATTR_GROUPS: Record<
 }
 
 function elementAttrs(xml: string): Array<[string, string]> {
-  return [...xml.matchAll(/([\w:]+)="([^"]*)"/g)].map((m) => [m[1], m[2]])
+  return [...xml.matchAll(/([\w:]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)].map((m) => [
+    m[1],
+    m[2] ?? m[3].replace(/"/g, '&quot;'),
+  ])
+}
+
+function mergedElementAttrs(
+  tag: string,
+  rawEl: string | undefined,
+  freshEl: string | undefined,
+  rebuilt: ReadonlySet<string>,
+): string | undefined {
+  const fresh = elementAttrs(freshEl ?? '').filter(([name]) => rebuilt.has(name))
+  const kept = elementAttrs(rawEl ?? '').filter(([name]) => !rebuilt.has(name))
+  const attrs = [...fresh, ...kept]
+  return attrs.length
+    ? `<${tag} ${attrs.map(([name, value]) => `${name}="${value}"`).join(' ')}/>`
+    : undefined
 }
 
 /** replace one self-closing pPr child by attribute merge: the groups in
@@ -2060,12 +2088,8 @@ function mergeCellElementAttrs(
 ): string {
   const elRe = new RegExp(`<${tag}(?:\\s[^>]*)?/>`)
   const rawEl = elRe.exec(pPr)?.[0]
-  const fresh = elementAttrs(freshEl ?? '').filter(([n]) => rebuilt.has(n))
-  const freshNames = new Set(fresh.map(([n]) => n))
-  const kept = elementAttrs(rawEl ?? '').filter(([n]) => !rebuilt.has(n) && !freshNames.has(n))
-  const attrs = [...fresh, ...kept]
-  if (attrs.length === 0) return rawEl ? pPr.replace(rawEl, '') : pPr
-  const merged = `<${tag} ${attrs.map(([n, v]) => `${n}="${v}"`).join(' ')}/>`
+  const merged = mergedElementAttrs(tag, rawEl, freshEl, rebuilt)
+  if (!merged) return rawEl ? pPr.replace(rawEl, '') : pPr
   if (rawEl) return pPr.replace(rawEl, merged)
   const open = /^<w:pPr(?: [^>]*)?>/.exec(pPr)?.[0] ?? '<w:pPr>'
   const inner = pPr.startsWith(open) ? pPr.slice(open.length, pPr.length - '</w:pPr>'.length) : ''
@@ -2094,10 +2118,12 @@ export function mergeCellParaFormat(
   rawPPr: string,
   format: ParaFormat,
   original: ParaFormat | undefined,
+  specialIndentEdited = false,
 ): string {
   const differs = (k: keyof ParaFormat) =>
     JSON.stringify(format[k] ?? null) !== JSON.stringify(original?.[k] ?? null)
   const tags = new Set(CELL_PPR_GROUPS.filter(([, f]) => f.some(differs)).map(([tag]) => tag))
+  if (specialIndentEdited) tags.add('w:ind')
   if (tags.size === 0) return rawPPr
   let out = !rawPPr || /^<w:pPr(?:\s[^>]*)?\/>$/.test(rawPPr) ? '<w:pPr></w:pPr>' : rawPPr
   const realStops = (format.tabStops ?? []).filter((ts) => !ts.rel && !ts.inherited)
@@ -2114,11 +2140,16 @@ export function mergeCellParaFormat(
     const rebuilt = new Set(
       CELL_MODELED_ATTR_GROUPS[tag].filter((g) => g.fields.some(differs)).flatMap((g) => g.attrs),
     )
+    const specialAttrs = CELL_MODELED_ATTR_GROUPS['w:ind'][2].attrs
+    if (tag === 'w:ind' && specialIndentEdited)
+      for (const attribute of specialAttrs) rebuilt.add(attribute)
     let freshElement = fresh.find((c) => c.name === tag)?.xml
     const originalChars = tag === 'w:ind' ? savedCharIndents(rawPPr, original) : undefined
     if (originalChars) {
-      const cancels = charIndentCancelAttrs(originalChars, format).filter((attribute) =>
-        rebuilt.has(attribute.slice(0, attribute.indexOf('='))),
+      const cancels = charIndentCancelAttrs(originalChars, format).filter(
+        (attribute) =>
+          rebuilt.has(attribute.slice(0, attribute.indexOf('='))) &&
+          !(specialIndentEdited && specialAttrs.some((name) => attribute.startsWith(`${name}=`))),
       )
       if (cancels.length)
         freshElement = (freshElement ?? '<w:ind/>').replace('/>', ` ${cancels.join(' ')}/>`)
@@ -2128,14 +2159,52 @@ export function mergeCellParaFormat(
   return /^<w:pPr(?: [^>]*)?><\/w:pPr>$/.test(out) ? '' : out
 }
 
+export function mergeTableParagraphProperties(
+  rawPPr: string,
+  format: TableParagraph,
+  original: Omit<TableParagraph, 'runs'>,
+  specialIndentEdited: boolean,
+): string {
+  const source = /^<w:pPr(?:\s[^>]*)?\/>$/.test(rawPPr)
+    ? rawPPr.replace(/\/>$/, '></w:pPr>')
+    : rawPPr
+  let xml = mergeCellParaFormat(source, format, original, specialIndentEdited)
+  if (JSON.stringify(format.list) !== JSON.stringify(original.list)) {
+    xml = xml.replace(/<w:numPr\b[^>]*(?:\/>|>[\s\S]*?<\/w:numPr>)/, '')
+    if (format.list) {
+      const numPr = `<w:numPr><w:ilvl w:val="${format.list.ilvl}"/><w:numId w:val="${escapeXmlAttr(format.list.numId)}"/></w:numPr>`
+      const open = /^<w:pPr(?:\s[^>]*)?>/.exec(xml)?.[0] ?? '<w:pPr>'
+      const children = splitXmlChildren(xml ? xml.slice(open.length, -'</w:pPr>'.length) : '')
+      const next = children.findIndex(
+        (child) => PPR_CHILD_ORDER.indexOf(child.name) > PPR_CHILD_ORDER.indexOf('w:numPr'),
+      )
+      children.splice(next < 0 ? children.length : next, 0, { name: 'w:numPr', xml: numPr })
+      xml = `${open}${children.map((child) => child.xml).join('')}</w:pPr>`
+    }
+  }
+  if (format.styleId === original.styleId) return xml
+  xml = xml.replace(/<w:pStyle\b[^>]*(?:\/>|>\s*<\/w:pStyle>)/, '')
+  if (format.styleId) {
+    const style = `<w:pStyle w:val="${escapeXmlAttr(format.styleId)}"/>`
+    return xml
+      ? xml.replace(/^<w:pPr(?:\s[^>]*)?>/, (open) => open + style)
+      : `<w:pPr>${style}</w:pPr>`
+  }
+  return /^<w:pPr(?:\s[^>]*)?><\/w:pPr>$/.test(xml) ? '' : xml
+}
+
 export function mergePPrFormat(
   rawPPr: string,
   format: ParaFormat | undefined,
   original?: ParaFormat,
   /** restrict the managed groups (others keep their raw bytes whatever the format says) */
   onlyTags?: ReadonlySet<string>,
+  /** Special-indent edits explicitly manage both units and leave the side indents alone unless specified. */
+  specialIndentEdited = false,
 ): string {
   const open = /^<w:pPr(?: [^>]*)?>/.exec(rawPPr)?.[0]
+  const rawChildren = open ? splitXmlChildren(rawPPr.slice(open.length, -'</w:pPr>'.length)) : []
+  const rawOf = (tag: string) => rawChildren.find((child) => child.name === tag)?.xml
   const fresh = formatPPrChildren(format)
   // an indent edit on a paragraph laid out with character-unit indents: the
   // twips-only rebuild also cancels the components the edit drops
@@ -2145,7 +2214,9 @@ export function mergePPrFormat(
   const originalChars =
     original && !sameIndent(original, format ?? {}) ? savedCharIndents(rawPPr, original) : undefined
   if (originalChars) {
-    const cancel = charIndentCancelAttrs(originalChars, format)
+    const cancel = charIndentCancelAttrs(originalChars, format).filter(
+      (attr) => !specialIndentEdited || /^w:(left|right)Chars=/.test(attr),
+    )
     if (cancel.length > 0) {
       const at = fresh.findIndex((c) => c.name === 'w:ind')
       const xml =
@@ -2156,6 +2227,18 @@ export function mergePPrFormat(
       else fresh[at] = { name: 'w:ind', xml }
     }
   }
+  if (specialIndentEdited) {
+    const [left, right, special] = CELL_MODELED_ATTR_GROUPS['w:ind']
+    const rebuilt = new Set(special.attrs)
+    for (const side of [left, right]) {
+      if (side.fields.some((field) => original?.[field] !== format?.[field]))
+        for (const name of side.attrs) rebuilt.add(name)
+    }
+    const at = fresh.findIndex((child) => child.name === 'w:ind')
+    const xml = mergedElementAttrs('w:ind', rawOf('w:ind'), fresh[at]?.xml, rebuilt)
+    if (at >= 0) fresh.splice(at, 1)
+    if (xml) fresh.push({ name: 'w:ind', xml })
+  }
   if (!open) {
     // '<w:pPr/>' or unrecognized: rebuild from the format model alone, in schema order
     // (formatPPrChildren emits by concern, and CT_PPr order is not optional)
@@ -2164,7 +2247,6 @@ export function mergePPrFormat(
     )
     return sorted.length > 0 ? `<w:pPr>${sorted.map((c) => c.xml).join('')}</w:pPr>` : ''
   }
-  const inner = rawPPr.slice(open.length, rawPPr.length - '</w:pPr>'.length)
   // build set of managed tags for this format (base + conditional)
   const managedTags = new Set(FORMAT_MANAGED_TAGS)
   if (format?.tabStops !== undefined) managedTags.add('w:tabs')
@@ -2188,11 +2270,24 @@ export function mergePPrFormat(
   )
     managedTags.add('w:rPr')
   if (onlyTags) for (const tag of [...managedTags]) if (!onlyTags.has(tag)) managedTags.delete(tag)
-  const rawChildren = splitXmlChildren(inner)
-  const rawOf = (tag: string) => rawChildren.find((c) => c.name === tag)?.xml
   const rebuilt = new Set(
-    [...managedTags].filter((tag) => !pprGroupUnchanged(tag, rawOf(tag), format ?? {}, original)),
+    [...managedTags].filter(
+      (tag) =>
+        (tag === 'w:ind' && specialIndentEdited) ||
+        !pprGroupUnchanged(tag, rawOf(tag), format ?? {}, original),
+    ),
   )
+  if (original && rebuilt.has('w:spacing')) {
+    const modified = new Set(
+      CELL_MODELED_ATTR_GROUPS['w:spacing']
+        .filter((group) => group.fields.some((field) => original[field] !== format?.[field]))
+        .flatMap((group) => group.attrs),
+    )
+    const at = fresh.findIndex((child) => child.name === 'w:spacing')
+    const xml = mergedElementAttrs('w:spacing', rawOf('w:spacing'), fresh[at]?.xml, modified)
+    if (at >= 0) fresh.splice(at, 1)
+    if (xml) fresh.push({ name: 'w:spacing', xml })
+  }
   const rank = (n: string) => PPR_CHILD_ORDER.indexOf(n)
   // the interleave below walks freshOut once with a monotonic index, so it has to arrive in
   // schema order; formatPPrChildren emits by concern and leaves framePr and tabs until last
@@ -2693,7 +2788,12 @@ function tableCellXml(
     // (rich paragraphs carry their own align; the plain-paras fallback above sets it).
     // The parsed format, not just w:jc: hand-building the pPr here dropped w:bidi and
     // discarded every other paragraph property the model carries.
-    const pPr = mergePPrFormat(`<w:pPr>${numPr}</w:pPr>`, paragraph)
+    const styleId = 'styleId' in paragraph ? paragraph.styleId : undefined
+    const style = styleId ? `<w:pStyle w:val="${escapeXmlAttr(styleId)}"/>` : ''
+    const pPr =
+      'rawPPr' in paragraph && paragraph.rawPPr !== undefined
+        ? paragraph.rawPPr
+        : mergePPrFormat(`<w:pPr>${style}${numPr}</w:pPr>`, paragraph)
     return `<w:p>${pPr}${runsXml(paragraph.runs, null)}</w:p>`
   })
   // nested tables are regenerated from the model at their paragraph anchors (reverse

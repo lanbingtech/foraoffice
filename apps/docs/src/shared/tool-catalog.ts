@@ -15,6 +15,7 @@ import { APPLY_OPS_ITEMS, APPLY_OPS_USAGE } from './op-contracts'
 import { HTML_RULES, INLINE_HTML_RULES } from './html-rules'
 import { DOCS_IMAGE_SOURCE_SCHEMA } from './media-policy'
 import { DOCS_RANGE_PRECONDITIONS_SCHEMA } from './edit-preconditions'
+import { SET_LIST_NUMBERING_TOOL } from './numbering-tool-schema'
 
 export const DOCS_READ_TOOLS = new Set([
   'read_document_diagnostics',
@@ -538,6 +539,7 @@ export function docsToolCatalog(): AgentToolDef[] {
       },
     },
     PAGE_SETUP_TOOL,
+    SET_LIST_NUMBERING_TOOL,
     SECTION_BREAK_TOOL,
     DEFINE_STYLE_TOOL,
     LIST_STYLES_TOOL,

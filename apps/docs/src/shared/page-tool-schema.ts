@@ -13,10 +13,19 @@ export const PAPER_SIZES: ReadonlyArray<{ name: string; w: number; h: number }> 
 export const LENGTH_HINT =
   'a number of twips or a string with a unit: "2.54cm", "1in", "72pt", "10mm"'
 
+export const LIVE_PAGE_FORMAT_FIELDS = [
+  'mirrorMargins',
+  'pageColor',
+  'themePreset',
+  'themeFontPreset',
+  'themeColorPreset',
+  'pageBorder',
+] as const
+
 export const PAGE_SETUP_TOOL: AgentToolDef = {
   name: 'set_page_setup',
   description:
-    'Change paper size, orientation, margins, text columns, the different-first-page flag or page numbering of the document or of one section (the message context lists the sections). ' +
+    'Change paper size, orientation, margins, text columns, page borders, the different-first-page flag or page numbering of the document or of one section. Mirror margins and page color apply to the whole document. ' +
     'Only the fields given change. Lengths take a unit suffix (cm, mm, in, pt) or twips. Setting the orientation alone swaps the current width and height.',
   inputSchema: {
     type: 'object',
@@ -41,6 +50,57 @@ export const PAGE_SETUP_TOOL: AgentToolDef = {
       width: { type: ['string', 'number'], description: `custom page width, ${LENGTH_HINT}` },
       height: { type: ['string', 'number'], description: `custom page height, ${LENGTH_HINT}` },
       orientation: { type: 'string', enum: ['portrait', 'landscape'] },
+      mirrorMargins: { type: 'boolean' },
+      pageColor: { type: ['string', 'null'], pattern: '^#?[0-9A-Fa-f]{6}$' },
+      themePreset: {
+        type: 'string',
+        description: 'Document theme from the themePresets returned by a section query.',
+      },
+      themeFontPreset: {
+        type: 'string',
+        description: 'Font preset from the themeFontPresets returned by a section query.',
+      },
+      themeColorPreset: {
+        type: 'string',
+        description: 'Color preset from the themeColorPresets returned by a section query.',
+      },
+      pageBorder: {
+        oneOf: [
+          { type: 'boolean' },
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              offsetFrom: { enum: ['text', 'page'] },
+              display: { enum: ['allPages', 'firstPage', 'notFirstPage'] },
+              behindText: { type: 'boolean' },
+              sides: {
+                type: 'object',
+                additionalProperties: false,
+                properties: Object.fromEntries(
+                  ['top', 'right', 'bottom', 'left'].map((side) => [
+                    side,
+                    {
+                      type: ['object', 'null'],
+                      additionalProperties: false,
+                      required: ['style', 'widthPt', 'spacePt'],
+                      properties: {
+                        style: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9]*$' },
+                        widthPt: { type: 'number', exclusiveMinimum: 0, maximum: 96 },
+                        spacePt: { type: 'number', minimum: 0, maximum: 31 },
+                        color: { type: 'string', pattern: '^#?[0-9a-fA-F]{6}$' },
+                        art: { type: 'boolean' },
+                        shadow: { type: 'boolean' },
+                        frame: { type: 'boolean' },
+                      },
+                    },
+                  ]),
+                ),
+              },
+            },
+          },
+        ],
+      },
       margins: {
         type: 'object',
         description: `any of top, right, bottom, left, header, footer, gutter; each ${LENGTH_HINT}`,
@@ -79,7 +139,7 @@ export const PAGE_SETUP_TOOL: AgentToolDef = {
           'restart page numbering at this value; null = continue from the previous section',
       },
       pageNumberFormat: {
-        type: 'string',
+        type: ['string', 'null'],
         description: 'decimal, lowerRoman, upperRoman, lowerLetter, upperLetter, ...',
       },
     },

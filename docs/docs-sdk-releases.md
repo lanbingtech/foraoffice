@@ -164,6 +164,24 @@ marks stay intact so formatting undo/redo survives saves. Different authored
 formatting, annotations, host-returned bytes and concurrent changes retain their
 existing protection; query fresh targets after saving.
 
+Unreleased Docs MCP formatting change: `query_document` accepts an optional
+body selection scope and returns authored and effective special indents with
+units and sources. `setParagraphFormat` adds typed character and length values,
+explicit zero, and restoration of inheritance. The signed twips
+`indentFirstLine` input remains supported and now correctly supersedes character
+units. The DOCX writer preserves unrelated indent components during the switch.
+
+Unreleased Docs MCP format coverage adds structured paragraph, run, list,
+table, object and section data to queries. The `paragraphs` and `runs` domains
+address body text, cell text and supported header, footer and textbox stories.
+Existing body targets still address the whole block. A body target from a
+partial selection carries a character range so character formatting stays
+inside it. The additional operation names and fields are visible through
+`tools/list`. Clients can inspect `supportedOperations` by membership.
+`list_styles` still returns its compact catalog by default and supports an
+optional structured definition view. Use fresh targets after edits and confirm
+persistence with the existing save receipt.
+
 The public contract is the [SDK guide](../apps/docs/sdk/README.md), its exported
 types and observed public behavior. During `0.x`, a minor version may contain a
 breaking public contract change. Patch versions are intended for compatible

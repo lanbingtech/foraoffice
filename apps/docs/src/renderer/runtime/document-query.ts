@@ -1,16 +1,41 @@
 import type { Editor } from '@tiptap/core'
+import {
+  computeListValues,
+  type ChartDisplay,
+  type ListItemRef,
+  type TextboxDisplay,
+} from '@genoffice/docx-engine'
 import type { DocsEngineTarget, DocsQueryItem, DocsQueryResult } from '../../shared/document-query'
 import { documentImageEntriesOf, serializeRangeToHtml } from '../ai/protocol'
 import { bindDocumentImageHtml } from './document-media'
 import { TableMap } from '@tiptap/pm/tables'
 import type { RuntimeDocument } from './docs-runtime'
 import { inventoryStructures } from '../ai/structure-inventory'
-import { hasDeletionRevision } from '../ai/doc-utils'
-import { ordinaryCellTextState } from '../ai/table-ops'
-import { canEditBodyPicture, describePictureLayout } from '../editor/picture-layout'
+import { hasDeletionRevision, liveText } from '../ai/doc-utils'
+import { canFormatTableCell, columnWidthsPx, ordinaryCellTextState } from '../ai/table-ops'
+import {
+  canEditBodyPicture,
+  describePictureLayout,
+  standaloneFloatOf,
+} from '../editor/picture-layout'
 import { IMAGE_POSITION_BASES } from '../../shared/op-contracts'
 import { imageOccurrenceId } from './image-occurrence'
 import { measureImagePageRect } from './image-page-layout'
+import { paragraphFormatContext, specialIndentForParagraph } from '../editor/special-indent-format'
+import {
+  characterFormatOf,
+  liveParagraphProperties,
+  paragraphContextAt,
+  paragraphFormatOf,
+  PARAGRAPH_TYPES,
+} from '../editor/document-format'
+import { REDACT_MARK } from '../ai/redact'
+import type { SelectionScope } from '../ai/protocol'
+import { shapeWrapOf } from '../editor/floating-z-order'
+import { EMU_PER_PX } from '../editor/anchor-geometry'
+import { drawingGroupTranslations } from '../editor/drawing-group'
+import { THEME_PRESETS, THEME_FONT_PRESETS, THEME_COLOR_PRESETS } from '../theme-presets'
+import { formattingStory, storyDocument, storyParagraphFields } from '../editor/story-format'
 
 /** Serializer coordinates remain source-grid coordinates when deleted rows are omitted. */
 function cellHtml(table: HTMLTableElement | null, row: number, col: number): string | undefined {
@@ -23,14 +48,27 @@ function cellHtml(table: HTMLTableElement | null, row: number, col: number): str
 }
 
 export interface QueryWindow {
+  scope?: 'document' | 'selection'
+  /** Internal range fixed when issuing a selection query and its continuations. */
+  selectedBlocks?: SelectionScope
   /** Internal continuation window; initial public requests start at zero. */
   structureOffset?: number
   /** A structure continuation stays on its original physical cell. */
   structureCell?: { row: number; col: number }
-  domain?: 'body' | 'cells' | 'images' | 'sections' | 'headers' | 'footers'
+  domain?:
+    | 'body'
+    | 'paragraphs'
+    | 'runs'
+    | 'cells'
+    | 'images'
+    | 'objects'
+    | 'sections'
+    | 'headers'
+    | 'footers'
   startBlockIndex?: number
   endBlockIndex?: number
   type?: string
+  storyTarget?: DocsEngineTarget
   containsText?: string
   limit?: number
   maxItemChars?: number
@@ -45,6 +83,18 @@ export interface QueryContinuation {
 }
 
 export function projectedTargetHtml(editor: Editor, target: DocsEngineTarget): string | undefined {
+  if (target.kind === 'paragraph' || target.kind === 'run') {
+    const range = target.range
+    const node = range && editor.state.doc.nodeAt(range.from)
+    if (!node || !PARAGRAPH_TYPES.has(node.type.name) || range.to !== range.from + node.nodeSize)
+      return
+    const output = document.createElement('p')
+    const text = target.textRange
+    output.textContent = text
+      ? liveText(node.cut(text.from - range.from - 1, text.to - range.from - 1))
+      : liveText(node)
+    return output.outerHTML
+  }
   let result: string | undefined
   editor.state.doc.forEach((node, pos, index) => {
     if (pos !== target.range?.from || pos + node.nodeSize !== target.range?.to) return
@@ -105,6 +155,49 @@ export function queryDocument(
       throw new Error('Invalid query continuation')
     query = cursor.query
     offset = cursor.offset
+  }
+  if (query.scope === 'selection') {
+    if (
+      query.storyTarget ||
+      !query.selectedBlocks ||
+      (query.domain && !['body', 'paragraphs', 'runs'].includes(query.domain))
+    )
+      throw new Error('Selection scope requires a current body selection')
+    query = {
+      ...query,
+      startBlockIndex: Math.max(query.startBlockIndex ?? 0, query.selectedBlocks.startIndex),
+      endBlockIndex: Math.min(query.endBlockIndex ?? Infinity, query.selectedBlocks.endIndex),
+    }
+  }
+  const pageFormat = sides?.pageSetup?.documentFormat?.()
+  const paragraphContext = paragraphFormatContext(editor, pageFormat)
+  let listValues: Map<number, number> | undefined
+  const listFormat = (node: Editor['state']['doc'], pos: number) => {
+    const { numId, ilvl, kind } = node.attrs
+    const def = paragraphContext.numbering.get(String(numId))
+    if (!listValues) {
+      const positions: number[] = []
+      const refs: ListItemRef[] = []
+      editor.state.doc.descendants((item, at) => {
+        if (hasDeletionRevision(item)) return false
+        if (item.type.name !== 'docListItem') return true
+        positions.push(at)
+        refs.push({ numId: item.attrs.numId ?? null, ilvl: Number(item.attrs.ilvl) || 0 })
+        return false
+      })
+      const values = computeListValues(refs, paragraphContext.numbering)
+      listValues = new Map(positions.map((at, index) => [at, values[index]!]))
+    }
+    const { picBulletSrc: _pic, ...definition } = def?.levels[ilvl] ?? {}
+    return {
+      kind: kind === 'ordered' ? 'number' : 'bullet',
+      numId,
+      abstractNumId: def?.abstractNumId,
+      level: ilvl,
+      value: listValues.get(pos) ?? null,
+      restartAt: def?.startOverrides?.[ilvl] ?? null,
+      definition,
+    }
   }
   const limit = query.limit ?? 20
   const maxChars = query.maxItemChars ?? 2000
@@ -191,7 +284,8 @@ export function queryDocument(
     return element.outerHTML
   }
   if (query.domain === 'sections') {
-    for (const section of sides?.pageSetup?.list() ?? [])
+    for (const section of sides?.pageSetup?.list() ?? []) {
+      const settings = sides?.pageSetup?.current(section.index)?.settings
       add({
         target: {
           kind: 'section',
@@ -229,8 +323,30 @@ export function queryDocument(
           }),
         ),
         complete: true,
+        format: {
+          section: {
+            ...section,
+            unit: 'twips',
+            columns: { ...section.columns, widths: settings?.colWidths ?? null },
+            pageBorder: settings?.pageBorder ?? false,
+            pageBorderProperties: settings?.pageBorderProps ?? null,
+            pageNumberStart: section.pageNumberStart ?? null,
+            pageNumberFormat: section.pageNumberFormat ?? null,
+            document: pageFormat && {
+              ...pageFormat,
+              ...(sides?.pageSetup?.setDocumentFormat && {
+                themePresets: THEME_PRESETS.map(({ colors }) => colors.name),
+                themeFontPresets: THEME_FONT_PRESETS.map(({ nameKey }) =>
+                  nameKey.replace('ribbonThemeFont', ''),
+                ),
+                themeColorPresets: THEME_COLOR_PRESETS.map(({ colors }) => colors.name),
+              }),
+            },
+          },
+        },
         supportedOperations: ['set_page_setup'],
       })
+    }
   }
   if (query.domain === 'headers' || query.domain === 'footers') {
     const state = sides?.headerFooter?.read()
@@ -270,7 +386,55 @@ export function queryDocument(
             html: escaped(strip.text),
             complete: true,
             supportedOperations: strip.textEditable === false ? [] : ['set_header_footer'],
+            format: {
+              story: {
+                owner: 'owner' in strip ? strip.owner : undefined,
+                inherited: 'inherited' in strip ? strip.inherited : undefined,
+                sharedTargets: 'sharedTargets' in strip ? strip.sharedTargets : undefined,
+              },
+            },
           })
+          for (const picture of sides?.headerFooter?.pictures?.(section.index, kind, strip.view) ??
+            []) {
+            add({
+              target: {
+                ...target,
+                kind: 'image',
+                expectedType: 'hfPicture',
+                objectIndex: picture.drawing,
+              },
+              type: 'hfPicture',
+              blockIndex:
+                sides?.pageSetup?.list().find((s) => s.index === section.index)?.firstBlock ?? 0,
+              html: '<img>',
+              complete: true,
+              supportedOperations: picture.editable
+                ? ['setImageProperties', 'setImagePosition']
+                : [],
+              imageLayout: {
+                widthPx: picture.widthPx ?? null,
+                heightPx: picture.heightPx ?? null,
+                unit: 'px',
+                mode: 'floating',
+                wrap: picture.wrap ?? null,
+                rotationDegrees: picture.rotationDeg ?? 0,
+                align: picture.align ?? null,
+                position: {
+                  horizontal: {
+                    alignment: picture.posH ?? null,
+                    offsetPx: picture.posXPx ?? null,
+                    relativeTo: picture.posHRel ?? 'page',
+                  },
+                  vertical: {
+                    alignment: picture.posV ?? null,
+                    offsetPx: picture.posYPx ?? null,
+                    relativeTo: picture.posVRel ?? 'page',
+                  },
+                },
+                ...(picture.editable && { positionBases: ['page'] }),
+              },
+            })
+          }
           for (const box of strip.textboxes ?? [])
             add({
               target: {
@@ -294,9 +458,254 @@ export function queryDocument(
         }
     }
   }
+  if (query.storyTarget) {
+    const target = query.storyTarget
+    if (target.documentId !== documentId || target.revision !== revision)
+      throw new Error('Stale story target; query_document again.')
+    if (
+      !['shape', 'header', 'footer', 'textbox'].includes(target.kind ?? '') ||
+      (query.domain !== 'paragraphs' && query.domain !== 'runs')
+    )
+      throw new Error('Use a header, footer or textbox target with the paragraphs or runs domain.')
+    const source = sides && formattingStory(sides, target)
+    if (!source) throw new Error('This text story is unavailable.')
+    const story = storyDocument(source)
+    const blockIndex = target.address
+      ? (sides.pageSetup?.list().find((section) => section.index === target.address?.section)
+          ?.firstBlock ?? 0)
+      : editor.state.doc.resolve(target.range.from).index(0)
+    story.descendants((node, pos, parent) => {
+      if (more || hasDeletionRevision(node)) return false
+      if (node.type.name !== 'docParagraph') return true
+      const effective = liveParagraphProperties(node, paragraphContext)
+      const resolved: DocsEngineTarget = {
+        kind: query.domain === 'paragraphs' ? 'storyParagraph' : 'storyRun',
+        documentId,
+        revision,
+        expectedType: node.type.name,
+        range: { from: pos, to: pos + node.nodeSize },
+        ...(target.address
+          ? { address: target.address }
+          : { storyCarrier: target.range, objectIndex: target.objectIndex }),
+      }
+      if (query.domain === 'paragraphs') {
+        const fields = new Set(
+          storyParagraphFields(node, parent).map((key) =>
+            key === 'lineSpacing' ? 'lineHeight' : key,
+          ),
+        )
+        add({
+          target: resolved,
+          type: node.type.name,
+          blockIndex,
+          html: escaped(liveText(node)),
+          complete: true,
+          supportedOperations: source.editable
+            ? ['setParagraphFormat', 'setFont', 'clearFormatting']
+            : [],
+          format: {
+            paragraph: Object.fromEntries(
+              Object.entries(paragraphFormatOf(node, effective)).filter(
+                ([name]) => fields.has(name) || name === 'styleId',
+              ),
+            ),
+          },
+        })
+      } else
+        node.forEach((run, offset) => {
+          if (
+            more ||
+            !run.isText ||
+            run.marks.some(({ type }) => type.name === 'del' || type.name === REDACT_MARK)
+          )
+            return
+          const from = pos + 1 + offset
+          add({
+            target: { ...resolved, textRange: { from, to: from + run.nodeSize } },
+            type: 'text',
+            blockIndex,
+            html: escaped(run.text!),
+            complete: true,
+            supportedOperations: source.editable ? ['setFont', 'clearFormatting'] : [],
+            format: { character: characterFormatOf(run, effective, paragraphContext) },
+          })
+        })
+      return false
+    })
+  }
   editor.state.doc.forEach((node, pos, index) => {
-    if (more) return
+    if (query.storyTarget || more) return
     if (index < (query.startBlockIndex ?? 0) || index > (query.endBlockIndex ?? Infinity)) return
+    const selection = query.selectedBlocks
+    const paragraphRange = (from: number, to: number) => {
+      if (selection?.isRange) {
+        from = Math.max(from, selection.from)
+        to = Math.min(to, selection.to)
+      }
+      return from < to ? { from, to } : undefined
+    }
+    const paragraphTarget = (
+      paragraph: typeof node,
+      from: number,
+      kind: NonNullable<DocsEngineTarget['kind']>,
+    ): DocsEngineTarget => ({
+      kind,
+      documentId,
+      revision,
+      range: { from, to: from + paragraph.nodeSize },
+      expectedType: paragraph.type.name,
+    })
+    if (query.domain === 'objects') {
+      if (node.type.name !== 'docProtected' || hasDeletionRevision(node)) return
+      const chart = node.attrs.chartDisplay as ChartDisplay | null
+      if (chart) {
+        const editable = chart.layoutEditable || Boolean(node.attrs.genChart)
+        add({
+          target: { ...paragraphTarget(node, pos, 'shape'), objectIndex: 0 },
+          blockIndex: index,
+          type: 'chart',
+          html: escaped(chart.title ?? node.attrs.label ?? ''),
+          supportedOperations: editable ? ['setShapeFormat'] : [],
+          complete: true,
+          format: {
+            object: {
+              widthPx: chart.widthPx ?? null,
+              heightPx: chart.heightPx ?? null,
+              wrap: node.attrs.imageWrap,
+              xPx:
+                node.attrs.imageOffsetXEmu == null
+                  ? null
+                  : Number(node.attrs.imageOffsetXEmu) / EMU_PER_PX,
+              yPx:
+                node.attrs.imageOffsetYEmu == null
+                  ? null
+                  : Number(node.attrs.imageOffsetYEmu) / EMU_PER_PX,
+              editableFields: editable ? ['widthPx', 'heightPx', 'xPx', 'yPx'] : [],
+            },
+          },
+        })
+        return
+      }
+      const boxes = node.attrs.textboxes as TextboxDisplay[] | null
+      boxes?.forEach((box, objectIndex) => {
+        const source = box.drawingSource
+        const group = source?.group
+        const move = source && drawingGroupTranslations(node.attrs)[source.drawingIndex]
+        add({
+          target: { ...paragraphTarget(node, pos, 'shape'), objectIndex },
+          blockIndex: index,
+          type: box.picture ? 'pictureBox' : box.txbxIndex !== undefined ? 'textbox' : 'shape',
+          html: escaped(box.drawingSource?.name ?? node.attrs.label ?? ''),
+          supportedOperations: ['setShapeFormat'],
+          complete: true,
+          format: {
+            object: {
+              widthPx: box.widthPx ?? null,
+              heightPx: box.heightPx ?? null,
+              rotationDegrees: box.rotDeg ?? 0,
+              fill: box.fill ?? null,
+              outlineColor: box.borderColor ?? null,
+              outlineWidthPx: box.borderWidthPx ?? null,
+              wrap: shapeWrapOf(box),
+              zOrder: box.z ?? 0,
+              xPx: group
+                ? (group.originXEmu + (move?.dxEmu ?? 0)) / EMU_PER_PX
+                : box.offsetXEmu == null
+                  ? null
+                  : box.offsetXEmu / EMU_PER_PX,
+              yPx: group
+                ? (group.originYEmu + (move?.dyEmu ?? 0)) / EMU_PER_PX
+                : box.offsetYEmu == null
+                  ? null
+                  : box.offsetYEmu / EMU_PER_PX,
+              positionScope: group ? 'group' : 'object',
+              grouped: box.drawingSource?.grouped ?? false,
+              editableFields: [
+                'wrap',
+                'zOrder',
+                'widthPx',
+                'heightPx',
+                'rotationDegrees',
+                ...(!box.picture ? ['fill', 'outlineColor', 'outlineWidthPx'] : []),
+                ...(group || (boxes.length === 1 && shapeWrapOf(box)) ? ['xPx', 'yPx'] : []),
+              ],
+            },
+          },
+        })
+      })
+      return
+    }
+    if (query.domain === 'paragraphs' || query.domain === 'runs') {
+      const project = (paragraph: typeof node, from: number) => {
+        const end = from + paragraph.nodeSize
+        if (
+          selection &&
+          (selection.isRange
+            ? selection.from >= end || selection.to <= from
+            : selection.from <= from || selection.from >= end)
+        )
+          return
+        const context = paragraphContextAt(editor.state.doc, from, paragraphContext)
+        const effective = liveParagraphProperties(paragraph, context)
+        if (query.domain === 'paragraphs') {
+          const target = paragraphTarget(paragraph, from, 'paragraph')
+          if (selection?.isRange) target.textRange = paragraphRange(from + 1, end - 1)
+          add({
+            target,
+            type: paragraph.type.name,
+            blockIndex: index,
+            html: escaped(liveText(paragraph)),
+            complete: true,
+            supportedOperations: [
+              'setParagraphFormat',
+              'setFont',
+              'clearFormatting',
+              ...(sides?.extras?.styles ? ['applyStyle'] : []),
+              ...(paragraph.type.name === 'docListItem' ? ['setListLevel'] : []),
+              ...(paragraph === node &&
+              (paragraph.type.name === 'docParagraph' || paragraph.attrs.outlineOnly)
+                ? ['setOutlineLevel']
+                : []),
+            ],
+            format: {
+              paragraph: paragraphFormatOf(paragraph, effective),
+              specialIndent: specialIndentForParagraph(paragraph, context),
+              ...(paragraph.type.name === 'docListItem' && { list: listFormat(paragraph, from) }),
+            },
+          })
+          return
+        }
+        paragraph.forEach((run, offset) => {
+          if (
+            !run.isText ||
+            run.marks.some((mark) => mark.type.name === 'del' || mark.type.name === REDACT_MARK)
+          )
+            return
+          const runFrom = from + 1 + offset
+          const textRange = paragraphRange(runFrom, runFrom + run.nodeSize)
+          if (!textRange) return
+          add({
+            target: { ...paragraphTarget(paragraph, from, 'run'), textRange },
+            type: 'text',
+            blockIndex: index,
+            html: escaped(run.text!.slice(textRange.from - runFrom, textRange.to - runFrom)),
+            complete: true,
+            supportedOperations: ['setFont', 'clearFormatting'],
+            format: { character: characterFormatOf(run, effective, context) },
+          })
+        })
+      }
+      if (hasDeletionRevision(node)) return
+      if (PARAGRAPH_TYPES.has(node.type.name)) project(node, pos)
+      else if (node.type.name === 'docTable')
+        node.descendants((child, offset) => {
+          if (hasDeletionRevision(child) || child.type.name === 'docProtected') return false
+          if (!PARAGRAPH_TYPES.has(child.type.name)) return !more
+          project(child, pos + offset + 1)
+          return false
+        })
+      return
+    }
     const html = bindDocumentImageHtml(
       serializeRangeToHtml(editor, index, index),
       documentId,
@@ -318,6 +727,7 @@ export function queryDocument(
             (query.structureCell.row !== rect.top || query.structureCell.col !== rect.left)
           )
             return
+          if (cell.attrs.gridGap || cell.attrs.mergeGap) return
           const state = ordinaryCellTextState(node, row, cell)
           const from = pos + rowOffset + cellOffset + 2
           const structures = inventoryStructures(editor.state.doc, from, from + cell.nodeSize)
@@ -334,7 +744,38 @@ export function queryDocument(
             blockIndex: index,
             html: cellHtml(table, rect.top, rect.left) ?? '',
             complete: true,
-            supportedOperations: state.editable ? ['setTableCellText'] : [],
+            supportedOperations: [
+              ...(state.editable ? ['setTableCellText'] : []),
+              ...(canFormatTableCell(node, row, cell) ? ['setTableCellFormat'] : []),
+            ],
+            format: {
+              cell: {
+                rowspan: rect.bottom - rect.top,
+                colspan: rect.right - rect.left,
+                columnWidthsPx: columnWidthsPx(node, map)?.slice(rect.left, rect.right) ?? null,
+                fill: cell.attrs.fill,
+                borders: cell.attrs.borders,
+                vAlign: cell.attrs.vAlign ?? 'top',
+                marginsTwips: cell.attrs.cellMar,
+                effectiveMarginsTwips: {
+                  top: 0,
+                  right: 108,
+                  bottom: 0,
+                  left: 108,
+                  ...node.attrs.cellMar,
+                  ...cell.attrs.cellMar,
+                },
+                textDirection: cell.attrs.textDirection,
+                wrapText: cell.attrs.noWrap !== true,
+              },
+              row: {
+                index: rect.top,
+                heightTwips: row.attrs.heightTwips,
+                heightRule: row.attrs.heightRule,
+                allowBreak: !row.attrs.cantSplit,
+                repeatHeader: row.attrs.repeatHeader,
+              },
+            },
             ...(state.editable
               ? {}
               : {
@@ -369,6 +810,7 @@ export function queryDocument(
         }
         const imagePos = pos + from
         const editable = canEditBodyPicture(image, editor.state.doc.resolve(imagePos).depth)
+        const canPreset = editable && (!from || Boolean(standaloneFloatOf(node)))
         if (editable && from && node.attrs.align) imageLayout.align = node.attrs.align
         add({
           target: {
@@ -397,7 +839,9 @@ export function queryDocument(
           supportedOperations: [
             'read_document_media',
             ...(editable ? ['setImageProperties', 'setImageWrap'] : []),
-            ...(editable && imageLayout.mode === 'floating' ? ['setImagePosition'] : []),
+            ...(editable && (imageLayout.mode === 'floating' || canPreset)
+              ? ['setImagePosition']
+              : []),
           ],
         })
       })
@@ -405,6 +849,35 @@ export function queryDocument(
     }
     if (query.domain && query.domain !== 'body') return
     const structures = inventoryStructures(editor.state.doc, pos, pos + node.nodeSize)
+    const paragraph = PARAGRAPH_TYPES.has(node.type.name) && !hasDeletionRevision(node)
+    const isTable = node.type.name === 'docTable' && !hasDeletionRevision(node)
+    const format = paragraph
+      ? {
+          specialIndent: specialIndentForParagraph(node, paragraphContext),
+          paragraph: paragraphFormatOf(node, liveParagraphProperties(node, paragraphContext)),
+          ...(node.type.name === 'docListItem' && { list: listFormat(node, pos) }),
+        }
+      : isTable
+        ? {
+            table: {
+              styleId: node.attrs.tblStyleId,
+              look: node.attrs.tblLook,
+              columnWidthsPx: columnWidthsPx(node, TableMap.get(node)),
+              widthPx: node.attrs.widthPx,
+              widthPercent: node.attrs.widthPct,
+              align: node.attrs.tblAlign ?? 'left',
+              fill: node.attrs.tblFill,
+              borders: node.attrs.borders,
+              marginsTwips: node.attrs.cellMar,
+              wrap: node.attrs.tblFloatSource ?? node.attrs.tblFloat ?? 'none',
+              floatXTwips: node.attrs.tblFloatXTwips,
+              floatYTwips: node.attrs.tblFloatYTwips,
+              distanceTwips: node.attrs.tblFloatDistance,
+              autoFit: node.attrs.tblAutoFit,
+              bidi: node.attrs.bidiVisual,
+            },
+          }
+        : undefined
     add({
       target: {
         kind: 'block',
@@ -412,15 +885,41 @@ export function queryDocument(
         revision,
         range: { from: pos, to: pos + node.nodeSize },
         expectedType: node.type.name,
+        ...(paragraph &&
+          selection?.isRange && {
+            textRange: paragraphRange(pos + 1, pos + node.nodeSize - 1),
+          }),
       },
       type: node.type.name,
       blockIndex: index,
       html,
       complete: html.length <= maxChars,
+      ...(format && { format }),
       supportedOperations:
         node.type.name === 'docProtected'
           ? ['deleteBlocks']
-          : ['setFont', 'findReplace', 'deleteBlocks'],
+          : [
+              'setFont',
+              ...(paragraph ? ['clearFormatting'] : []),
+              'findReplace',
+              'deleteBlocks',
+              ...(paragraph ? ['setParagraphFormat'] : []),
+              ...(paragraph && (node.type.name === 'docParagraph' || node.attrs.outlineOnly)
+                ? ['setOutlineLevel']
+                : []),
+              ...(paragraph && sides?.extras?.styles ? ['applyStyle'] : []),
+              ...(node.type.name === 'docParagraph' || node.type.name === 'docListItem'
+                ? ['setList']
+                : []),
+              ...(node.type.name === 'docListItem' ? ['clearList', 'setListLevel'] : []),
+              ...(['docListItem', 'docParagraph'].includes(node.type.name) &&
+              sides?.extras?.formatNumbering
+                ? ['set_list_numbering']
+                : []),
+              ...(isTable
+                ? ['setTableFormat', 'setTableStyle', 'setTableRowFormat', 'setTableCellFormat']
+                : []),
+            ],
       structures: structures
         .slice(query.structureOffset ?? 0, (query.structureOffset ?? 0) + 32)
         .map((item) => ({ ...item, id: `structure:${documentId}:${revision}:${item.id}` })),

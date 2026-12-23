@@ -46,6 +46,13 @@ import type {
 export type PropSource =
   'direct' | 'numbering' | 'paraStyle' | 'charStyle' | 'tableStyle' | 'docDefaults' | 'builtin'
 
+/** The special-indent attributes actually declared on the paragraph. Character values are hundredths. */
+export interface DirectSpecialIndent {
+  twips?: number
+  firstLineChars?: number
+  hangingChars?: number
+}
+
 export type TableCond = 'firstRow' | 'lastRow' | 'firstCol' | 'lastCol'
 
 export interface ResolveCompat {
@@ -612,22 +619,74 @@ function resolveParagraphPropsUncached(
   return para
 }
 
+function paragraphPropertiesFromXml(xml: string): XNode | undefined {
+  const m = /<w:pPr(?:\s[^>]*)?>[\s\S]*?<\/w:pPr>|<w:pPr\s*\/>/.exec(xml)
+  if (!m) return undefined
+  try {
+    const parsed = xmlParser.parse(m[0]) as XNode[]
+    return parsed.find((n) => nameOf(n) === 'w:pPr')
+  } catch {
+    return undefined
+  }
+}
+
 /** resolveParagraphProps for callers holding a raw <w:p> / <w:pPr> XML slice */
 export function resolveParagraphPropsXml(
   xml: string,
   ctx: ResolveCtx,
   opts?: ResolveParaOptions,
 ): EffectivePPr {
-  const m = /<w:pPr(?:\s[^>]*)?>[\s\S]*?<\/w:pPr>|<w:pPr\s*\/>/.exec(xml)
-  if (!m) return resolveParagraphProps(undefined, ctx, opts)
-  let pPr: XNode | undefined
-  try {
-    const parsed = xmlParser.parse(m[0]) as XNode[]
-    pPr = parsed.find((n) => nameOf(n) === 'w:pPr')
-  } catch {
-    pPr = undefined
+  return resolveParagraphProps(paragraphPropertiesFromXml(xml), ctx, opts)
+}
+
+/** Resolve the run properties serialized by the editor, without serializing run content. */
+export function resolveRunPropsXml(
+  xml: string,
+  paragraph: EffectivePPr,
+  ctx: ResolveCtx,
+): EffectiveRPr {
+  const rPr = xml
+    ? (xmlParser.parse(xml) as XNode[]).find((node) => nameOf(node) === 'w:rPr')
+    : undefined
+  return resolveRunProps(rPr, paragraph, ctx)
+}
+
+export function readDirectSpecialIndent(xml: string): DirectSpecialIndent {
+  if (!xml.includes('<w:ind')) return {}
+  const pPr = paragraphPropertiesFromXml(xml)
+  const ind = pPr && findChild(pPr, 'w:ind')
+  const chars = charIndentsOf(ind)
+  return {
+    twips: ind && indentTwipsOf(ind).firstLine,
+    firstLineChars: chars?.firstLine,
+    hangingChars: chars?.hanging,
   }
-  return resolveParagraphProps(pPr, ctx, opts)
+}
+
+/** Resolve current editor properties through the same cascade as a loaded paragraph. */
+export function resolveSpecialIndent(
+  direct: DirectSpecialIndent,
+  ctx: ResolveCtx,
+  styleId: string | undefined,
+  list: { numId: string; ilvl: number } | undefined,
+  units: CharUnits,
+): Pick<EffectivePPr, 'indent' | 'source'> {
+  const pPr: XNode[] = []
+  if (styleId) pPr.push({ 'w:pStyle': [], ':@': { 'w:val': styleId } })
+  if (list)
+    pPr.push({
+      'w:numPr': [
+        { 'w:numId': [], ':@': { 'w:val': list.numId } },
+        { 'w:ilvl': [], ':@': { 'w:val': String(list.ilvl) } },
+      ],
+    })
+  const attrs: Record<string, string> = {}
+  if (direct.twips !== undefined)
+    attrs[direct.twips < 0 ? 'w:hanging' : 'w:firstLine'] = String(Math.abs(direct.twips))
+  if (direct.firstLineChars !== undefined) attrs['w:firstLineChars'] = String(direct.firstLineChars)
+  if (direct.hangingChars !== undefined) attrs['w:hangingChars'] = String(direct.hangingChars)
+  if (Object.keys(attrs).length) pPr.push({ 'w:ind': [], ':@': attrs })
+  return resolveParagraphProps({ 'w:pPr': pPr }, ctx, { charUnits: units })
 }
 
 // ---------------------------------------------------------------- runs

@@ -29,7 +29,7 @@ export function firstStrongDir(text: string): 'ltr' | 'rtl' | null {
 
 /** render-only RTL for a paragraph without w:bidi: first strong character, else any w:rtl run */
 export function inferredBidi(format: ParaFormat | undefined, runs: Run[] | undefined): boolean {
-  if (format?.bidi || !runs?.length) return false
+  if (format?.bidi !== undefined || !runs?.length) return false
   const strong = firstStrongDir(runs.map((r) => r.text).join(''))
   if (strong) return strong === 'rtl'
   return runs.some((r) => r.rtl)
@@ -84,12 +84,15 @@ export function alignAttrFor(
  * swaps: align stores the visual value, so the swap preserves the logical
  * (start/end) alignment, matching Word's behavior when toggling direction.
  */
-function dirFlipAttrs(attrs: Record<string, unknown>, bidi: boolean): Record<string, unknown> {
+export function dirFlipAttrs(
+  attrs: Record<string, unknown>,
+  bidi: boolean,
+): Record<string, unknown> {
   let align = attrs.align as string | null
   if (align === 'left') align = 'right'
   else if (align === 'right') align = 'left'
   // an explicit direction choice supersedes the render-only inference
-  return { ...attrs, bidi, align, bidiInherited: false, bidiInferred: false }
+  return { ...attrs, bidi, bidiOwn: bidi, align, bidiInherited: false, bidiInferred: false }
 }
 
 /**

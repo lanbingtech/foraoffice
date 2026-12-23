@@ -2,22 +2,24 @@ import {
   OP_CONTRACTS,
   FONT_KEYS,
   PARA_KEYS,
+  PARAGRAPH_FLAGS,
   IMAGE_KEYS,
   IMAGE_POSITION_BASES,
   IMAGE_WRAP_MODES,
+  type SpecialIndentSpec,
 } from '../../shared/op-contracts'
 import { checkPlaceholders, placeholderSource, REDACT_MARK } from './redact'
 import type { Editor } from '@tiptap/core'
 import type { Node as PmDocNode, Schema } from '@tiptap/pm/model'
 import type { Transaction } from '@tiptap/pm/state'
 import { TableMap } from '@tiptap/pm/tables'
-import type { TabStop } from '@genoffice/docx-engine'
+import type { ChartDisplay, ImageWrap, TabStop, TextboxDisplay } from '@genoffice/docx-engine'
 import { insertToc } from '../editor/toc-fields'
 import { isEastAsianFontName } from '../font-list'
 import { t } from '../i18n/locale'
 import { blockRangePositions, hasDeletionRevision, isTrackedDeleted, liveText } from './doc-utils'
 import { tabSpecsToStops, validateTabs, type TabSpec } from './tab-stops'
-import { styleOpDefs, type AiStyleAccess } from './style-ops'
+import { findStyle, styleOpDefs, type AiStyleAccess } from './style-ops'
 import { fieldOpDefs } from './field-ops'
 import { tableOpDefs } from './table-ops'
 import { compileFind, findInDoc } from '../editor/find'
@@ -25,6 +27,28 @@ import type { DocsEngineTarget } from '../../shared/document-query'
 import { describeStructureDeletion, inventoryStructures } from './structure-inventory'
 import type { DocsStructurePlan } from '../../shared/structure-plan'
 import { EMU_PER_PX } from '../editor/anchor-geometry'
+import { setTextStyleWithScale } from '../components/FontDialog'
+import { wordKerns } from '../line-metrics'
+import {
+  liveParagraphProperties,
+  paragraphContextAt,
+  PARAGRAPH_TYPES,
+} from '../editor/document-format'
+import type { AiPageSetupAccess } from './page-setup'
+import {
+  boxWithZ,
+  shapeWrapOf,
+  SHAPE_INLINE_WRAP,
+  withWrapFields,
+} from '../editor/floating-z-order'
+import { dirFlipAttrs, effectiveBidi, inferredBidi } from '../editor/direction'
+import { inlineToRuns } from '../editor/convert'
+import { DIRECT_PARA_ATTRS } from '../editor/style-formatting'
+import { DRAWING_GROUP_TRANSLATIONS, drawingGroupTranslations } from '../editor/drawing-group'
+import {
+  paragraphFormatContext,
+  paragraphSpecialIndentPatch,
+} from '../editor/special-indent-format'
 import {
   canEditBodyPicture,
   inlineParagraphOf,
@@ -88,6 +112,7 @@ export interface ParagraphFields {
   indentRight?: number | null
   /** twips; positive = first-line indent, negative = hanging indent */
   indentFirstLine?: number | null
+  specialIndent?: SpecialIndentSpec
   spaceBefore?: number | null
   spaceAfter?: number | null
   pageBreakBefore?: boolean
@@ -125,6 +150,7 @@ export interface OpContext {
   dryRun?: boolean
   /** style catalog for applyStyle (ids, heading levels, pending define_style entries) */
   styles?: AiStyleAccess
+  pageSetup?: AiPageSetupAccess
 }
 
 /** the changed-block highlight belongs to AI edits only */
@@ -313,8 +339,31 @@ const isFontSizeOrNull = (v: unknown) =>
 const isStringOrNull = (v: unknown) => v === null || typeof v === 'string'
 
 function validateFontFields(op: Op, where: string): string | null {
-  for (const k of ['bold', 'italic', 'underline', 'strike'] as const) {
-    if (op[k] !== undefined && typeof op[k] !== 'boolean') return `${where}: ${k} must be a boolean`
+  for (const k of ['bold', 'italic', 'underline', 'strike', 'doubleStrike', 'hidden'] as const) {
+    if (op[k] != null && typeof op[k] !== 'boolean')
+      return `${where}: ${k} must be a boolean or null`
+  }
+  for (const k of ['fontLatin', 'fontEastAsia'] as const) {
+    if (op[k] !== undefined && !isStringOrNull(op[k]))
+      return `${where}: ${k} must be a string or null`
+  }
+  if (op.caps != null && !['none', 'all', 'small'].includes(String(op.caps))) {
+    return `${where}: caps must be none, all, small or null`
+  }
+  for (const k of [
+    'scalePercent',
+    'spacingTwips',
+    'positionHalfPoints',
+    'kerningHalfPoints',
+  ] as const) {
+    if (op[k] != null && !Number.isSafeInteger(op[k]))
+      return `${where}: ${k} must be an integer or null`
+  }
+  if (op.scalePercent != null && (Number(op.scalePercent) < 1 || Number(op.scalePercent) > 600)) {
+    return `${where}: scalePercent must be 1–600`
+  }
+  if (op.kerningHalfPoints != null && Number(op.kerningHalfPoints) < 0) {
+    return `${where}: kerningHalfPoints must be nonnegative`
   }
   if (op.color !== undefined) {
     const error = checkHex(op.color, where, 'color')
@@ -328,6 +377,9 @@ function validateFontFields(op: Op, where: string): string | null {
   }
   if (op.fontFamily !== undefined && !isStringOrNull(op.fontFamily)) {
     return `${where}: fontFamily must be a string or null`
+  }
+  if (op.characterStyleId !== undefined && !isStringOrNull(op.characterStyleId)) {
+    return `${where}: characterStyleId must be a string or null`
   }
   if (
     op.baseline !== undefined &&
@@ -367,8 +419,49 @@ function validateParagraphFields(op: Op, where: string): string | null {
     if (op[k] !== undefined && !isNumberOrNull(op[k]))
       return `${where}: ${k} must be a number or null`
   }
-  if (op.pageBreakBefore !== undefined && typeof op.pageBreakBefore !== 'boolean') {
-    return `${where}: pageBreakBefore must be a boolean`
+  if (op.specialIndent !== undefined) {
+    if (op.indentFirstLine !== undefined)
+      return `${where}: specify specialIndent or indentFirstLine, not both`
+    const spec = op.specialIndent as Partial<{ kind: string; unit: string; value: number }> | null
+    if (!spec || typeof spec !== 'object') return `${where}: specialIndent must be an object`
+    if (spec.kind === 'inherit' || spec.kind === 'none') {
+      if (Object.keys(spec).length !== 1) return `${where}: ${spec.kind} takes no unit or value`
+    } else {
+      const value = spec.value
+      if (
+        Object.keys(spec).length !== 3 ||
+        (spec.kind !== 'firstLine' && spec.kind !== 'hanging') ||
+        typeof value !== 'number' ||
+        !(value > 0) ||
+        (spec.unit === 'twips'
+          ? !Number.isSafeInteger(value)
+          : spec.unit !== 'characters' ||
+            spec.kind !== 'firstLine' ||
+            value > Number.MAX_SAFE_INTEGER / 100 ||
+            Number(value.toFixed(2)) !== value)
+      )
+        return `${where}: use a positive whole twip length or a first-line character count with up to two decimal places`
+    }
+  }
+  for (const k of PARAGRAPH_FLAGS) {
+    if (op[k] != null && typeof op[k] !== 'boolean')
+      return `${where}: ${k} must be a boolean or null`
+  }
+  if (op.lineHeight !== undefined) {
+    if (op.lineSpacing !== undefined) return `${where}: specify lineHeight or lineSpacing`
+    if (op.lineHeight !== null) {
+      const spec = op.lineHeight as { rule?: string; multiple?: number; twips?: number }
+      if (
+        typeof spec !== 'object' ||
+        Object.keys(spec).length !== 2 ||
+        (spec.rule === 'auto'
+          ? !Number.isFinite(spec.multiple) || Number(spec.multiple) <= 0
+          : !['exact', 'atLeast'].includes(spec.rule ?? '') ||
+            !Number.isSafeInteger(spec.twips) ||
+            Number(spec.twips) < 20)
+      )
+        return `${where}: lineHeight requires { rule: "auto", multiple } or { rule: "exact"|"atLeast", twips }`
+    }
   }
   if (op.shadingFill !== undefined) {
     const error = checkHex(op.shadingFill, where, 'shadingFill')
@@ -383,6 +476,10 @@ function validateParagraphFields(op: Op, where: string): string | null {
     const error = validateTabs(op.tabs, where)
     if (error) return error
   }
+  if (op.direction != null && op.direction !== 'ltr' && op.direction !== 'rtl')
+    return `${where}: direction must be ltr, rtl or null`
+  if (op.dropCap != null && op.dropCap !== 'drop' && op.dropCap !== 'margin')
+    return `${where}: dropCap must be drop, margin or null`
   if (present(op, PARA_KEYS).length === 0) {
     return `${where}: give at least one paragraph field (${PARA_KEYS.join(', ')})`
   }
@@ -503,8 +600,6 @@ function scopedRange(target: Target, sel: SelRange): SelRange | null {
   return target.scope === 'selection' ? sel : null
 }
 
-const PARAGRAPH_TYPES = new Set(['docParagraph', 'docHeading', 'docListItem'])
-
 interface ParagraphHit {
   node: PmDocNode
   pos: number
@@ -517,10 +612,11 @@ interface ParagraphHit {
  * "align" inside a table cell must reach that cell's paragraph only.
  */
 function paragraphsIn(b: TopBlock, scoped: SelRange | null): ParagraphHit[] {
-  if (b.node.type.name === 'docProtected') return []
+  if (b.node.type.name === 'docProtected' || hasDeletionRevision(b.node)) return []
   if (b.node.isTextblock) return [{ node: b.node, pos: b.pos }]
   const hits: ParagraphHit[] = []
   b.node.descendants((node, offset) => {
+    if (hasDeletionRevision(node) || node.type.name === 'docProtected') return false
     if (!PARAGRAPH_TYPES.has(node.type.name)) return true
     const pos = b.pos + 1 + offset
     const end = pos + node.nodeSize
@@ -585,6 +681,7 @@ function applyParagraphPatch(
   op: Op,
   patch: Record<string, unknown>,
   imageAlign?: unknown,
+  paragraphPatch?: (paragraph: PmDocNode, pos: number) => Record<string, unknown>,
 ): OpResult {
   const { tr, ctx, sel } = env
   const target = targetOf(op)
@@ -608,10 +705,11 @@ function applyParagraphPatch(
       continue
     }
     for (const p of paragraphsIn(b, scoped)) {
-      const attrs = { ...p.node.attrs, ...patch }
+      const fields = paragraphPatch ? { ...patch, ...paragraphPatch(p.node, p.pos) } : patch
+      const attrs = { ...p.node.attrs, ...fields }
       if (Array.isArray(patch.tabStops))
         attrs.tabStops = mergeTabStopsAttr(p.node.attrs.tabStops, patch.tabStops as TabStop[])
-      const dirty = Object.keys(patch).some((k) => attrs[k] !== p.node.attrs[k])
+      const dirty = Object.keys(fields).some((k) => attrs[k] !== p.node.attrs[k])
       if (!dirty) continue
       tr.setNodeMarkup(p.pos, undefined, changedAttrs(ctx, attrs))
       changed++
@@ -621,7 +719,7 @@ function applyParagraphPatch(
 }
 
 /** patch applied onto each text node's existing docTextStyle attrs (fonts route to their rFonts slot) */
-function buildTextMarkPatch(op: Op): Record<string, unknown> {
+function buildTextMarkPatch(op: Op, env: RunEnv): Record<string, unknown> {
   const patch: Record<string, unknown> = {}
   if (op.fontFamily !== undefined) {
     // route to the matching rFonts slot; clearing clears both
@@ -640,6 +738,38 @@ function buildTextMarkPatch(op: Op): Record<string, unknown> {
     const v = op.baseline
     patch.vertAlign = v === 'superscript' || v === 'subscript' ? v : null
   }
+  if (op.fontLatin !== undefined) patch.fontAscii = op.fontLatin || null
+  if (op.fontEastAsia !== undefined) {
+    Object.assign(patch, {
+      font: op.fontEastAsia || null,
+      eastAsiaFont: op.fontEastAsia || null,
+      eaSlotEmpty: op.fontEastAsia ? false : null,
+    })
+  }
+  if (op.hidden !== undefined) Object.assign(patch, { vanish: op.hidden, vanishOwn: op.hidden })
+  if (op.scalePercent !== undefined)
+    Object.assign(patch, {
+      charScalePct: op.scalePercent === 100 ? null : op.scalePercent,
+      charScaleX: null,
+      charScaleEm: null,
+    })
+  if (op.doubleStrike !== undefined) patch.dstrike = op.doubleStrike
+  if (op.caps !== undefined) patch.caps = op.caps
+  if (op.spacingTwips !== undefined) patch.charSpacingTwips = op.spacingTwips
+  if (op.positionHalfPoints !== undefined) patch.positionHalfPoints = op.positionHalfPoints
+  if (op.kerningHalfPoints !== undefined) patch.kernHalfPoints = op.kerningHalfPoints
+  if (op.characterStyleId === null) patch.styleId = null
+  else if (typeof op.characterStyleId === 'string') {
+    const style = findStyle(env.ctx.styles?.list() ?? [], op.characterStyleId)
+    const id =
+      style?.type === 'character'
+        ? style.styleId
+        : env.editor.storage.listNumbering?.styles?.get(op.characterStyleId)?.type === 'character'
+          ? op.characterStyleId
+          : undefined
+    if (!id) throw new Error(`Unknown character style "${op.characterStyleId}"`)
+    patch.styleId = id
+  }
   return patch
 }
 
@@ -655,37 +785,48 @@ function applyFontRange(
   contentFrom: number,
 ): void {
   const { tr, schema } = env
-  for (const k of boolKeys) {
-    const markType = schema.marks[BOOL_MARK_TYPES[k]]
-    if (op[k]) tr.addMark(from, to, markType.create())
-    else tr.removeMark(from, to, markType)
-  }
-  if (op.link !== undefined) {
-    const url = (op.link as { url?: string } | null)?.url
-    if (url) tr.addMark(from, to, schema.marks.link.create({ href: url, rId: null }))
-    else tr.removeMark(from, to, schema.marks.link)
-  }
-  if (Object.keys(markPatch).length === 0) return
   // merge per text node: only the given attrs change, the rest survive
   node.descendants((child, offset) => {
-    if (!child.isText) return
+    if (
+      !child.isText ||
+      child.marks.some(({ type }) => type.name === 'del' || type.name === REDACT_MARK)
+    )
+      return
     const childFrom = Math.max(contentFrom + offset, from)
     const childTo = Math.min(contentFrom + offset + child.nodeSize, to)
     if (childFrom >= childTo) return
-    const existing = child.marks.find((m) => m.type.name === 'docTextStyle')?.attrs ?? {}
-    // spread keeps every non-listed attr (fontAscii/styleId/rawRPr…) alive
-    const merged: Record<string, unknown> = { ...existing, ...markPatch }
-    const empty = Object.values(merged).every((v) => v === null)
-    if (empty) tr.removeMark(childFrom, childTo, schema.marks.docTextStyle)
-    else tr.addMark(childFrom, childTo, schema.marks.docTextStyle.create(merged))
+    for (const k of boolKeys) {
+      const markType = schema.marks[BOOL_MARK_TYPES[k]]
+      if (op[k]) tr.addMark(childFrom, childTo, markType.create())
+      else tr.removeMark(childFrom, childTo, markType)
+    }
+    if (op.link !== undefined) {
+      const url = (op.link as { url?: string } | null)?.url
+      if (url) tr.addMark(childFrom, childTo, schema.marks.link.create({ href: url, rId: null }))
+      else tr.removeMark(childFrom, childTo, schema.marks.link)
+    }
+    if (!Object.keys(markPatch).length) return
+    const patch = { ...markPatch }
+    const prior = child.marks.find((m) => m.type.name === 'docTextStyle')?.attrs
+    if ('kernHalfPoints' in patch) {
+      patch.kern =
+        wordKerns(
+          typeof patch.kernHalfPoints === 'number' ? patch.kernHalfPoints : undefined,
+          Number(patch.sizeHalfPoints ?? prior?.sizeHalfPoints) || 20,
+        ) ?? null
+    }
+    if (Object.values({ ...prior, ...patch }).every((value) => value === null))
+      tr.removeMark(childFrom, childTo, schema.marks.docTextStyle)
+    else setTextStyleWithScale(tr, [{ from: childFrom, to: childTo }], patch)
   })
 }
 
 function runSetFont(op: Op, env: RunEnv): OpResult {
   const { tr, ctx, sel } = env
   const matched = matchTarget(tr.doc, targetOf(op), sel)
+  const scoped = scopedRange(targetOf(op), sel)
   const boolKeys = present(op, Object.keys(BOOL_MARK_TYPES))
-  const markPatch = buildTextMarkPatch(op)
+  const markPatch = buildTextMarkPatch(op, env)
   let changed = 0
   let skippedProtected = 0
   for (const b of matched) {
@@ -694,10 +835,13 @@ function runSetFont(op: Op, env: RunEnv): OpResult {
       continue
     }
     const before = b.node
-    const contentFrom = b.pos + 1
-    const from = b.clip?.from ?? contentFrom
-    const to = b.clip?.to ?? contentFrom + b.node.content.size
-    if (from < to) applyFontRange(env, op, boolKeys, markPatch, from, to, b.node, contentFrom)
+    for (const p of paragraphsIn(b, scoped)) {
+      const contentFrom = p.pos + 1
+      const clip = scoped && scoped.from < scoped.to ? scoped : null
+      const from = Math.max(contentFrom, clip?.from ?? contentFrom)
+      const to = Math.min(contentFrom + p.node.content.size, clip?.to ?? Infinity)
+      if (from < to) applyFontRange(env, op, boolKeys, markPatch, from, to, p.node, contentFrom)
+    }
     const after = tr.doc.nodeAt(b.pos)
     if (after && !after.eq(before)) {
       changed++
@@ -711,16 +855,59 @@ function runSetParagraphFormat(op: Op, env: RunEnv): OpResult {
   const patch: Record<string, unknown> = {}
   for (const k of present(op, PARA_KEYS)) {
     if (k === 'shadingFill') patch.shadingFill = normalizeHex(op.shadingFill, op.op, 'shadingFill')
-    else if (k === 'pageBreakBefore') patch.pageBreakBefore = op.pageBreakBefore === true
     else if (k === 'tabs') patch.tabStops = tabSpecsToStops(op.tabs as TabSpec[] | null)
-    else patch[k] = op[k] ?? null
+    else if (k === 'dropCap')
+      patch.dropCap = op.dropCap === null ? null : JSON.stringify({ type: op.dropCap, lines: 3 })
+    else if (!['indentFirstLine', 'specialIndent', 'lineHeight', 'direction'].includes(k))
+      patch[k] = op[k] ?? null
   }
-  return applyParagraphPatch(env, op, patch)
+  if (op.pageBreakBefore !== undefined)
+    patch.pageBreakBeforeOwn = op.pageBreakBefore === true ? true : null
+  if (op.lineHeight !== undefined) {
+    const line = op.lineHeight as
+      { rule: 'auto'; multiple: number } | { rule: 'exact' | 'atLeast'; twips: number } | null
+    patch.lineSpacing = line?.rule === 'auto' ? line.multiple : null
+    patch.lineRule = line && line.rule !== 'auto' ? line.rule : null
+    patch.lineRawTwips = line && line.rule !== 'auto' ? line.twips : null
+  } else if (op.lineSpacing !== undefined) {
+    patch.lineRule = null
+    patch.lineRawTwips = null
+  }
+  const indent = (op.specialIndent ?? op.indentFirstLine) as
+    SpecialIndentSpec | number | null | undefined
+  if (indent === undefined && op.direction === undefined) return applyParagraphPatch(env, op, patch)
+  const context = paragraphFormatContext(env.editor)
+  return applyParagraphPatch(env, op, patch, undefined, (paragraph, pos) => {
+    const local = paragraphContextAt(env.tr.doc, pos, context)
+    const format = indent === undefined ? {} : paragraphSpecialIndentPatch(paragraph, local, indent)
+    if (op.direction === undefined) return format
+    const source = { ...paragraph.attrs, ...patch, ...format }
+    if (op.direction === null) {
+      const clean = paragraph.type.create(
+        { ...source, bidi: false, bidiOwn: null, bidiInherited: false },
+        paragraph.content,
+        paragraph.marks,
+      )
+      const bidiInherited = liveParagraphProperties(clean, local).bidi
+      const bidiInferred =
+        bidiInherited || inferredBidi(undefined, inlineToRuns(paragraph.content.toJSON()))
+      const align =
+        op.align === undefined && effectiveBidi(source) !== bidiInferred
+          ? dirFlipAttrs(source, bidiInferred).align
+          : source.align
+      return { ...format, align, bidi: false, bidiOwn: null, bidiInherited, bidiInferred }
+    }
+    const bidi = op.direction === 'rtl'
+    return effectiveBidi(source) === bidi || op.align !== undefined
+      ? { ...format, bidi, bidiOwn: bidi, bidiInherited: false, bidiInferred: false }
+      : dirFlipAttrs(source, bidi)
+  })
 }
 
 /** UI: raw paragraph attrs (any schema attr, e.g. lineRule / tabStops / dropCap); align also lands on images */
 function runSetParagraphAttrs(op: Op, env: RunEnv): OpResult {
   const attrs = { ...(op.attrs as Record<string, unknown>) }
+  if ('indentFirstLine' in attrs || 'indentFirstLineChars' in attrs) attrs.specialIndentMode = null
   return applyParagraphPatch(env, op, attrs, 'align' in attrs ? attrs.align : undefined)
 }
 
@@ -844,6 +1031,7 @@ function runSetOutlineLevel(op: Op, env: RunEnv): OpResult {
       const isHeading = name === 'docHeading'
       // a styled heading's level belongs to its style; list items have no level slot
       if (isHeading ? !p.node.attrs.outlineOnly : name !== 'docParagraph') continue
+      if (tr.doc.resolve(p.pos).depth !== 0) continue
       if (level === 0) {
         if (!isHeading) continue
         const { level: _l, outlineOnly: _o, ...rest } = p.node.attrs
@@ -1094,7 +1282,7 @@ function runSetMatchedFont(op: Op, env: RunEnv): OpResult {
   const blocks = op.target ? matchTarget(tr.doc, targetOf(op), sel) : topLevelBlocks(tr.doc)
   const scoped = op.target ? scopedRange(targetOf(op), sel) : null
   const boolKeys = present(op, Object.keys(BOOL_MARK_TYPES))
-  const markPatch = buildTextMarkPatch(op)
+  const markPatch = buildTextMarkPatch(op, env)
   const touched = new Set<number>()
   let styledCount = 0
   let skippedProtected = 0
@@ -1337,6 +1525,27 @@ function runSetImageProperties(op: Op, env: RunEnv): OpResult {
     const height = inline ? 'heightPx' : 'imageHeightPx'
     const attrs: Record<string, unknown> = {}
     let paragraphChanged = false
+    if (op.zOrder !== undefined) {
+      if (!inline) {
+        attrs.imageZOrder = op.zOrder
+        if (node.attrs.imageWrap !== 'front' && node.attrs.imageWrap !== 'behind')
+          attrs.imageWrap = 'front'
+      }
+    }
+    if (
+      op.rotationDegrees !== undefined ||
+      op.flipHorizontal !== undefined ||
+      op.flipVertical !== undefined
+    ) {
+      const angle = Number(op.rotationDegrees)
+      if (op.rotationDegrees !== undefined)
+        attrs[inline ? 'rotDeg' : 'imageRotDeg'] = ((angle % 360) + 360) % 360 || null
+      if (op.flipHorizontal !== undefined)
+        attrs[inline ? 'flipH' : 'imageFlipH'] = op.flipHorizontal
+      if (op.flipVertical !== undefined) attrs[inline ? 'flipV' : 'imageFlipV'] = op.flipVertical
+      if (inline && Object.keys(attrs).some((key) => attrs[key] !== node.attrs[key]))
+        attrs.pictureTransformEdited = true
+    }
     if (op.align !== undefined) {
       if (inline) {
         const $image = tr.doc.resolve(pos)
@@ -1360,7 +1569,23 @@ function runSetImageProperties(op: Op, env: RunEnv): OpResult {
       attrs[height] = pixel(wantH)
       attrs[width] = pixel((wantH * curW) / curH)
     }
-    if (applyPictureAttrs(tr, pos, node, attrs) || paragraphChanged) changed++
+    const pictureChanged = applyPictureAttrs(tr, pos, node, attrs)
+    if (inline && op.zOrder !== undefined) {
+      const $image = tr.doc.resolve(pos)
+      const float = $image.depth === 1 && standaloneFloatOf($image.parent)
+      if (!float) throw new Error('Stacking requires a picture in its own paragraph.')
+      replacePictureRepresentation(
+        tr,
+        $image.before(),
+        $image.after(),
+        float.type.create({
+          ...float.attrs,
+          imageWrap: float.attrs.imageWrap === 'behind' ? 'behind' : 'front',
+          imageZOrder: op.zOrder,
+        }),
+      )
+      changed++
+    } else if (pictureChanged || paragraphChanged) changed++
   }
   return { op: 'setImageProperties', matched: matched.length, changed, skippedProtected: 0 }
 }
@@ -1394,6 +1619,30 @@ function runPictureLayout(op: Op, { tr }: RunEnv): OpResult {
       ? runPictureWrapPatch(node.attrs.wrap, op.wrap as string | null)
       : standalonePictureWrapPatch(op.wrap as string | null)
     detail = String(op.wrap ?? 'inline')
+  } else if (op.horizontalAlignment !== undefined) {
+    const $image = tr.doc.resolve(pos)
+    const shape = inline && $image.depth === 1 ? standaloneFloatOf($image.parent) : undefined
+    if (inline && !shape)
+      throw new Error('A margin preset requires a picture in its own paragraph.')
+    attrs = {
+      imageWrap: 'topBottom',
+      imageOffsetXEmu: null,
+      imageOffsetYEmu: null,
+      imageRelH: 'margin',
+      imageRelV: 'margin',
+      imagePosH: op.horizontalAlignment,
+      imagePosV: op.verticalAlignment,
+    }
+    detail = `${String(op.horizontalAlignment)}, ${String(op.verticalAlignment)} relative to margins`
+    if (shape) {
+      replacePictureRepresentation(
+        tr,
+        $image.before(),
+        $image.after(),
+        shape.type.create({ ...shape.attrs, ...attrs }),
+      )
+      return { op: op.op, matched: 1, changed: 1, skippedProtected: 0, detail }
+    }
   } else {
     if (!(inline ? node.attrs.wrap : node.attrs.imageWrap))
       throw new Error('Positioning requires a floating image. Set its wrap first if allowed.')
@@ -1486,6 +1735,76 @@ register({
 })
 
 register({
+  ...OP_CONTRACTS.clearFormatting,
+  validate(op, where) {
+    return (
+      validateShape(op, this, where) ??
+      (['character', 'paragraph', 'all'].includes(String(op.mode))
+        ? null
+        : `${where}: invalid formatting reset mode`)
+    )
+  },
+  apply(op, env) {
+    const { tr, schema, sel, ctx } = env
+    const target = targetOf(op)
+    const matched = matchTarget(tr.doc, target, sel)
+    const range = scopedRange(target, sel)
+    const context = paragraphFormatContext(env.editor)
+    let count = 0
+    for (const block of matched) {
+      for (const { node, pos } of paragraphsIn(block, range)) {
+        const before = tr.steps.length
+        if (op.mode !== 'paragraph') {
+          node.forEach((child, offset) => {
+            if (
+              !child.isText ||
+              child.marks.some(({ type }) => type.name === REDACT_MARK || type.name === 'del')
+            )
+              return
+            const start = pos + 1 + offset
+            const from = Math.max(start, range && range.from < range.to ? range.from : start)
+            const to = Math.min(
+              start + child.nodeSize,
+              range && range.from < range.to ? range.to : Infinity,
+            )
+            if (from >= to) return
+            for (const name of [...Object.values(BOOL_MARK_TYPES), 'docTextStyle']) {
+              const mark = schema.marks[name]
+              if (mark && mark.isInSet(child.marks)) tr.removeMark(from, to, mark)
+            }
+          })
+        }
+        if (op.mode !== 'character') {
+          const resetStyle = op.mode === 'all'
+          const styleId = resetStyle
+            ? (context.defaultParaStyle?.styleId ?? null)
+            : node.attrs.styleId
+          const base = resetStyle
+            ? node.type.create({ ...node.attrs, styleId }, node.content, node.marks)
+            : node
+          const patch = {
+            ...DIRECT_PARA_ATTRS,
+            ...paragraphSpecialIndentPatch(base, paragraphContextAt(tr.doc, pos, context), {
+              kind: 'inherit',
+            }),
+            ...(resetStyle && { styleId }),
+          }
+          const type =
+            resetStyle && node.type.name === 'docHeading' ? schema.nodes.docParagraph : node.type
+          if (
+            type !== node.type ||
+            Object.entries(patch).some(([key, v]) => key in node.attrs && v !== node.attrs[key])
+          )
+            tr.setNodeMarkup(pos, type, changedAttrs(ctx, { ...node.attrs, ...patch }))
+        }
+        if (tr.steps.length !== before) count++
+      }
+    }
+    return { op: op.op, matched: matched.length, changed: count, skippedProtected: 0 }
+  },
+})
+
+register({
   ...OP_CONTRACTS.setHeadingLevel,
   validate(op, where) {
     const shape = validateShape(op, this, where)
@@ -1556,6 +1875,33 @@ register({
 })
 
 register({
+  ...OP_CONTRACTS.setListLevel,
+  validate(op, where) {
+    return (
+      validateShape(op, this, where) ??
+      (Number.isInteger(op.level) && Number(op.level) >= 0 && Number(op.level) <= 8
+        ? null
+        : `${where}: level must be 0–8`)
+    )
+  },
+  apply(op, env) {
+    const { tr, sel, ctx } = env
+    const target = targetOf(op)
+    const matched = matchTarget(tr.doc, target, sel)
+    const paragraphs = matched.flatMap((block) => paragraphsIn(block, scopedRange(target, sel)))
+    const lists = paragraphs.filter(({ node }) => node.type.name === 'docListItem')
+    if (!lists.length) throw new Error('setListLevel requires a list item target.')
+    let changed = 0
+    for (const { node, pos } of lists) {
+      if (node.attrs.ilvl === op.level) continue
+      tr.setNodeMarkup(pos, undefined, changedAttrs(ctx, { ...node.attrs, ilvl: op.level }))
+      changed++
+    }
+    return { op: op.op, matched: lists.length, changed, skippedProtected: 0 }
+  },
+})
+
+register({
   ...OP_CONTRACTS.clearList,
   validate(op, where) {
     return validateShape(op, this, where)
@@ -1577,6 +1923,12 @@ register({
         return `${where}: ${k} must be a positive number (or null)`
       }
     }
+    if (op.rotationDegrees != null && !Number.isSafeInteger(op.rotationDegrees))
+      return `${where}: rotationDegrees must be a whole angle or null`
+    if (op.zOrder !== undefined && !Number.isSafeInteger(op.zOrder))
+      return `${where}: zOrder must be an integer`
+    for (const k of ['flipHorizontal', 'flipVertical'])
+      if (op[k] !== undefined && typeof op[k] !== 'boolean') return `${where}: ${k} must be boolean`
     if (
       op.align !== undefined &&
       op.align !== null &&
@@ -1607,10 +1959,146 @@ register({
 })
 
 register({
+  ...OP_CONTRACTS.setShapeFormat,
+  validate(op, where) {
+    const error = validateShape(op, this, where)
+    if (error) return error
+    if (op.target?.engine?.kind !== 'shape' || !Number.isSafeInteger(op.target.engine.objectIndex))
+      return `${where}: use an exact shape target from query_document`
+    for (const key of ['widthPx', 'heightPx', 'outlineWidthPx'])
+      if (op[key] !== undefined && !isPositiveOrNull(op[key]))
+        return `${where}: ${key} must be positive or null`
+    for (const key of ['fill', 'outlineColor']) {
+      if (op[key] === undefined) continue
+      const error = checkHex(op[key], where, key)
+      if (error) return error
+    }
+    for (const key of ['rotationDegrees', 'zOrder'])
+      if (op[key] != null && !Number.isSafeInteger(op[key]))
+        return `${where}: ${key} must be an integer`
+    for (const key of ['xPx', 'yPx'])
+      if (op[key] !== undefined && !Number.isFinite(op[key]))
+        return `${where}: ${key} must be a finite number`
+    if (op.wrap != null && !IMAGE_WRAP_MODES.includes(op.wrap as never))
+      return `${where}: invalid wrap`
+    return this.keys.some((key) => op[key] !== undefined)
+      ? null
+      : `${where}: provide object formatting`
+  },
+  apply(op, { tr }) {
+    const pos = targetOf(op).range!.from
+    const node = tr.doc.nodeAt(pos)!
+    const idx = targetOf(op).engine!.objectIndex!
+    const chart = node.attrs.chartDisplay as ChartDisplay | null
+    if (idx === 0 && chart && (chart.layoutEditable || node.attrs.genChart)) {
+      const allowed = ['widthPx', 'heightPx', 'xPx', 'yPx']
+      if (this.keys.some((key) => !allowed.includes(key) && op[key] !== undefined))
+        throw new Error('Only size and position are editable for this chart.')
+      const moved = op.xPx !== undefined || op.yPx !== undefined
+      const widthPx =
+        op.widthPx == null ? chart.widthPx : Math.max(1, Math.round(Number(op.widthPx)))
+      const heightPx =
+        op.heightPx == null ? chart.heightPx : Math.max(1, Math.round(Number(op.heightPx)))
+      const x = Math.round(
+        Number(op.xPx ?? Number(node.attrs.imageOffsetXEmu ?? 0) / EMU_PER_PX) * EMU_PER_PX,
+      )
+      const y = Math.round(
+        Number(op.yPx ?? Number(node.attrs.imageOffsetYEmu ?? 0) / EMU_PER_PX) * EMU_PER_PX,
+      )
+      const changed =
+        widthPx !== chart.widthPx ||
+        heightPx !== chart.heightPx ||
+        (moved &&
+          (node.attrs.imageWrap !== 'topBottom' ||
+            x !== node.attrs.imageOffsetXEmu ||
+            y !== node.attrs.imageOffsetYEmu))
+      if (changed)
+        tr.setNodeMarkup(pos, undefined, {
+          ...node.attrs,
+          chartDisplay: { ...chart, widthPx, heightPx },
+          ...(moved && { imageWrap: 'topBottom', imageOffsetXEmu: x, imageOffsetYEmu: y }),
+        })
+      return { op: op.op, matched: 1, changed: Number(changed), skippedProtected: 0 }
+    }
+    const boxes = node.attrs.textboxes as TextboxDisplay[] | null
+    const original = boxes?.[idx]
+    if (node.type.name !== 'docProtected' || !boxes || !original)
+      throw new Error('The addressed object is unavailable.')
+    const attrs: Record<string, unknown> = {}
+    let box = { ...original }
+    if (
+      original.picture &&
+      ['fill', 'outlineColor', 'outlineWidthPx'].some((key) => op[key] !== undefined)
+    )
+      throw new Error('Shape paint controls require a shape target.')
+    if (op.widthPx != null) box.widthPx = Math.max(1, Math.round(Number(op.widthPx)))
+    if (op.heightPx != null) box.heightPx = Math.max(1, Math.round(Number(op.heightPx)))
+    if (op.fill !== undefined) box.fill = normalizeHex(op.fill, op.op, 'fill') ?? undefined
+    if (op.outlineColor !== undefined)
+      box.borderColor = normalizeHex(op.outlineColor, op.op, 'outlineColor') ?? undefined
+    if (op.outlineWidthPx !== undefined)
+      box.borderWidthPx = (op.outlineWidthPx as number | null) ?? undefined
+    if (op.rotationDegrees !== undefined)
+      box.rotDeg = ((Number(op.rotationDegrees) % 360) + 360) % 360 || undefined
+    if (op.wrap !== undefined && op.wrap !== shapeWrapOf(box))
+      box = withWrapFields(box, op.wrap as ImageWrap | null)
+    if (op.zOrder !== undefined) box = boxWithZ(box, Number(op.zOrder))
+    if (op.xPx !== undefined || op.yPx !== undefined) {
+      const source = original.drawingSource
+      if (source?.group) {
+        const moves = drawingGroupTranslations(node.attrs)
+        const current = moves[source.drawingIndex] ?? { dxEmu: 0, dyEmu: 0 }
+        const dxEmu =
+          op.xPx === undefined
+            ? current.dxEmu
+            : Math.round(Number(op.xPx) * EMU_PER_PX) - source.group.originXEmu
+        const dyEmu =
+          op.yPx === undefined
+            ? current.dyEmu
+            : Math.round(Number(op.yPx) * EMU_PER_PX) - source.group.originYEmu
+        if (dxEmu !== current.dxEmu || dyEmu !== current.dyEmu)
+          attrs[DRAWING_GROUP_TRANSLATIONS] = { ...moves, [source.drawingIndex]: { dxEmu, dyEmu } }
+      } else {
+        if (idx !== 0 || boxes.length !== 1 || !shapeWrapOf(box))
+          throw new Error('Position changes require an independent floating object.')
+        box.offsetXEmu = Math.round(
+          Number(op.xPx ?? (box.offsetXEmu ?? 0) / EMU_PER_PX) * EMU_PER_PX,
+        )
+        box.offsetYEmu = Math.round(
+          Number(op.yPx ?? (box.offsetYEmu ?? 0) / EMU_PER_PX) * EMU_PER_PX,
+        )
+        attrs.imageOffsetXEmu = box.offsetXEmu
+        attrs.imageOffsetYEmu = box.offsetYEmu
+      }
+    }
+    if (!Object.keys(attrs).length && JSON.stringify(box) === JSON.stringify(original))
+      return { op: op.op, matched: 1, changed: 0, skippedProtected: 0 }
+    if (idx === 0 && (op.wrap !== undefined || op.zOrder !== undefined)) {
+      attrs.imageWrap = shapeWrapOf(box) ?? SHAPE_INLINE_WRAP
+      if (op.zOrder !== undefined) attrs.imageZOrder = box.z
+    }
+    attrs.textboxes = boxes.map((current, index) => (index === idx ? box : current))
+    tr.setNodeMarkup(pos, undefined, { ...node.attrs, ...attrs })
+    return { op: op.op, matched: 1, changed: 1, skippedProtected: 0 }
+  },
+})
+
+register({
   ...OP_CONTRACTS.setImagePosition,
   validate(op, where) {
     const targetError = validateShape(op, this, where) ?? validateExactImageTarget(op, where)
     if (targetError) return targetError
+    if (op.horizontalAlignment !== undefined || op.verticalAlignment !== undefined) {
+      if (
+        !['left', 'center', 'right'].includes(String(op.horizontalAlignment)) ||
+        !['top', 'center', 'bottom'].includes(String(op.verticalAlignment)) ||
+        op.xPx !== undefined ||
+        op.yPx !== undefined ||
+        (op.relativeTo !== undefined && op.relativeTo !== 'margin')
+      )
+        return `${where}: provide both margin alignment values or both offsets`
+      return null
+    }
     // OOXML posOffset is a signed 32-bit coordinate in EMUs.
     for (const key of ['xPx', 'yPx'] as const) {
       const value = op[key]
@@ -1860,15 +2348,44 @@ export function executeOps(editor: Editor, ops: unknown, ctx: OpContext = {}): E
       if (op.target?.engine) {
         const target = op.target.engine
         const imageTarget = target.kind === 'image'
+        const runTarget = target.kind === 'run'
+        const paragraphTarget = target.kind === 'paragraph'
+        if (
+          (target.kind === 'shape' || target.objectIndex !== undefined) &&
+          (target.kind !== 'shape' || op.op !== 'setShapeFormat' || target.textRange)
+        )
+          throw new Error('A shape target supports object formatting only.')
+        if (
+          runTarget &&
+          ((op.op !== 'setFont' && (op.op !== 'clearFormatting' || op.mode !== 'character')) ||
+            !target.textRange)
+        )
+          throw new Error('Run targets require a character range and support setFont only.')
+        if (
+          paragraphTarget &&
+          ![
+            'setParagraphFormat',
+            'setFont',
+            'applyStyle',
+            'setListLevel',
+            'setOutlineLevel',
+            'clearFormatting',
+          ].includes(op.op)
+        )
+          throw new Error(
+            'Paragraph targets support paragraph, character and style formatting only.',
+          )
         if (imageTarget && (!IMAGE_TARGET_OPS.includes(op.op) || target.address || target.cell))
           throw new Error('Image targets support image layout operations only.')
-        if ((target.cell || target.kind === 'cell') && op.op !== 'setTableCellText')
-          throw new Error(
-            'Cell targets support setTableCellText only; query a block target for structural operations.',
-          )
+        if (
+          (target.cell || target.kind === 'cell') &&
+          (!target.cell || !['setTableCellText', 'setTableCellFormat'].includes(op.op))
+        )
+          throw new Error('Cell targets support cell text and cell formatting operations.')
         if (
           target.address ||
-          (target.kind && target.kind !== 'block' && target.kind !== 'cell' && !imageTarget)
+          (target.kind &&
+            !['block', 'cell', 'image', 'shape', 'paragraph', 'run'].includes(target.kind))
         )
           throw new Error('This target kind does not support apply_ops')
         const epoch = ctx.engineEpoch
@@ -1893,6 +2410,29 @@ export function executeOps(editor: Editor, ops: unknown, ctx: OpContext = {}): E
           throw new Error('Engine target type or extent does not match the document')
         if (imageTarget && !canEditBodyPicture(original, tr.before.resolve(range.from).depth))
           throw new Error('Only editable body pictures support this operation.')
+        const parent = tr.before.resolve(range.from)
+        if (paragraphTarget || runTarget || target.textRange) {
+          if (!PARAGRAPH_TYPES.has(original.type.name) || hasDeletionRevision(original))
+            throw new Error('This target does not address a live editable paragraph.')
+          for (let depth = parent.depth; depth > 0; depth--) {
+            const ancestor = parent.node(depth)
+            if (ancestor.type.name === 'docProtected' || hasDeletionRevision(ancestor))
+              throw new Error('The target belongs to protected or deleted content.')
+          }
+        } else if (!imageTarget && parent.depth !== 0) {
+          throw new Error('Use a paragraph or run target for content inside a block.')
+        }
+        if (target.textRange) {
+          const { from, to } = target.textRange
+          if (
+            !Number.isSafeInteger(from) ||
+            !Number.isSafeInteger(to) ||
+            from <= range.from ||
+            to >= range.to ||
+            from >= to
+          )
+            throw new Error('The character range must be inside the engine paragraph.')
+        }
         const mapped = mapPictureRange(tr, range, original.type.name, imageTarget)
         if (!mapped) throw new Error('Engine target was removed by an earlier operation')
         const current = tr.doc.nodeAt(mapped.from)
@@ -1904,8 +2444,26 @@ export function executeOps(editor: Editor, ops: unknown, ctx: OpContext = {}): E
           throw new Error('Engine target no longer resolves to its expected object')
         if (imageTarget && !canEditBodyPicture(current, tr.doc.resolve(mapped.from).depth))
           throw new Error('The image target is no longer an editable body picture.')
-        resolved = { ...op, target: { ...op.target, range: { from: mapped.from, to: mapped.to } } }
+        const text =
+          target.textRange &&
+          ['setFont', 'setMatchedFont', 'findReplace', 'clearFormatting'].includes(op.op)
+            ? mapPictureRange(tr, target.textRange, original.type.name, false)
+            : undefined
+        if (target.textRange && (op.op === 'setFont' || op.op === 'clearFormatting') && !text)
+          throw new Error('The targeted characters were removed by an earlier operation.')
+        resolved = {
+          ...op,
+          target: {
+            ...op.target,
+            range: {
+              from: text?.from ?? mapped.from,
+              to: text?.to ?? mapped.to,
+            },
+          },
+        }
         if (target.cell) {
+          if (original.type.name !== 'docTable')
+            throw new Error('A cell target must address a native table.')
           const originalMap = TableMap.get(original)
           const { row, col } = target.cell
           if (
@@ -1918,7 +2476,7 @@ export function executeOps(editor: Editor, ops: unknown, ctx: OpContext = {}): E
           )
             throw new Error('Invalid engine cell address')
           const owner = originalMap.map[row * originalMap.width + col]
-          const explicit = op.range as {
+          const explicit = (op.range ?? { row, col }) as {
             row: number
             col: number
             rowEnd?: number

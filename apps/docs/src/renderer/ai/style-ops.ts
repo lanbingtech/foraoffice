@@ -3,10 +3,11 @@ import { OP_CONTRACTS } from '../../shared/op-contracts'
 import { STYLE_TYPES, ALIGNS, HIGHLIGHTS, LENGTH_DESC } from '../../shared/style-tool-schema'
 export { DEFINE_STYLE_TOOL, LIST_STYLES_TOOL } from '../../shared/style-tool-schema'
 import type { Node as PmDocNode } from '@tiptap/pm/model'
-import type { StyleParaProps, StyleRunProps, StyleUpsert } from '@genoffice/docx-engine'
+import type { StyleInfo, StyleParaProps, StyleRunProps, StyleUpsert } from '@genoffice/docx-engine'
 import { parsePoints } from './lengths'
 import type { Op, OpContext, OpDef, OpResult, RunEnv, SelRange, Target, TopBlock } from './ops'
 import { tabSpecsToStops, validateTabs, type TabSpec } from './tab-stops'
+import { shedMajorityDirectFormatting } from '../editor/style-formatting'
 
 /** A style as the AI sees it: the styles.xml entry plus definitions pending in this session. */
 export interface AiStyleInfo {
@@ -17,6 +18,7 @@ export interface AiStyleInfo {
   headingLevel?: number
   /** defined or changed in this session, not saved yet */
   pending?: boolean
+  pendingPatch?: StyleUpsert
 }
 
 /** App- or CLI-owned style catalog; upserts land in styles.xml on save. */
@@ -171,7 +173,16 @@ export function resolveStyleDefinition(
         `${k} "${v}" is not a style in this document; available ${type} styles: ${styleIds(styles, type)}`,
       )
     if (k === 'basedOn' && parent.type !== type) return err(`basedOn must be another ${type} style`)
-    if (k === 'basedOn' && v === styleId) return err('a style cannot be based on itself')
+    if (k === 'basedOn') {
+      const visited = new Set([styleId])
+      let cursor: string | undefined = v
+      while (cursor) {
+        if (visited.has(cursor))
+          return err('basedOn would create or extend a style inheritance cycle')
+        visited.add(cursor)
+        cursor = styles.find((style) => style.styleId === cursor)?.basedOn
+      }
+    }
     up[k] = v
   }
   const quick = boolOf(input.quickFormat, 'quickFormat')
@@ -215,6 +226,34 @@ export function describeStyles(styles: AiStyleInfo[]): string {
     .join('\n')
 }
 
+export function styleDefinition(
+  info: AiStyleInfo,
+  styles?: Map<string, StyleInfo>,
+  editable = false,
+) {
+  const authored = styles?.get(info.styleId)
+  return {
+    ...info,
+    next:
+      info.pendingPatch && 'next' in info.pendingPatch ? info.pendingPatch.next : authored?.next,
+    quickFormat: info.pendingPatch?.quickFormat ?? authored?.qFormat,
+    isDefault: authored?.isDefault,
+    direct: authored?.directDisplay ?? null,
+    effective: authored?.display ?? null,
+    table: authored?.tableDisplay ?? null,
+    supportedOperations: editable
+      ? [
+          'define_style',
+          info.type === 'table'
+            ? 'setTableStyle'
+            : info.type === 'paragraph'
+              ? 'applyStyle'
+              : 'setFont',
+        ]
+      : [],
+  }
+}
+
 /** styleId, or the display name (case-insensitive) as a convenience */
 export function findStyle(styles: AiStyleInfo[], key: string): AiStyleInfo | undefined {
   return (
@@ -240,6 +279,8 @@ export function styleOpDefs(h: OpHelpers): OpDef[] {
       if (shape) return shape
       if (typeof op.styleId !== 'string' || !op.styleId.trim())
         return `${where}: styleId must be a non-empty string`
+      if (op.clearDirect !== undefined && typeof op.clearDirect !== 'boolean')
+        return `${where}: clearDirect must be boolean`
       return null
     },
     apply(op, env: RunEnv): OpResult {
@@ -279,16 +320,21 @@ export function styleOpDefs(h: OpHelpers): OpDef[] {
             type = p.node.type
           const sameType = type === p.node.type
           const asHeading = level && type === schema.nodes.docHeading
-          if (
+          const unchanged =
             sameType &&
             p.node.attrs.styleId === style.styleId &&
             (!asHeading || Number(p.node.attrs.level) === level)
-          )
-            continue
+          if (unchanged && !op.clearDirect) continue
           const attrs: Record<string, unknown> = { ...p.node.attrs, styleId: style.styleId }
-          if (asHeading) attrs.level = level
-          tr.setNodeMarkup(p.pos, sameType ? undefined : type, h.changedAttrs(ctx, attrs))
-          changed++
+          if (asHeading) {
+            attrs.level = level
+            attrs.outlineOnly = null
+          }
+          const steps = tr.steps.length
+          if (!unchanged)
+            tr.setNodeMarkup(p.pos, sameType ? undefined : type, h.changedAttrs(ctx, attrs))
+          if (op.clearDirect) shedMajorityDirectFormatting(tr, p.pos)
+          if (tr.steps.length !== steps) changed++
         }
       }
       return { op: 'applyStyle', matched: matched.length, changed, skippedProtected }

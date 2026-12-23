@@ -176,16 +176,25 @@ export function addPictureBullet(
 }
 
 /** The list the caret is in: its definition (overlay first) and the caret's level */
-export function currentListTarget(ctx: NumberingContext): {
+export function currentListTarget(
+  ctx: NumberingContext,
+  blockIndex?: number,
+): {
   numId: string
   ilvl: number
   def: NumberingDef
   level: NumberingLevel | undefined
 } | null {
   if (!ctx.editor || !ctx.doc) return null
-  const attrs = ctx.editor.getAttributes('docListItem')
+  const block = blockIndex === undefined ? undefined : ctx.editor.state.doc.maybeChild(blockIndex)
+  const attrs =
+    blockIndex === undefined
+      ? ctx.editor.getAttributes('docListItem')
+      : block?.type.name === 'docListItem'
+        ? block.attrs
+        : undefined
   const numId = attrs?.numId as string | null | undefined
-  if (numId == null) return null
+  if (!attrs || numId == null) return null
   const store = ctx.editor.storage.listNumbering as { defs: Map<string, NumberingDef> }
   const def = store.defs.get(String(numId)) ?? ctx.doc.parsed.numbering.get(String(numId))
   if (!def) return null
@@ -203,8 +212,9 @@ export function editListLevel(
   ctx: NumberingContext,
   patch: Partial<CustomNumberingLevel>,
   ilvlOverride?: number,
+  blockIndex?: number,
 ): boolean {
-  const target = currentListTarget(ctx)
+  const target = currentListTarget(ctx, blockIndex)
   if (!target || !ctx.editor) return false
   const ilvl = ilvlOverride ?? target.ilvl
   const base: CustomNumberingLevel = target.def.levels[ilvl]
@@ -309,19 +319,20 @@ export function changeListLevel(editor: Editor, ilvl: number): boolean {
 export function setNumberingValue(
   ctx: NumberingContext,
   opts: { mode: 'restart' | 'continue'; value?: number },
+  blockIndex?: number,
 ): boolean {
   if (!ctx.editor || !ctx.doc) return false
-  const target = currentListTarget(ctx)
+  const target = currentListTarget(ctx, blockIndex)
   if (!target) return false
   const { state, view } = ctx.editor
-  const startIdx = state.selection.$from.index(0)
+  const startIdx = blockIndex ?? state.selection.$from.index(0)
   const store = ctx.editor.storage.listNumbering as { defs: Map<string, NumberingDef> }
   // one transaction whether the item merges into the previous list, skips to a value, or both
   let tr = state.tr
   let sourceNumId = target.numId
   let sourceDef = target.def
   if (opts.mode === 'continue') {
-    const prevNumId = previousListNumId(ctx.editor, target.numId)
+    const prevNumId = previousListNumId(ctx.editor, target.numId, startIdx)
     if (!prevNumId) return false
     tr = rewriteNumIdForwardSteps(tr, startIdx, target.numId, prevNumId)
     sourceNumId = prevNumId
@@ -437,8 +448,11 @@ export function rewriteNumIdForward(
 }
 
 /** numId of the nearest earlier list that is not the caret's own */
-function previousListNumId(editor: Editor, curNumId: string): string | null {
-  const startIdx = editor.state.selection.$from.index(0)
+export function previousListNumId(
+  editor: Editor,
+  curNumId: string,
+  startIdx = editor.state.selection.$from.index(0),
+): string | null {
   let prev: string | null = null
   editor.state.doc.forEach((node, _offset, idx) => {
     if (idx >= startIdx) return
@@ -486,4 +500,91 @@ export function continueNumbering(ctx: NumberingContext): void {
   if (!prevNumId) return
   rewriteNumIdForward(ctx, String(curNumId), prevNumId)
   ctx.setStatus(t('appNumberingContinued'))
+}
+
+export function formatListNumbering(
+  ctx: NumberingContext,
+  input: Record<string, unknown>,
+): string | null {
+  const { editor } = ctx
+  if (!editor?.isEditable) return 'The document is read-only.'
+  const index = Number(input.blockIndex)
+  const validLevel = (patch: Partial<CustomNumberingLevel>) => {
+    if (
+      patch.pStyle &&
+      editor.storage.listNumbering.styles?.get(patch.pStyle)?.type !== 'paragraph'
+    )
+      return 'The linked style must be a paragraph style in this document.'
+    if (patch.picBulletId !== undefined && !picBulletSrc(ctx, patch.picBulletId))
+      return 'The picture bullet is unavailable in this document.'
+    return null
+  }
+  const normalizedLevel = <T extends Partial<CustomNumberingLevel>>(format: T): T =>
+    format.color ? { ...format, color: format.color.replace(/^#/, '').toUpperCase() } : format
+  if (input.mode === 'apply') {
+    if (
+      !ctx.doc ||
+      input.value !== undefined ||
+      input.format !== undefined ||
+      (input.levels === undefined) === (input.numId === undefined)
+    )
+      return 'Supply either levels for a new list or numId for an existing definition.'
+    const { state, view } = editor
+    const node = state.doc.maybeChild(index)
+    if (!node || !['docParagraph', 'docListItem'].includes(node.type.name))
+      return 'List formatting requires a paragraph or list item.'
+    const levels = input.levels as CustomNumberingLevel[] | undefined
+    const level = Number(input.level ?? (levels ? 0 : (node.attrs.ilvl ?? 0)))
+    const def =
+      input.numId === undefined
+        ? undefined
+        : editor.storage.listNumbering.defs.get(String(input.numId))
+    if (!levels?.[level] && !def?.levels[level])
+      return 'The chosen numbering definition has no such level.'
+    for (const entry of levels ?? []) {
+      const error = validLevel(entry)
+      if (error) return error
+    }
+    if (input.dryRun) return null
+    const numId = def?.numId ?? createCustomListDef(ctx, levels!.map(normalizedLevel))
+    const kind = (levels?.[level] ?? def!.levels[level]).numFmt === 'bullet' ? 'bullet' : 'ordered'
+    if (node.attrs.numId === numId && node.attrs.ilvl === level && node.attrs.kind === kind)
+      return null
+    let pos = 0
+    for (let i = 0; i < index; i++) pos += state.doc.child(i).nodeSize
+    view.dispatch(
+      state.tr.setNodeMarkup(pos, state.schema.nodes.docListItem, {
+        ...node.attrs,
+        numId,
+        ilvl: level,
+        kind,
+      }),
+    )
+    return null
+  }
+  if (input.levels !== undefined || input.numId !== undefined)
+    return 'Use apply to select a numbering definition.'
+  const list = currentListTarget(ctx, index)
+  if (!list) return 'The target list definition is unavailable.'
+  if (input.mode === 'editLevel') {
+    const patch = input.format as Partial<CustomNumberingLevel> | undefined
+    if (!patch || !Object.keys(patch).length || input.value !== undefined)
+      return 'Provide format fields for editLevel.'
+    const error = validLevel(patch)
+    if (error) return error
+    if (input.dryRun) return null
+    const format = normalizedLevel(patch)
+    return editListLevel(ctx, format, input.level as number | undefined, index)
+      ? null
+      : 'The list level could not be edited.'
+  }
+  if (input.format !== undefined || input.level !== undefined)
+    return 'Use editLevel to change a list definition.'
+  const mode = input.mode === 'continue' ? 'continue' : 'restart'
+  if (mode === 'continue' && !previousListNumId(editor, list.numId, index))
+    return 'There is no earlier list to continue.'
+  return input.dryRun ||
+    setNumberingValue(ctx, { mode, value: input.value as number | undefined }, index)
+    ? null
+    : 'The list numbering could not be changed.'
 }

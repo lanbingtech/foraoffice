@@ -2,6 +2,7 @@ import { drawingGroupTranslations } from './drawing-group'
 // Modified for ForaOffice from GenOffice v0.12.852.
 import {
   mergePPrFormat,
+  readDirectSpecialIndent,
   mergeRPrModel,
   displayCharSpacingTwips,
   scanBody,
@@ -62,6 +63,7 @@ import {
   type TableCell,
   type TableModel,
   type TableParagraph,
+  mergeTableParagraphProperties,
   type TextboxDisplay,
   type TextboxParaPatch,
   type TextboxParasPatchSet,
@@ -169,6 +171,30 @@ export function blocksToPmDoc(
       options,
       block.type === 'table' ? blocks.slice(i + 1) : [],
     )
+    if (node.attrs && ['paragraph', 'heading', 'listItem'].includes(block.type)) {
+      const direct = readDirectSpecialIndent(block.rawPPr ?? '')
+      const grid = sections?.find(
+        (section) =>
+          block.docxIndex != null &&
+          block.docxIndex >= section.firstBlockIndex &&
+          block.docxIndex <= section.lastBlockIndex,
+      )?.settings.docGrid
+      const gridTwips = grid?.type === 'linesAndChars' ? ((grid.charSpace ?? 0) / 4096) * 20 : 0
+      if (
+        Object.values(direct).some((value) => value !== undefined) ||
+        node.attrs.indentFirstLine != null ||
+        gridTwips
+      )
+        node.attrs.specialIndentOrigin = {
+          twips: node.attrs.indentFirstLine,
+          chars: node.attrs.indentFirstLineChars,
+          direct,
+          gridTwips,
+          hadCharacters: Boolean(
+            block.format?.charIndents?.firstLine || block.format?.charIndents?.hanging,
+          ),
+        }
+    }
     // Non-final section properties belong to this paragraph's closing mark.
     // Keep this source fact even when a detached runtime has no page-setup store.
     if (/<(?:[\w.-]+:)?sectPr(?:\s|>)/.test(block.rawPPr ?? block.originalXml ?? ''))
@@ -247,6 +273,7 @@ function formatAttrs(format: ParaFormat | undefined, runs?: Run[]): Record<strin
     widowControl: format?.widowControl ?? null,
     suppressLineNumbers: format?.suppressLineNumbers ?? null,
     pageBreakBefore: format?.pageBreakBefore ?? false,
+    pageBreakBeforeOwn: format?.pageBreakBefore ?? null,
     shadingFill: format?.shadingFill ?? null,
     shadingDisplay: format?.shadingDisplay ?? null,
     shadingClear: format?.shadingClear ?? null,
@@ -260,6 +287,7 @@ function formatAttrs(format: ParaFormat | undefined, runs?: Run[]): Record<strin
     frameBox: format?.frameBox ? JSON.stringify(format.frameBox) : null,
     textDirection: format?.textDirection ?? null,
     bidi: format?.bidi ?? false,
+    bidiOwn: format?.bidi ?? null,
     bidiInherited: format?.bidiInherited ?? false,
     bidiInferred: inferredBidi(format, runs) || format?.bidiInherited === true,
     autoSpace: format?.autoSpace ?? null,
@@ -1563,12 +1591,26 @@ function cellContentNodes(cell: TableCell): PmNode[] {
     const styleId = ('styleId' in paragraph ? paragraph.styleId : undefined) ?? null
     const commentEndOffsets: Record<string, number> = {}
     const content = runsToInline(paragraph.runs, commentEndOffsets)
+    const { runs: _runs, ...sourceCellParagraph } = paragraph
+    const a = formatAttrs(paragraph, paragraph.runs)
+    const rawPPr = 'sourcePPr' in paragraph ? paragraph.sourcePPr : undefined
+    const direct = rawPPr ? readDirectSpecialIndent(rawPPr) : {}
+    Object.assign(a, {
+      sourceCellParagraph: rawPPr ? sourceCellParagraph : null,
+      specialIndentOrigin: {
+        direct,
+        twips: a.indentFirstLine,
+        chars: a.indentFirstLineChars,
+        gridTwips: 0,
+        hadCharacters: direct.firstLineChars !== undefined || direct.hangingChars !== undefined,
+      },
+    })
     const endpoints = Object.keys(commentEndOffsets).length ? { commentEndOffsets } : {}
     return list
       ? {
           type: 'docListItem',
           attrs: {
-            ...formatAttrs(paragraph, paragraph.runs),
+            ...a,
             ...endpoints,
             styleId,
             kind: list.kind,
@@ -1579,7 +1621,7 @@ function cellContentNodes(cell: TableCell): PmNode[] {
         }
       : {
           type: 'docParagraph',
-          attrs: { ...formatAttrs(paragraph, paragraph.runs), styleId, ...endpoints },
+          attrs: { ...a, styleId, ...endpoints },
           content,
         }
   })
@@ -1853,13 +1895,15 @@ export function tableFormattingSignature(table: PmNode): string {
             ? [paragraph.attrs?.kind, paragraph.attrs?.numId, paragraph.attrs?.ilvl]
             : null,
           inlineFormattingSignature(paragraph.content),
+          paragraph.attrs?.styleId ?? null,
+          paragraph.attrs?.specialIndentMode ?? null,
         ]),
       ),
     ),
   )
 }
 
-type TableParagraphSignature = [unknown, unknown, string[]]
+type TableParagraphSignature = [unknown, unknown, string[], unknown, unknown]
 
 /** Rich cell patches can change run/paragraph styling, but not list topology. */
 function tableFormatChanges(
@@ -2116,19 +2160,34 @@ export function pmTableToModel(table: PmNode): TableModel {
         cell: {
           ...style,
           paras: cellParas.map(paragraphText),
-          richParas: cellParas.map((paragraph) => ({
-            ...nodeFormat(paragraph),
-            ...(paragraph.type === 'docListItem' && paragraph.attrs?.numId
-              ? {
-                  list: {
-                    kind: (paragraph.attrs.kind as 'bullet' | 'ordered') ?? 'bullet',
-                    numId: String(paragraph.attrs.numId),
-                    ilvl: Number(paragraph.attrs.ilvl) || 0,
-                  },
-                }
-              : {}),
-            runs: inlineToRuns(paragraph.content ?? []),
-          })),
+          richParas: cellParas.map((paragraph) => {
+            const result: TableParagraph = {
+              ...nodeFormat(paragraph),
+              styleId: (paragraph.attrs?.styleId as string | null) ?? undefined,
+              ...(paragraph.type === 'docListItem' && paragraph.attrs?.numId
+                ? {
+                    list: {
+                      kind: (paragraph.attrs.kind as 'bullet' | 'ordered') ?? 'bullet',
+                      numId: String(paragraph.attrs.numId),
+                      ilvl: Number(paragraph.attrs.ilvl) || 0,
+                    },
+                  }
+                : {}),
+              runs: inlineToRuns(paragraph.content ?? []),
+            }
+            const source = paragraph.attrs?.sourceCellParagraph as Omit<
+              TableParagraph,
+              'runs'
+            > | null
+            if (source)
+              result.rawPPr = mergeTableParagraphProperties(
+                source.sourcePPr ?? '',
+                result,
+                source,
+                paragraph.attrs?.specialIndentMode != null,
+              )
+            return result
+          }),
           ...(nestedModels.length > 0
             ? { nestedTables: nestedModels, nestedTableAnchors: nestedAnchors }
             : {}),
@@ -3442,7 +3501,7 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
         const source = original!.imageParagraph
           ? { ...original!, ...original!.imageParagraph }
           : original!
-        applyRawPPr(generated, source)
+        applyRawPPr(generated, source, node.attrs?.specialIndentMode != null)
         if (node.attrs?.sectionBoundary === false && generated.rawPPr)
           generated.rawPPr = withoutSectionProperties(generated.rawPPr)
       } else if (original) {
@@ -3878,7 +3937,9 @@ function tableTextsPatchFromModel(
               ? null
               : {
                   runs: p.runs,
-                  ...(formats?.[i] ? { format: p, original: originalCell.richParas?.[i] } : {}),
+                  ...(formats?.[i]
+                    ? { format: p, original: originalCell.richParas?.[i], rawPPr: p.rawPPr }
+                    : {}),
                 },
           )
         }
@@ -4136,7 +4197,11 @@ function withoutSectionProperties(rawPPr: string): string {
   return body.replace(/^<w:body(?=[\s>])/, '<w:pPr').replace(/<\/w:body>$/, '</w:pPr>')
 }
 
-function applyRawPPr(generated: GeneratedBlock, original: Block): void {
+function applyRawPPr(
+  generated: GeneratedBlock,
+  original: Block,
+  specialIndentEdited: boolean,
+): void {
   const structureSame =
     original.type === generated.type &&
     (original.level ?? null) === (generated.level ?? null) &&
@@ -4148,13 +4213,20 @@ function applyRawPPr(generated: GeneratedBlock, original: Block): void {
     // (w:firstLineChars="0"…), which only mergePPrFormat knows how to do —
     // the generator's plain rebuild would let the style indent win on reload
     if (
-      !original.format?.charIndents ||
       !structureSame ||
-      generated.type !== 'paragraph' ||
-      indentSame(original.format, generated.format)
+      (!specialIndentEdited &&
+        (!original.format?.charIndents ||
+          generated.type !== 'paragraph' ||
+          indentSame(original.format, generated.format)))
     )
       return
-    let built = mergePPrFormat('', generated.format, original.format)
+    let built = mergePPrFormat(
+      '',
+      generated.format,
+      original.format,
+      undefined,
+      specialIndentEdited,
+    )
     if (generated.pPrChange) built = setPPrChange(built, generated.pPrChange)
     generated.rawPPr = built
     return
@@ -4163,9 +4235,16 @@ function applyRawPPr(generated: GeneratedBlock, original: Block): void {
   const formatSame =
     JSON.stringify(normalizedFormat(original.format)) ===
     JSON.stringify(normalizedFormat(generated.format))
-  let rawPPr = formatSame
-    ? original.rawPPr
-    : mergePPrFormat(original.rawPPr, generated.format, original.format)
+  let rawPPr =
+    formatSame && !specialIndentEdited
+      ? original.rawPPr
+      : mergePPrFormat(
+          original.rawPPr,
+          generated.format,
+          original.format,
+          undefined,
+          specialIndentEdited,
+        )
   // Strip pPrChange when the user accepted/rejected it (pPrChange: null in generated block)
   if (generated.pPrChange === null && original.pPrChangeInfo !== undefined) {
     rawPPr = stripPPrChange(rawPPr)
@@ -4216,7 +4295,8 @@ function nodeFormat(node: PmNode): ParaFormat | undefined {
   // 0 kept: an explicit w:left="0" overrides a numbering-level indent
   if (node.attrs?.indentLeft != null) format.indentLeft = Number(node.attrs.indentLeft)
   if (node.attrs?.indentRight != null) format.indentRight = Number(node.attrs.indentRight)
-  if (node.attrs?.indentFirstLine != null)
+  const inheritsSpecialIndent = node.attrs?.specialIndentMode === 'inherit'
+  if (!inheritsSpecialIndent && node.attrs?.indentFirstLine != null)
     format.indentFirstLine = Number(node.attrs.indentFirstLine)
   // the character-unit special indent rides along its twips twin and is written
   // as w:firstLineChars next to it (Word prefers the character unit on reload).
@@ -4231,7 +4311,7 @@ function nodeFormat(node: PmNode): ParaFormat | undefined {
   // the direct one, so every style-inherited paragraph looked edited and an
   // untouched document came back carrying a frozen direct indent.
   const firstLineChars = Number(node.attrs?.indentFirstLineChars ?? NaN)
-  if (Number.isFinite(firstLineChars) && firstLineChars >= 0) {
+  if (!inheritsSpecialIndent && Number.isFinite(firstLineChars) && firstLineChars >= 0) {
     format.charIndents = { ...format.charIndents, firstLine: firstLineChars }
     format.directCharIndents = { ...format.directCharIndents, firstLine: firstLineChars }
   }
@@ -4246,7 +4326,9 @@ function nodeFormat(node: PmNode): ParaFormat | undefined {
   for (const key of PAGINATION_FLAG_KEYS)
     if (node.attrs?.[key] != null) format[key] = node.attrs[key] as boolean
   if (node.attrs?.pageBreakBefore) format.pageBreakBefore = true
-  if (node.attrs?.bidi) format.bidi = true
+  else if (node.attrs?.pageBreakBeforeOwn === false && node.attrs?.pageBreakBefore === false)
+    format.pageBreakBefore = false
+  if (node.attrs?.bidi || node.attrs?.bidiOwn === false) format.bidi = Boolean(node.attrs?.bidi)
   else if (node.attrs?.bidiInherited) format.bidiInherited = true
   if (node.attrs?.autoSpace != null) format.autoSpace = node.attrs.autoSpace as AutoSpace
   if (node.attrs?.wordWrap != null) format.wordWrap = node.attrs.wordWrap as boolean
@@ -4987,7 +5069,7 @@ function normalizedFormatFields(format: ParaFormat): unknown[] {
     format.lineSpacing ?? null,
     format.lineRule ?? null,
     format.lineRawTwips ?? null,
-    format.bidi ?? false,
+    format.bidi ?? null,
     format.indentLeft ?? null,
     format.indentRight ?? null,
     format.indentFirstLine ?? null,
@@ -5000,7 +5082,7 @@ function normalizedFormatFields(format: ParaFormat): unknown[] {
     format.directCharIndents?.firstLine ?? null,
     format.spaceBefore ?? null,
     format.spaceAfter ?? null,
-    format.pageBreakBefore ?? false,
+    format.pageBreakBefore ?? null,
     format.keepNext ?? null,
     format.keepLines ?? null,
     format.widowControl ?? null,

@@ -36,6 +36,7 @@ export type {
   DocsImageLayout,
   DocsQueryItem,
   DocsQueryResult,
+  DocsSpecialIndent,
 } from '../shared/document-query'
 export type {
   DocsDraftInspection,

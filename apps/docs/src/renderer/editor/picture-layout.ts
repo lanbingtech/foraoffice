@@ -244,6 +244,10 @@ export function describePictureLayout(node: Node): DocsImageLayout {
     mode: wrap ? 'floating' : 'inline',
     wrap,
     align: align === 'left' || align === 'center' || align === 'right' ? align : null,
+    rotationDegrees: Number(standalone ? a.imageRotDeg : a.rotDeg) || 0,
+    flipHorizontal: Boolean(standalone ? a.imageFlipH : a.flipH),
+    flipVertical: Boolean(standalone ? a.imageFlipV : a.flipV),
+    ...(standalone && { zOrder: Number(a.imageZOrder) || 0 }),
     position: position && {
       horizontal: {
         relativeTo: position.xOrigin,

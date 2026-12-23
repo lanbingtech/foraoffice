@@ -138,6 +138,7 @@ export const PARAGRAPH_FORMAT_FIELDS = [
   'indentRight',
   'indentFirstLine',
   'indentFirstLineChars',
+  'specialIndentMode',
   'spaceBefore',
   'spaceAfter',
   'pageBreakBefore',

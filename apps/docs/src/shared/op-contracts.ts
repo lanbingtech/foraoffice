@@ -9,21 +9,53 @@ export const FONT_KEYS = [
   'fontFamily',
   'baseline',
   'link',
+  'fontLatin',
+  'fontEastAsia',
+  'doubleStrike',
+  'caps',
+  'hidden',
+  'scalePercent',
+  'spacingTwips',
+  'positionHalfPoints',
+  'kerningHalfPoints',
+  'characterStyleId',
+] as const
+export const PARAGRAPH_FLAGS = [
+  'pageBreakBefore',
+  'keepNext',
+  'keepLines',
+  'widowControl',
+  'suppressLineNumbers',
+  'contextualSpacing',
+  'spaceBeforeAuto',
+  'spaceAfterAuto',
 ] as const
 export const PARA_KEYS = [
   'align',
   'lineSpacing',
+  'lineHeight',
   'indentLeft',
   'indentRight',
   'indentFirstLine',
+  'specialIndent',
   'spaceBefore',
   'spaceAfter',
-  'pageBreakBefore',
+  ...PARAGRAPH_FLAGS,
   'shadingFill',
   'borders',
   'tabs',
+  'direction',
+  'dropCap',
 ] as const
-export const IMAGE_KEYS = ['widthPx', 'heightPx', 'align'] as const
+export const IMAGE_KEYS = [
+  'widthPx',
+  'heightPx',
+  'align',
+  'rotationDegrees',
+  'flipHorizontal',
+  'flipVertical',
+  'zOrder',
+] as const
 
 const FONT_SIGNATURE_FIELDS =
   'bold?, italic?, underline?, strike?, color?: "#RRGGBB"|null, highlight?, fontSize?: pt|null, fontFamily?: string|null, baseline?: "superscript"|"subscript"|"none"|null, link?: {url}|null'
@@ -42,6 +74,11 @@ export const IMAGE_WRAP_MODES = [
 ] as const
 export const IMAGE_POSITION_BASES = ['paragraph', 'page', 'margin'] as const
 
+export type SpecialIndentSpec =
+  | { kind: 'firstLine'; unit: 'characters' | 'twips'; value: number }
+  | { kind: 'hanging'; unit: 'twips'; value: number }
+  | { kind: 'none' | 'inherit' }
+
 export const OP_CONTRACTS = {
   setFont: {
     name: 'setFont',
@@ -58,9 +95,18 @@ export const OP_CONTRACTS = {
   setParagraphFormat: {
     name: 'setParagraphFormat',
     signature:
-      '{ op: "setParagraphFormat", target, align?: "left"|"center"|"right"|"justify"|null, lineSpacing?, indentLeft?, indentRight?, indentFirstLine?, spaceBefore?, spaceAfter?, pageBreakBefore?: boolean, shadingFill?: "#RRGGBB"|null, borders?: subset of "tblr"|null, tabs?: [{ pos: twips|"6.5in", align?: "left"|"center"|"right"|"decimal"|"bar", leader?: "none"|"dot"|"hyphen"|"underscore"|"middleDot", clear?: true }]|null }  // paragraph format of the targeted blocks (whole blocks, even for a partial selection); lengths in twips, lineSpacing as a multiple; indentFirstLine positive = first-line indent, negative = hanging; a two-character CJK indent ≈ font size in pt × 40 twips; tabs replaces the paragraph\'s own stops ([] / null clears them, clear: true cancels a style stop); a tab character in HTML is <span data-tab></span>',
+      '{ op: "setParagraphFormat", target, align?: "left"|"center"|"right"|"justify"|null, lineSpacing?, indentLeft?, indentRight?, indentFirstLine?, specialIndent?: { kind: "firstLine"|"hanging", unit: "twips"|"characters", value: number }|{ kind: "none"|"inherit" }, spaceBefore?, spaceAfter?, pageBreakBefore?: boolean, shadingFill?: "#RRGGBB"|null, borders?: subset of "tblr"|null, tabs?: [{ pos: twips|"6.5in", align?: "left"|"center"|"right"|"decimal"|"bar", leader?: "none"|"dot"|"hyphen"|"underscore"|"middleDot", clear?: true }]|null }  // lengths in twips, lineSpacing as a multiple. For body paragraphs use specialIndent with value 2 and unit "characters" for a two-character first-line indent. Hanging uses twips. None explicitly sets zero; inherit removes the paragraph override. Use at most one of specialIndent or legacy indentFirstLine (positive first-line, negative hanging, in twips). Tabs replaces the paragraph\'s own stops ([] / null clears them, clear: true cancels a style stop); a tab character in HTML is <span data-tab></span>',
     keys: PARA_KEYS,
     target: 'required',
+  },
+  clearFormatting: {
+    name: 'clearFormatting',
+    liveOnly: true,
+    signature:
+      '{ op: "clearFormatting", target, mode: "character"|"paragraph"|"all" } // reset selected character formatting, reset paragraphs to their current style, or clear both and use the default paragraph style',
+    keys: ['mode'],
+    target: 'required',
+    required: ['mode'],
   },
   setHeadingLevel: {
     name: 'setHeadingLevel',
@@ -98,6 +144,15 @@ export const OP_CONTRACTS = {
     keys: ['kind'],
     target: 'required',
   },
+  setListLevel: {
+    name: 'setListLevel',
+    liveOnly: true,
+    signature:
+      '{ op: "setListLevel", target, level: 0-8 } // changes only the designated list items',
+    keys: ['level'],
+    target: 'required',
+    required: ['level'],
+  },
   clearList: {
     name: 'clearList',
     signature: '{ op: "clearList", target }  // list items back to body paragraphs',
@@ -107,7 +162,7 @@ export const OP_CONTRACTS = {
   setImageProperties: {
     name: 'setImageProperties',
     signature:
-      '{ op: "setImageProperties", target, widthPx?, heightPx?, align?: "left"|"center"|"right"|null }  // Set both dimensions for an exact size, rounded to whole CSS px. One dimension scales proportionally when the original size is known. align controls its paragraph alignment.',
+      '{ op: "setImageProperties", target, widthPx?, heightPx?, align?: "left"|"center"|"right"|null, rotationDegrees?, flipHorizontal?, flipVertical? }  // Set both dimensions for an exact size, rounded to whole CSS px. One dimension scales proportionally when the original size is known. align controls its paragraph alignment.',
     keys: IMAGE_KEYS,
     target: 'required',
   },
@@ -123,11 +178,29 @@ export const OP_CONTRACTS = {
   setImagePosition: {
     name: 'setImagePosition',
     signature:
-      '{ op: "setImagePosition", target: {engine: image.target}, xPx, yPx, relativeTo?: "paragraph"|"page"|"margin" }  // Move an existing floating image using absolute offsets in CSS px. "page" uses the physical page origin and "margin" uses the body origin. These origins are shared by pictures on the same page. "paragraph" uses column X and its own anchor paragraph Y. Omit the basis to keep the existing bases. Can follow setImageWrap in the same batch.',
-    keys: ['xPx', 'yPx', 'relativeTo'],
+      '{ op: "setImagePosition", target: {engine: image.target}, xPx?, yPx?, horizontalAlignment?, verticalAlignment?, relativeTo?: "paragraph"|"page"|"margin" }  // Give both offsets in CSS px, or both alignment values for a native margin preset. Can follow setImageWrap in the same batch.',
+    keys: ['xPx', 'yPx', 'relativeTo', 'horizontalAlignment', 'verticalAlignment'],
     target: 'required',
-    required: ['xPx', 'yPx'],
     liveOnly: true,
+  },
+  setShapeFormat: {
+    name: 'setShapeFormat',
+    liveOnly: true,
+    signature:
+      '{ op: "setShapeFormat", target: { engine: item.target }, widthPx?, heightPx?, rotationDegrees?, fill?, outlineColor?, outlineWidthPx?, wrap?, zOrder?, xPx?, yPx? } // use an exact objects-domain shape target',
+    keys: [
+      'widthPx',
+      'heightPx',
+      'rotationDegrees',
+      'fill',
+      'outlineColor',
+      'outlineWidthPx',
+      'wrap',
+      'zOrder',
+      'xPx',
+      'yPx',
+    ],
+    target: 'required',
   },
   insertToc: {
     name: 'insertToc',
@@ -146,10 +219,11 @@ export const OP_CONTRACTS = {
   },
   setOutlineLevel: {
     name: 'setOutlineLevel',
+    liveOnly: true,
     signature: '{ op: "setOutlineLevel", target, level: 0-9 }',
     keys: ['level'],
     target: 'required',
-    hidden: true,
+    required: ['level'],
   },
   stepIndent: {
     name: 'stepIndent',
@@ -248,8 +322,25 @@ export const OP_CONTRACTS = {
     name: 'setTableCellFormat',
     signature:
       '{ op: "setTableCellFormat", target, range?: { row, col, rowEnd?, colEnd? }, fill?: "#RRGGBB"|null, vAlign?: "top"|"center"|"bottom"|null, width?: twips|"2.5cm"|"1in"|"72pt"|"96px", borders?: { all?, top?, left?, bottom?, right?: { style?: "single"|"dashed"|"double"|"none", width?: pt, color?: "#RRGGBB" }|null }|null }  // cells in the range (omitted = whole table); width sets the grid columns the range covers; borders: null = no borders on the cell, a side null = that side off',
-    keys: ['range', 'fill', 'vAlign', 'width', 'borders'],
+    keys: ['range', 'fill', 'vAlign', 'width', 'borders', 'margins', 'wrapText', 'textDirection'],
     target: 'required',
+  },
+  setTableFormat: {
+    name: 'setTableFormat',
+    liveOnly: true,
+    signature:
+      '{ op: "setTableFormat", target, align?, autoFit?, margins?, wrap?, floatXTwips?, floatYTwips?, distance? } // native table layout; margins, distances and offsets are in twips',
+    keys: ['align', 'autoFit', 'margins', 'wrap', 'floatXTwips', 'floatYTwips', 'distance'],
+    target: 'required',
+  },
+  setTableRowFormat: {
+    name: 'setTableRowFormat',
+    liveOnly: true,
+    signature:
+      '{ op: "setTableRowFormat", target, row, rowEnd?, height?: { twips, rule }|null, allowBreak?, repeatHeader? } // row indexes are zero-based; repeatHeader applies to leading rows',
+    keys: ['row', 'rowEnd', 'height', 'allowBreak', 'repeatHeader'],
+    target: 'required',
+    required: ['row'],
   },
   setTableStyle: {
     name: 'setTableStyle',
@@ -262,7 +353,7 @@ export const OP_CONTRACTS = {
     name: 'applyStyle',
     signature:
       '{ op: "applyStyle", target, styleId }  // paragraph style by id (or name) from styles.xml / define_style; a heading style turns the block into a heading of its level, another paragraph style turns a heading back into a paragraph; list items keep their numbering',
-    keys: ['styleId'],
+    keys: ['styleId', 'clearDirect'],
     target: 'required',
     required: ['styleId'],
   },
@@ -270,7 +361,23 @@ export const OP_CONTRACTS = {
 
 export const PUBLIC_DOCS_OPS = Object.values(OP_CONTRACTS).filter((op) => !('hidden' in op))
 /** The file CLI cannot issue engine targets bound to a live document revision. */
-export const CLI_DOCS_OPS = PUBLIC_DOCS_OPS.filter((op) => !('liveOnly' in op))
+const FILE_FONT_KEYS = FONT_KEYS.slice(0, FONT_KEYS.indexOf('fontLatin'))
+const FILE_FORMAT_KEYS: Partial<Record<keyof typeof OP_CONTRACTS, readonly string[]>> = {
+  setFont: FILE_FONT_KEYS,
+  setMatchedFont: ['text', 'matchCase', 'matchColor', 'matchFontSize', ...FILE_FONT_KEYS],
+  setParagraphFormat: PARA_KEYS.filter(
+    (key) =>
+      !['lineHeight', 'direction', 'dropCap'].includes(key) &&
+      (key === 'pageBreakBefore' || !PARAGRAPH_FLAGS.some((flag) => flag === key)),
+  ),
+  setImageProperties: ['widthPx', 'heightPx', 'align'],
+  setTableCellFormat: ['range', 'fill', 'vAlign', 'width', 'borders'],
+  applyStyle: ['styleId'],
+}
+export const CLI_DOCS_OPS = PUBLIC_DOCS_OPS.filter((op) => !('liveOnly' in op)).map((op) => ({
+  ...op,
+  keys: FILE_FORMAT_KEYS[op.name] ?? op.keys,
+}))
 
 const string = { type: 'string' }
 const boolean = { type: 'boolean' }
@@ -287,6 +394,15 @@ const object = (properties: Record<string, unknown>, required: string[] = []) =>
 })
 const positions = object({ from: index, to: index }, ['from', 'to'])
 const cell = object({ row: index, col: index }, ['row', 'col'])
+const storyAddress = object(
+  {
+    section: index,
+    kind: oneOf('header', 'footer'),
+    view: oneOf('default', 'first', 'even'),
+    textboxIndex: index,
+  },
+  ['section'],
+)
 const gridRange = object({ ...cell.properties, rowEnd: index, colEnd: index }, cell.required)
 const target = {
   ...object({
@@ -303,19 +419,15 @@ const target = {
           documentId: string,
           revision: index,
           range: positions,
+          textRange: positions,
+          objectIndex: index,
+          storyCarrier: positions,
+          storyScope: oneOf('section', 'shared'),
           expectedType: string,
           expectedHtml: string,
           kind: string,
           cell,
-          address: object(
-            {
-              section: index,
-              kind: oneOf('header', 'footer'),
-              view: oneOf('default', 'first', 'even'),
-              textboxIndex: index,
-            },
-            ['section'],
-          ),
+          address: storyAddress,
         },
         ['documentId', 'revision', 'range', 'expectedType'],
       ),
@@ -335,8 +447,10 @@ const exactImageTarget = {
             documentId: string,
             revision: index,
             range: positions,
-            expectedType: { type: 'string', const: 'docProtected' },
+            expectedType: oneOf('docProtected', 'docInlineImage', 'hfPicture'),
             kind: { type: 'string', const: 'image' },
+            address: storyAddress,
+            objectIndex: index,
           },
           ['documentId', 'revision', 'range', 'expectedType', 'kind'],
         ),
@@ -346,7 +460,7 @@ const exactImageTarget = {
     ['engine'],
   ),
   additionalProperties: false,
-  description: 'Use an exact standalone image target from query_document with domain "images".',
+  description: 'Use an exact editable picture target from query_document with domain "images".',
 }
 const patchNumber = nullable(number)
 const patchString = nullable(string)
@@ -359,11 +473,25 @@ const border = nullable(
     color: string,
   }),
 )
+const edgeLengths = nullable(
+  object(Object.fromEntries(['top', 'right', 'bottom', 'left'].map((key) => [key, index]))),
+)
 const properties: Record<string, Record<string, unknown>> = {
-  bold: boolean,
-  italic: boolean,
-  underline: boolean,
-  strike: boolean,
+  bold: nullable(boolean),
+  italic: nullable(boolean),
+  underline: nullable(boolean),
+  strike: nullable(boolean),
+  fontLatin: patchString,
+  fontEastAsia: patchString,
+  doubleStrike: nullable(boolean),
+  caps: nullable(oneOf('none', 'all', 'small')),
+  hidden: nullable(boolean),
+  scalePercent: nullable({ ...integer, minimum: 1, maximum: 600 }),
+  spacingTwips: nullable(integer),
+  positionHalfPoints: nullable(integer),
+  kerningHalfPoints: nullable({ ...integer, minimum: 0 }),
+  characterStyleId: patchString,
+  clearDirect: boolean,
   color: patchString,
   highlight: patchString,
   fontSize: patchNumber,
@@ -376,12 +504,45 @@ const properties: Record<string, Record<string, unknown>> = {
   matchFontSize: { anyOf: [number, { const: 'default' }] },
   align,
   lineSpacing: patchNumber,
+  lineHeight: nullable({
+    oneOf: [
+      object({ rule: { const: 'auto' }, multiple: { type: 'number', exclusiveMinimum: 0 } }, [
+        'rule',
+        'multiple',
+      ]),
+      object({ rule: oneOf('exact', 'atLeast'), twips: { ...integer, minimum: 20 } }, [
+        'rule',
+        'twips',
+      ]),
+    ],
+  }),
   indentLeft: patchNumber,
   indentRight: patchNumber,
   indentFirstLine: patchNumber,
+  specialIndent: {
+    oneOf: [
+      object(
+        {
+          kind: { const: 'firstLine' },
+          unit: { const: 'characters' },
+          value: { type: 'number', exclusiveMinimum: 0 },
+        },
+        ['kind', 'unit', 'value'],
+      ),
+      object(
+        {
+          kind: oneOf('firstLine', 'hanging'),
+          unit: { const: 'twips' },
+          value: { type: 'integer', minimum: 1 },
+        },
+        ['kind', 'unit', 'value'],
+      ),
+      object({ kind: oneOf('none', 'inherit') }, ['kind']),
+    ],
+  },
   spaceBefore: patchNumber,
   spaceAfter: patchNumber,
-  pageBreakBefore: boolean,
+  ...Object.fromEntries(PARAGRAPH_FLAGS.map((key) => [key, nullable(boolean)])),
   shadingFill: patchString,
   borders: patchString,
   tabs: nullable({
@@ -396,15 +557,22 @@ const properties: Record<string, Record<string, unknown>> = {
       ['pos'],
     ),
   }),
+  direction: nullable(oneOf('ltr', 'rtl')),
+  dropCap: nullable(oneOf('drop', 'margin')),
   level: { ...integer, minimum: 0, maximum: 6 },
   find: string,
   replace: string,
   match: oneOf('one', 'all'),
+  mode: oneOf('character', 'paragraph', 'all'),
   blockIndexes,
   afterBlockIndex: { ...integer, minimum: -1 },
   kind: oneOf('bullet', 'number'),
   widthPx: patchNumber,
   heightPx: patchNumber,
+  rotationDegrees: nullable(integer),
+  flipHorizontal: boolean,
+  flipVertical: boolean,
+  zOrder: integer,
   type: string,
   args: string,
   result: string,
@@ -413,6 +581,23 @@ const properties: Record<string, Record<string, unknown>> = {
   name: string,
   scope: oneOf('all', 'SEQ', 'REF', 'DATE'),
   row: index,
+  rowEnd: index,
+  height: nullable(
+    object({ twips: { ...integer, minimum: 1 }, rule: oneOf('exact', 'atLeast') }, [
+      'twips',
+      'rule',
+    ]),
+  ),
+  allowBreak: boolean,
+  repeatHeader: boolean,
+  margins: edgeLengths,
+  distance: edgeLengths,
+  wrapText: boolean,
+  textDirection: nullable(oneOf('tbRl', 'btLr', 'tbRlV', 'lrTbV')),
+  autoFit: oneOf('contents', 'window', 'fixed'),
+  wrap: oneOf('none', 'left', 'right'),
+  floatXTwips: integer,
+  floatYTwips: integer,
   col: index,
   count: { ...integer, minimum: 1 },
   range: gridRange,
@@ -432,9 +617,26 @@ const properties: Record<string, Record<string, unknown>> = {
 }
 const tablePosition = { position: oneOf('before', 'after') }
 const fieldOverrides: Record<string, Record<string, Record<string, unknown>>> = {
+  setListLevel: { level: { ...integer, minimum: 0, maximum: 8 } },
+  setOutlineLevel: { level: { ...integer, minimum: 0, maximum: 9 } },
+  setTableFormat: { align: nullable(oneOf('left', 'center', 'right')) },
+  setShapeFormat: {
+    wrap: nullable(oneOf(...IMAGE_WRAP_MODES)),
+    outlineColor: patchString,
+    outlineWidthPx: patchNumber,
+    zOrder: integer,
+    xPx: number,
+    yPx: number,
+  },
   setImageProperties: { align: nullable(oneOf('left', 'center', 'right')) },
   setImageWrap: { wrap: nullable(oneOf(...IMAGE_WRAP_MODES)) },
-  setImagePosition: { xPx: number, yPx: number, relativeTo: oneOf(...IMAGE_POSITION_BASES) },
+  setImagePosition: {
+    xPx: number,
+    yPx: number,
+    relativeTo: oneOf(...IMAGE_POSITION_BASES),
+    horizontalAlignment: oneOf('left', 'center', 'right'),
+    verticalAlignment: oneOf('top', 'center', 'bottom'),
+  },
   insertTableRow: tablePosition,
   insertTableColumn: tablePosition,
   setTableCellFormat: {
