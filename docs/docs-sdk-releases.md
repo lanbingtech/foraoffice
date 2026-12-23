@@ -164,6 +164,13 @@ marks stay intact so formatting undo/redo survives saves. Different authored
 formatting, annotations, host-returned bytes and concurrent changes retain their
 existing protection; query fresh targets after saving.
 
+Unreleased Docs MCP formatting change: `query_document` accepts an optional
+body selection scope and returns authored and effective special indents with
+units and sources. `setParagraphFormat` adds typed character and length values,
+explicit zero, and restoration of inheritance. The signed twips
+`indentFirstLine` input remains supported and now correctly supersedes character
+units. The DOCX writer preserves unrelated indent components during the switch.
+
 The public contract is the [SDK guide](../apps/docs/sdk/README.md), its exported
 types and observed public behavior. During `0.x`, a minor version may contain a
 breaking public contract change. Patch versions are intended for compatible

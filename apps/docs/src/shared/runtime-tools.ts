@@ -21,11 +21,12 @@ export const DOCS_RUNTIME_TOOLS: AgentToolDef[] = [
   {
     name: 'query_document',
     description:
-      'Read a bounded current-content window with revision-bound mutation targets. For picture layout, use the images domain. It reports supported edit operations, occurrence IDs, authored dimensions and rendered page rectangles in CSS px when available. No image bytes are needed to inspect picture layout. Partial reads refresh only the body baseline. Continue using nextCursor; stale continuation requires a fresh query.',
+      'Read a bounded current-content window with revision-bound mutation targets. Body paragraphs report their authored and effective special indent, including unit and source. Set scope to "selection" for the captured action selection or the live selection if this is an ordinary connection. For picture layout, use the images domain. It reports supported edit operations, occurrence IDs, authored dimensions and rendered page rectangles in CSS px when available. No image bytes are needed to inspect picture layout. Partial reads refresh only the body baseline. Continue using nextCursor; stale continuation requires a fresh query.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
+        scope: { type: 'string', enum: ['document', 'selection'] },
         startBlockIndex: { type: 'integer', minimum: 0 },
         endBlockIndex: { type: 'integer', minimum: 0 },
         type: { type: 'string' },

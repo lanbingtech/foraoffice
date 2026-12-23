@@ -44,6 +44,7 @@ export type {
   DocsImagePageRect,
   DocsQueryItem,
   DocsQueryResult,
+  DocsSpecialIndent,
 } from '../shared/document-query'
 export type {
   DocsDraftInspection,

@@ -2,6 +2,7 @@ import { drawingGroupTranslations } from './drawing-group'
 // Modified for ForaOffice from GenOffice v0.12.852.
 import {
   mergePPrFormat,
+  readDirectSpecialIndent,
   mergeRPrModel,
   displayCharSpacingTwips,
   scanBody,
@@ -169,6 +170,30 @@ export function blocksToPmDoc(
       options,
       block.type === 'table' ? blocks.slice(i + 1) : [],
     )
+    if (node.attrs && ['paragraph', 'heading', 'listItem'].includes(block.type)) {
+      const direct = readDirectSpecialIndent(block.rawPPr ?? '')
+      const grid = sections?.find(
+        (section) =>
+          block.docxIndex != null &&
+          block.docxIndex >= section.firstBlockIndex &&
+          block.docxIndex <= section.lastBlockIndex,
+      )?.settings.docGrid
+      const gridTwips = grid?.type === 'linesAndChars' ? ((grid.charSpace ?? 0) / 4096) * 20 : 0
+      if (
+        Object.values(direct).some((value) => value !== undefined) ||
+        node.attrs.indentFirstLine != null ||
+        gridTwips
+      )
+        node.attrs.specialIndentOrigin = {
+          twips: node.attrs.indentFirstLine,
+          chars: node.attrs.indentFirstLineChars,
+          direct,
+          gridTwips,
+          hadCharacters: Boolean(
+            block.format?.charIndents?.firstLine || block.format?.charIndents?.hanging,
+          ),
+        }
+    }
     // Non-final section properties belong to this paragraph's closing mark.
     // Keep this source fact even when a detached runtime has no page-setup store.
     if (/<(?:[\w.-]+:)?sectPr(?:\s|>)/.test(block.rawPPr ?? block.originalXml ?? ''))
@@ -3442,7 +3467,7 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
         const source = original!.imageParagraph
           ? { ...original!, ...original!.imageParagraph }
           : original!
-        applyRawPPr(generated, source)
+        applyRawPPr(generated, source, node.attrs?.specialIndentMode != null)
         if (node.attrs?.sectionBoundary === false && generated.rawPPr)
           generated.rawPPr = withoutSectionProperties(generated.rawPPr)
       } else if (original) {
@@ -4136,7 +4161,11 @@ function withoutSectionProperties(rawPPr: string): string {
   return body.replace(/^<w:body(?=[\s>])/, '<w:pPr').replace(/<\/w:body>$/, '</w:pPr>')
 }
 
-function applyRawPPr(generated: GeneratedBlock, original: Block): void {
+function applyRawPPr(
+  generated: GeneratedBlock,
+  original: Block,
+  specialIndentEdited: boolean,
+): void {
   const structureSame =
     original.type === generated.type &&
     (original.level ?? null) === (generated.level ?? null) &&
@@ -4148,13 +4177,20 @@ function applyRawPPr(generated: GeneratedBlock, original: Block): void {
     // (w:firstLineChars="0"…), which only mergePPrFormat knows how to do —
     // the generator's plain rebuild would let the style indent win on reload
     if (
-      !original.format?.charIndents ||
       !structureSame ||
-      generated.type !== 'paragraph' ||
-      indentSame(original.format, generated.format)
+      (!specialIndentEdited &&
+        (!original.format?.charIndents ||
+          generated.type !== 'paragraph' ||
+          indentSame(original.format, generated.format)))
     )
       return
-    let built = mergePPrFormat('', generated.format, original.format)
+    let built = mergePPrFormat(
+      '',
+      generated.format,
+      original.format,
+      undefined,
+      specialIndentEdited,
+    )
     if (generated.pPrChange) built = setPPrChange(built, generated.pPrChange)
     generated.rawPPr = built
     return
@@ -4163,9 +4199,16 @@ function applyRawPPr(generated: GeneratedBlock, original: Block): void {
   const formatSame =
     JSON.stringify(normalizedFormat(original.format)) ===
     JSON.stringify(normalizedFormat(generated.format))
-  let rawPPr = formatSame
-    ? original.rawPPr
-    : mergePPrFormat(original.rawPPr, generated.format, original.format)
+  let rawPPr =
+    formatSame && !specialIndentEdited
+      ? original.rawPPr
+      : mergePPrFormat(
+          original.rawPPr,
+          generated.format,
+          original.format,
+          undefined,
+          specialIndentEdited,
+        )
   // Strip pPrChange when the user accepted/rejected it (pPrChange: null in generated block)
   if (generated.pPrChange === null && original.pPrChangeInfo !== undefined) {
     rawPPr = stripPPrChange(rawPPr)
@@ -4216,7 +4259,8 @@ function nodeFormat(node: PmNode): ParaFormat | undefined {
   // 0 kept: an explicit w:left="0" overrides a numbering-level indent
   if (node.attrs?.indentLeft != null) format.indentLeft = Number(node.attrs.indentLeft)
   if (node.attrs?.indentRight != null) format.indentRight = Number(node.attrs.indentRight)
-  if (node.attrs?.indentFirstLine != null)
+  const inheritsSpecialIndent = node.attrs?.specialIndentMode === 'inherit'
+  if (!inheritsSpecialIndent && node.attrs?.indentFirstLine != null)
     format.indentFirstLine = Number(node.attrs.indentFirstLine)
   // the character-unit special indent rides along its twips twin and is written
   // as w:firstLineChars next to it (Word prefers the character unit on reload).
@@ -4231,7 +4275,7 @@ function nodeFormat(node: PmNode): ParaFormat | undefined {
   // the direct one, so every style-inherited paragraph looked edited and an
   // untouched document came back carrying a frozen direct indent.
   const firstLineChars = Number(node.attrs?.indentFirstLineChars ?? NaN)
-  if (Number.isFinite(firstLineChars) && firstLineChars >= 0) {
+  if (!inheritsSpecialIndent && Number.isFinite(firstLineChars) && firstLineChars >= 0) {
     format.charIndents = { ...format.charIndents, firstLine: firstLineChars }
     format.directCharIndents = { ...format.directCharIndents, firstLine: firstLineChars }
   }

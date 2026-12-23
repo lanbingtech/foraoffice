@@ -5,6 +5,7 @@ import {
   IMAGE_KEYS,
   IMAGE_POSITION_BASES,
   IMAGE_WRAP_MODES,
+  type SpecialIndentSpec,
 } from '../../shared/op-contracts'
 import { checkPlaceholders, placeholderSource, REDACT_MARK } from './redact'
 import type { Editor } from '@tiptap/core'
@@ -25,6 +26,10 @@ import type { DocsEngineTarget } from '../../shared/document-query'
 import { describeStructureDeletion, inventoryStructures } from './structure-inventory'
 import type { DocsStructurePlan } from '../../shared/structure-plan'
 import { EMU_PER_PX } from '../editor/anchor-geometry'
+import {
+  paragraphFormatContext,
+  paragraphSpecialIndentPatch,
+} from '../editor/special-indent-format'
 import {
   canEditBodyPicture,
   inlineParagraphOf,
@@ -88,6 +93,7 @@ export interface ParagraphFields {
   indentRight?: number | null
   /** twips; positive = first-line indent, negative = hanging indent */
   indentFirstLine?: number | null
+  specialIndent?: SpecialIndentSpec
   spaceBefore?: number | null
   spaceAfter?: number | null
   pageBreakBefore?: boolean
@@ -367,6 +373,30 @@ function validateParagraphFields(op: Op, where: string): string | null {
     if (op[k] !== undefined && !isNumberOrNull(op[k]))
       return `${where}: ${k} must be a number or null`
   }
+  if (op.specialIndent !== undefined) {
+    if (op.indentFirstLine !== undefined)
+      return `${where}: specify specialIndent or indentFirstLine, not both`
+    const spec = op.specialIndent as Partial<{ kind: string; unit: string; value: number }> | null
+    if (!spec || typeof spec !== 'object') return `${where}: specialIndent must be an object`
+    if (spec.kind === 'inherit' || spec.kind === 'none') {
+      if (Object.keys(spec).length !== 1) return `${where}: ${spec.kind} takes no unit or value`
+    } else {
+      const value = spec.value
+      if (
+        Object.keys(spec).length !== 3 ||
+        (spec.kind !== 'firstLine' && spec.kind !== 'hanging') ||
+        typeof value !== 'number' ||
+        !(value > 0) ||
+        (spec.unit === 'twips'
+          ? !Number.isSafeInteger(value)
+          : spec.unit !== 'characters' ||
+            spec.kind !== 'firstLine' ||
+            value > Number.MAX_SAFE_INTEGER / 100 ||
+            Number(value.toFixed(2)) !== value)
+      )
+        return `${where}: use a positive whole twip length or a first-line character count with up to two decimal places`
+    }
+  }
   if (op.pageBreakBefore !== undefined && typeof op.pageBreakBefore !== 'boolean') {
     return `${where}: pageBreakBefore must be a boolean`
   }
@@ -585,6 +615,7 @@ function applyParagraphPatch(
   op: Op,
   patch: Record<string, unknown>,
   imageAlign?: unknown,
+  paragraphPatch?: (paragraph: PmDocNode, body: boolean) => Record<string, unknown>,
 ): OpResult {
   const { tr, ctx, sel } = env
   const target = targetOf(op)
@@ -608,10 +639,13 @@ function applyParagraphPatch(
       continue
     }
     for (const p of paragraphsIn(b, scoped)) {
-      const attrs = { ...p.node.attrs, ...patch }
+      const fields = paragraphPatch
+        ? { ...patch, ...paragraphPatch(p.node, p.node === b.node) }
+        : patch
+      const attrs = { ...p.node.attrs, ...fields }
       if (Array.isArray(patch.tabStops))
         attrs.tabStops = mergeTabStopsAttr(p.node.attrs.tabStops, patch.tabStops as TabStop[])
-      const dirty = Object.keys(patch).some((k) => attrs[k] !== p.node.attrs[k])
+      const dirty = Object.keys(fields).some((k) => attrs[k] !== p.node.attrs[k])
       if (!dirty) continue
       tr.setNodeMarkup(p.pos, undefined, changedAttrs(ctx, attrs))
       changed++
@@ -713,14 +747,24 @@ function runSetParagraphFormat(op: Op, env: RunEnv): OpResult {
     if (k === 'shadingFill') patch.shadingFill = normalizeHex(op.shadingFill, op.op, 'shadingFill')
     else if (k === 'pageBreakBefore') patch.pageBreakBefore = op.pageBreakBefore === true
     else if (k === 'tabs') patch.tabStops = tabSpecsToStops(op.tabs as TabSpec[] | null)
-    else patch[k] = op[k] ?? null
+    else if (k !== 'indentFirstLine' && k !== 'specialIndent') patch[k] = op[k] ?? null
   }
-  return applyParagraphPatch(env, op, patch)
+  const indent = (op.specialIndent ?? op.indentFirstLine) as
+    SpecialIndentSpec | number | null | undefined
+  if (indent === undefined) return applyParagraphPatch(env, op, patch)
+  const context = paragraphFormatContext(env.editor)
+  return applyParagraphPatch(env, op, patch, undefined, (paragraph, body) => {
+    if (body) return paragraphSpecialIndentPatch(paragraph, context, indent)
+    if (op.specialIndent !== undefined)
+      throw new Error('specialIndent requires a body paragraph target')
+    return { indentFirstLine: indent }
+  })
 }
 
 /** UI: raw paragraph attrs (any schema attr, e.g. lineRule / tabStops / dropCap); align also lands on images */
 function runSetParagraphAttrs(op: Op, env: RunEnv): OpResult {
   const attrs = { ...(op.attrs as Record<string, unknown>) }
+  if ('indentFirstLine' in attrs || 'indentFirstLineChars' in attrs) attrs.specialIndentMode = null
   return applyParagraphPatch(env, op, attrs, 'align' in attrs ? attrs.align : undefined)
 }
 

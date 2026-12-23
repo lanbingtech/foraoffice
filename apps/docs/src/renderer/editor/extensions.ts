@@ -347,6 +347,10 @@ const anchorAttrs = directlyRenderedAttributes({
    *  indent as a character unit — rescales with the first run's font size
    *  (issue #1892); indentFirstLine carries the resolved twips twin */
   indentFirstLineChars: { default: null as number | null },
+  /** Original declaration and the model values it produced. The twips value alone can include inheritance. */
+  specialIndentOrigin: { default: null },
+  /** Inherited display values remain available for layout without becoming direct DOCX properties. */
+  specialIndentMode: { default: null as 'direct' | 'inherit' | null },
   spaceBefore: { default: null as number | null },
   spaceAfter: { default: null as number | null },
   /** w:beforeAutospacing / w:afterAutospacing: Word's HTML auto spacing (14pt) replaces

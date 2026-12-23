@@ -16,6 +16,7 @@ export const PARA_KEYS = [
   'indentLeft',
   'indentRight',
   'indentFirstLine',
+  'specialIndent',
   'spaceBefore',
   'spaceAfter',
   'pageBreakBefore',
@@ -42,6 +43,11 @@ export const IMAGE_WRAP_MODES = [
 ] as const
 export const IMAGE_POSITION_BASES = ['paragraph', 'page', 'margin'] as const
 
+export type SpecialIndentSpec =
+  | { kind: 'firstLine'; unit: 'characters' | 'twips'; value: number }
+  | { kind: 'hanging'; unit: 'twips'; value: number }
+  | { kind: 'none' | 'inherit' }
+
 export const OP_CONTRACTS = {
   setFont: {
     name: 'setFont',
@@ -58,7 +64,7 @@ export const OP_CONTRACTS = {
   setParagraphFormat: {
     name: 'setParagraphFormat',
     signature:
-      '{ op: "setParagraphFormat", target, align?: "left"|"center"|"right"|"justify"|null, lineSpacing?, indentLeft?, indentRight?, indentFirstLine?, spaceBefore?, spaceAfter?, pageBreakBefore?: boolean, shadingFill?: "#RRGGBB"|null, borders?: subset of "tblr"|null, tabs?: [{ pos: twips|"6.5in", align?: "left"|"center"|"right"|"decimal"|"bar", leader?: "none"|"dot"|"hyphen"|"underscore"|"middleDot", clear?: true }]|null }  // paragraph format of the targeted blocks (whole blocks, even for a partial selection); lengths in twips, lineSpacing as a multiple; indentFirstLine positive = first-line indent, negative = hanging; a two-character CJK indent ≈ font size in pt × 40 twips; tabs replaces the paragraph\'s own stops ([] / null clears them, clear: true cancels a style stop); a tab character in HTML is <span data-tab></span>',
+      '{ op: "setParagraphFormat", target, align?: "left"|"center"|"right"|"justify"|null, lineSpacing?, indentLeft?, indentRight?, indentFirstLine?, specialIndent?: { kind: "firstLine"|"hanging", unit: "twips"|"characters", value: number }|{ kind: "none"|"inherit" }, spaceBefore?, spaceAfter?, pageBreakBefore?: boolean, shadingFill?: "#RRGGBB"|null, borders?: subset of "tblr"|null, tabs?: [{ pos: twips|"6.5in", align?: "left"|"center"|"right"|"decimal"|"bar", leader?: "none"|"dot"|"hyphen"|"underscore"|"middleDot", clear?: true }]|null }  // lengths in twips, lineSpacing as a multiple. For body paragraphs use specialIndent with value 2 and unit "characters" for a two-character first-line indent. Hanging uses twips. None explicitly sets zero; inherit removes the paragraph override. Use at most one of specialIndent or legacy indentFirstLine (positive first-line, negative hanging, in twips). Tabs replaces the paragraph\'s own stops ([] / null clears them, clear: true cancels a style stop); a tab character in HTML is <span data-tab></span>',
     keys: PARA_KEYS,
     target: 'required',
   },
@@ -379,6 +385,27 @@ const properties: Record<string, Record<string, unknown>> = {
   indentLeft: patchNumber,
   indentRight: patchNumber,
   indentFirstLine: patchNumber,
+  specialIndent: {
+    oneOf: [
+      object(
+        {
+          kind: { const: 'firstLine' },
+          unit: { const: 'characters' },
+          value: { type: 'number', exclusiveMinimum: 0 },
+        },
+        ['kind', 'unit', 'value'],
+      ),
+      object(
+        {
+          kind: oneOf('firstLine', 'hanging'),
+          unit: { const: 'twips' },
+          value: { type: 'integer', minimum: 1 },
+        },
+        ['kind', 'unit', 'value'],
+      ),
+      object({ kind: oneOf('none', 'inherit') }, ['kind']),
+    ],
+  },
   spaceBefore: patchNumber,
   spaceAfter: patchNumber,
   pageBreakBefore: boolean,

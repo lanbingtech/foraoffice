@@ -664,14 +664,21 @@ export function createDocsRuntime(bindings: DocsRuntimeBindings): DocsRuntime {
             )
           if (call.name === 'query_document') {
             try {
+              const selection =
+                call.input.scope === 'selection'
+                  ? capturedSelection
+                    ? frozen
+                    : { scope: getSelectionScope(doc.editor), doc: doc.editor.state.doc }
+                  : null
               const result = queryDocument(
                 doc.editor,
                 boundState.documentId,
                 boundState.revision,
-                call.input,
+                selection ? { ...call.input, selectedBlocks: selection.scope } : call.input,
                 doc,
                 queryContinuations,
               )
+              if (selection) frozen = selection
               seen = doc.editor.state.doc
               markDocSeen(doc.editor)
               return { output: JSON.stringify(result), summary: 'Document query', mutated: false }

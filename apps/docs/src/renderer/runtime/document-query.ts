@@ -11,6 +11,8 @@ import { canEditBodyPicture, describePictureLayout } from '../editor/picture-lay
 import { IMAGE_POSITION_BASES } from '../../shared/op-contracts'
 import { imageOccurrenceId } from './image-occurrence'
 import { measureImagePageRect } from './image-page-layout'
+import { paragraphFormatContext, specialIndentForParagraph } from '../editor/special-indent-format'
+import type { SelectionScope } from '../ai/protocol'
 
 /** Serializer coordinates remain source-grid coordinates when deleted rows are omitted. */
 function cellHtml(table: HTMLTableElement | null, row: number, col: number): string | undefined {
@@ -23,6 +25,9 @@ function cellHtml(table: HTMLTableElement | null, row: number, col: number): str
 }
 
 export interface QueryWindow {
+  scope?: 'document' | 'selection'
+  /** Internal range fixed when issuing a selection query and its continuations. */
+  selectedBlocks?: Pick<SelectionScope, 'startIndex' | 'endIndex'>
   /** Internal continuation window; initial public requests start at zero. */
   structureOffset?: number
   /** A structure continuation stays on its original physical cell. */
@@ -106,6 +111,16 @@ export function queryDocument(
     query = cursor.query
     offset = cursor.offset
   }
+  if (query.scope === 'selection') {
+    if (!query.selectedBlocks || (query.domain && query.domain !== 'body'))
+      throw new Error('Selection scope requires a current body selection')
+    query = {
+      ...query,
+      startBlockIndex: Math.max(query.startBlockIndex ?? 0, query.selectedBlocks.startIndex),
+      endBlockIndex: Math.min(query.endBlockIndex ?? Infinity, query.selectedBlocks.endIndex),
+    }
+  }
+  const paragraphContext = paragraphFormatContext(editor)
   const limit = query.limit ?? 20
   const maxChars = query.maxItemChars ?? 2000
   if (
@@ -405,6 +420,10 @@ export function queryDocument(
     }
     if (query.domain && query.domain !== 'body') return
     const structures = inventoryStructures(editor.state.doc, pos, pos + node.nodeSize)
+    const paragraph = ['docParagraph', 'docHeading', 'docListItem'].includes(node.type.name)
+    const format = paragraph
+      ? { specialIndent: specialIndentForParagraph(node, paragraphContext) }
+      : undefined
     add({
       target: {
         kind: 'block',
@@ -417,10 +436,16 @@ export function queryDocument(
       blockIndex: index,
       html,
       complete: html.length <= maxChars,
+      ...(format && { format }),
       supportedOperations:
         node.type.name === 'docProtected'
           ? ['deleteBlocks']
-          : ['setFont', 'findReplace', 'deleteBlocks'],
+          : [
+              'setFont',
+              'findReplace',
+              'deleteBlocks',
+              ...(paragraph ? ['setParagraphFormat'] : []),
+            ],
       structures: structures
         .slice(query.structureOffset ?? 0, (query.structureOffset ?? 0) + 32)
         .map((item) => ({ ...item, id: `structure:${documentId}:${revision}:${item.id}` })),

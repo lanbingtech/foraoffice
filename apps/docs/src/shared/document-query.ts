@@ -61,6 +61,7 @@ export interface DocsQueryItem {
   html: string
   complete: boolean
   supportedOperations: string[]
+  format?: { specialIndent: DocsSpecialIndent }
   mediaRef?: string
   /** Opaque occurrence ID within the live document generation. Use target for writes. */
   imageId?: string
@@ -77,6 +78,23 @@ export interface DocsQueryItem {
   structures?: Array<{ id: string; kind: string; from: number; to: number }>
   structuresComplete?: boolean
   structuresPage?: { offset: number; complete: boolean; nextCursor?: string }
+}
+
+export interface DocsSpecialIndent {
+  /** Authored special indent. Both units can appear in the original DOCX. Zero cancels a character declaration. */
+  direct: {
+    firstLineTwips?: number
+    firstLineChars?: number
+    hangingChars?: number
+  } | null
+  effective: {
+    twips: number
+    source:
+      'direct' | 'numbering' | 'paraStyle' | 'charStyle' | 'tableStyle' | 'docDefaults' | 'builtin'
+  } & (
+    | { kind: 'none' }
+    | { kind: 'firstLine' | 'hanging'; unit: 'characters' | 'twips'; value: number }
+  )
 }
 
 export interface DocsQueryResult {

@@ -1596,13 +1596,14 @@ function formatPPrChildren(format: ParaFormat | undefined): PPrChild[] {
   // a character-unit special indent rides along its twips twin (Word writes
   // both; the *Chars attribute wins and rescales with the first run's size —
   // CJK "first line: 2 characters", issue #1892)
-  if (format.charIndents?.firstLine !== undefined)
+  if (format.charIndents?.firstLine)
     indAttrs.push(`w:firstLineChars="${Math.round(format.charIndents.firstLine)}"`)
   if (format.indentFirstLine !== undefined) {
     if (format.indentFirstLine >= 0)
       indAttrs.push(`w:firstLine="${Math.round(format.indentFirstLine)}"`)
     else indAttrs.push(`w:hanging="${Math.round(-format.indentFirstLine)}"`)
   }
+  if (format.charIndents?.firstLine === 0) indAttrs.push('w:firstLineChars="0"')
   if (indAttrs.length > 0) out.push({ name: 'w:ind', xml: `<w:ind ${indAttrs.join(' ')}/>` })
   if (format.align) {
     let jc: string = format.align === 'justify' ? 'both' : format.align
@@ -2045,7 +2046,24 @@ const CELL_MODELED_ATTR_GROUPS: Record<
 }
 
 function elementAttrs(xml: string): Array<[string, string]> {
-  return [...xml.matchAll(/([\w:]+)="([^"]*)"/g)].map((m) => [m[1], m[2]])
+  return [...xml.matchAll(/([\w:]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)].map((m) => [
+    m[1],
+    m[2] ?? m[3].replace(/"/g, '&quot;'),
+  ])
+}
+
+function mergedElementAttrs(
+  tag: string,
+  rawEl: string | undefined,
+  freshEl: string | undefined,
+  rebuilt: ReadonlySet<string>,
+): string | undefined {
+  const fresh = elementAttrs(freshEl ?? '').filter(([name]) => rebuilt.has(name))
+  const kept = elementAttrs(rawEl ?? '').filter(([name]) => !rebuilt.has(name))
+  const attrs = [...fresh, ...kept]
+  return attrs.length
+    ? `<${tag} ${attrs.map(([name, value]) => `${name}="${value}"`).join(' ')}/>`
+    : undefined
 }
 
 /** replace one self-closing pPr child by attribute merge: the groups in
@@ -2060,12 +2078,8 @@ function mergeCellElementAttrs(
 ): string {
   const elRe = new RegExp(`<${tag}(?:\\s[^>]*)?/>`)
   const rawEl = elRe.exec(pPr)?.[0]
-  const fresh = elementAttrs(freshEl ?? '').filter(([n]) => rebuilt.has(n))
-  const freshNames = new Set(fresh.map(([n]) => n))
-  const kept = elementAttrs(rawEl ?? '').filter(([n]) => !rebuilt.has(n) && !freshNames.has(n))
-  const attrs = [...fresh, ...kept]
-  if (attrs.length === 0) return rawEl ? pPr.replace(rawEl, '') : pPr
-  const merged = `<${tag} ${attrs.map(([n, v]) => `${n}="${v}"`).join(' ')}/>`
+  const merged = mergedElementAttrs(tag, rawEl, freshEl, rebuilt)
+  if (!merged) return rawEl ? pPr.replace(rawEl, '') : pPr
   if (rawEl) return pPr.replace(rawEl, merged)
   const open = /^<w:pPr(?: [^>]*)?>/.exec(pPr)?.[0] ?? '<w:pPr>'
   const inner = pPr.startsWith(open) ? pPr.slice(open.length, pPr.length - '</w:pPr>'.length) : ''
@@ -2134,8 +2148,12 @@ export function mergePPrFormat(
   original?: ParaFormat,
   /** restrict the managed groups (others keep their raw bytes whatever the format says) */
   onlyTags?: ReadonlySet<string>,
+  /** Special-indent edits explicitly manage both units and leave the side indents alone unless specified. */
+  specialIndentEdited = false,
 ): string {
   const open = /^<w:pPr(?: [^>]*)?>/.exec(rawPPr)?.[0]
+  const rawChildren = open ? splitXmlChildren(rawPPr.slice(open.length, -'</w:pPr>'.length)) : []
+  const rawOf = (tag: string) => rawChildren.find((child) => child.name === tag)?.xml
   const fresh = formatPPrChildren(format)
   // an indent edit on a paragraph laid out with character-unit indents: the
   // twips-only rebuild also cancels the components the edit drops
@@ -2145,7 +2163,9 @@ export function mergePPrFormat(
   const originalChars =
     original && !sameIndent(original, format ?? {}) ? savedCharIndents(rawPPr, original) : undefined
   if (originalChars) {
-    const cancel = charIndentCancelAttrs(originalChars, format)
+    const cancel = charIndentCancelAttrs(originalChars, format).filter(
+      (attr) => !specialIndentEdited || /^w:(left|right)Chars=/.test(attr),
+    )
     if (cancel.length > 0) {
       const at = fresh.findIndex((c) => c.name === 'w:ind')
       const xml =
@@ -2156,6 +2176,18 @@ export function mergePPrFormat(
       else fresh[at] = { name: 'w:ind', xml }
     }
   }
+  if (specialIndentEdited) {
+    const [left, right, special] = CELL_MODELED_ATTR_GROUPS['w:ind']
+    const rebuilt = new Set(special.attrs)
+    for (const side of [left, right]) {
+      if (side.fields.some((field) => original?.[field] !== format?.[field]))
+        for (const name of side.attrs) rebuilt.add(name)
+    }
+    const at = fresh.findIndex((child) => child.name === 'w:ind')
+    const xml = mergedElementAttrs('w:ind', rawOf('w:ind'), fresh[at]?.xml, rebuilt)
+    if (at >= 0) fresh.splice(at, 1)
+    if (xml) fresh.push({ name: 'w:ind', xml })
+  }
   if (!open) {
     // '<w:pPr/>' or unrecognized: rebuild from the format model alone, in schema order
     // (formatPPrChildren emits by concern, and CT_PPr order is not optional)
@@ -2164,7 +2196,6 @@ export function mergePPrFormat(
     )
     return sorted.length > 0 ? `<w:pPr>${sorted.map((c) => c.xml).join('')}</w:pPr>` : ''
   }
-  const inner = rawPPr.slice(open.length, rawPPr.length - '</w:pPr>'.length)
   // build set of managed tags for this format (base + conditional)
   const managedTags = new Set(FORMAT_MANAGED_TAGS)
   if (format?.tabStops !== undefined) managedTags.add('w:tabs')
@@ -2188,10 +2219,12 @@ export function mergePPrFormat(
   )
     managedTags.add('w:rPr')
   if (onlyTags) for (const tag of [...managedTags]) if (!onlyTags.has(tag)) managedTags.delete(tag)
-  const rawChildren = splitXmlChildren(inner)
-  const rawOf = (tag: string) => rawChildren.find((c) => c.name === tag)?.xml
   const rebuilt = new Set(
-    [...managedTags].filter((tag) => !pprGroupUnchanged(tag, rawOf(tag), format ?? {}, original)),
+    [...managedTags].filter(
+      (tag) =>
+        (tag === 'w:ind' && specialIndentEdited) ||
+        !pprGroupUnchanged(tag, rawOf(tag), format ?? {}, original),
+    ),
   )
   const rank = (n: string) => PPR_CHILD_ORDER.indexOf(n)
   // the interleave below walks freshOut once with a monotonic index, so it has to arrive in

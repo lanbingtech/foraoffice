@@ -1139,6 +1139,30 @@ does not grant deletion authority.
 Section and header/footer/textbox items use `engineTarget: item.target` on
 `set_page_setup` or `set_header_footer`; explicit address parameters must agree.
 
+#### Paragraph first-line and hanging indents
+
+Use `query_document` over the body. `scope: "selection"` filters to the captured
+action selection, or to the live selection for an ordinary document connection.
+The result includes whole affected paragraphs and their revision-bound targets.
+Each paragraph returns `format.specialIndent`. Its `direct` object lists the
+authored special indent, including a length twin when present and a zero
+character value when it explicitly cancels inheritance. `direct: null` means
+the paragraph has no override. `effective` identifies the kind, winning unit,
+value and source. Its signed `twips` is negative for hanging. Character values
+are in characters, so `2` is two characters even when the effective length
+differs between paragraphs.
+
+To set a two-character first-line indent, call `apply_ops` with
+`setParagraphFormat`, a target from the query, and
+`specialIndent: { kind: "firstLine", unit: "characters", value: 2 }`.
+First-line and hanging lengths accept positive whole values with `unit: "twips"`.
+`specialIndent: { kind: "none" }` explicitly sets zero.
+`specialIndent: { kind: "inherit" }` removes the paragraph's override.
+Specify one of `specialIndent` and the existing signed `indentFirstLine` field.
+An absolute length supersedes a prior character indent. Other paragraph fields
+are patched only when provided. Check `committed` and the receipt, then save
+through `save_document` or `client.save()` for a persisted result.
+
 For existing pictures, `query_document` with `domain: "images"` returns
 `imageLayout` without fetching media. Sizes are document extents in CSS px
 before zoom, rotation or viewport fitting. A missing size is `null`, not zero

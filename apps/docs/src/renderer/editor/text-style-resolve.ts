@@ -1,4 +1,5 @@
 import type { Editor } from '@tiptap/core'
+import type { Node } from '@tiptap/pm/model'
 import type { DocDefaults, StyleInfo } from '@genoffice/docx-engine'
 
 const TEXT_BLOCK_TYPES = new Set(['docParagraph', 'docHeading', 'docListItem'])
@@ -84,6 +85,35 @@ function defaultParagraphStyle(styles: Map<string, StyleInfo> | undefined) {
     [...(styles?.values() ?? [])].find((style) => style.type === 'paragraph' && style.isDefault) ??
     styles?.get('Normal')
   )
+}
+
+/** Special indents use the first text run's size, not the caret's current formatting. */
+export function paragraphIndentCharUnits(
+  paragraph: Node,
+  styles: Map<string, StyleInfo> | undefined,
+  defaults: DocDefaults | undefined,
+  gridTwips = 0,
+) {
+  let first: Node | undefined
+  paragraph.descendants((node) => {
+    if (first) return false
+    if (node.isText) first = node
+    return !first
+  })
+  const mark = first?.marks.find((mark) => mark.type.name === 'docTextStyle')?.attrs ?? {}
+  const normal = defaultParagraphStyle(styles)
+  const normalSize = normal?.display?.sizeHalfPoints ?? defaults?.sizeHalfPoints ?? 20
+  const size =
+    runSizeHalfPoints(
+      first ? mark : { sizeHalfPoints: paragraph.attrs.emptyRunSize },
+      paragraph.attrs.styleId ?? normal?.styleId,
+      styles,
+      undefined,
+    ) ?? normalSize
+  return {
+    run: size * 10 + (Number(mark.charSpacingTwips) || 0) + gridTwips,
+    normal: normalSize * 10 + gridTwips,
+  }
 }
 
 function styleEastAsiaFont(display: StyleInfo['display']): string | undefined {
