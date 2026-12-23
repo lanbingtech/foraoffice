@@ -1,5 +1,8 @@
 // Modified for ForaOffice: reliable document targeting and portable inspection.
 import type { Editor } from '@tiptap/core'
+import { hasDeletionRevision } from '../ai/doc-utils'
+import { executeStoryFormatting, isStoryFormatTarget } from '../editor/story-format'
+import { executeHfPictureFormatting, isHfPictureFormatTarget } from '../ai/header-footer-access'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import type { Transaction } from '@tiptap/pm/state'
 import { closeHistory } from '@tiptap/pm/history'
@@ -120,6 +123,7 @@ function stateVersionOf(doc: RuntimeDocument | null | undefined): unknown {
   return JSON.stringify({
     headerFooter: doc.headerFooter?.read(),
     pages: doc.pageSetup?.list(),
+    pageFormat: doc.pageSetup?.documentFormat?.(),
     comments: doc.comments?.list(),
     footnotes: doc.notes?.list('footnote'),
     endnotes: doc.notes?.list('endnote'),
@@ -736,6 +740,7 @@ export function createDocsRuntime(bindings: DocsRuntimeBindings): DocsRuntime {
               )
             for (const target of resolvedTargets) {
               if (target.expectedHtml === undefined) continue
+              if (isStoryFormatTarget(target) || isHfPictureFormatTarget(target)) continue
               if (projectedTargetHtml(doc.editor, target) !== target.expectedHtml)
                 return failure(
                   'Engine target content precondition failed; query_document again.',
@@ -809,7 +814,47 @@ export function createDocsRuntime(bindings: DocsRuntimeBindings): DocsRuntime {
           } catch (error) {
             return failure(error instanceof Error ? error.message : String(error), 'stale_target')
           }
-          if (call.input.engineTarget !== undefined) {
+          if (call.name === 'set_list_numbering') {
+            const target = call.input.engineTarget as DocsEngineTarget
+            if (
+              target?.documentId !== boundState.documentId ||
+              target.revision !== boundState.revision
+            )
+              return failure('Stale list target; query_document again.', 'stale_target')
+            const from = target.range?.from
+            const body = doc.editor.state.doc
+            if (!Number.isSafeInteger(from) || from < 0 || from >= body.content.size)
+              return failure('Invalid list item position.', 'invalid_input')
+            const position = body.resolve(from)
+            const item = body.nodeAt(from)
+            const types =
+              call.input.mode === 'apply' ? ['docParagraph', 'docListItem'] : ['docListItem']
+            if (
+              position.depth !== 0 ||
+              !item ||
+              !types.includes(item.type.name) ||
+              target.expectedType !== item.type.name ||
+              target.range.to !== from + item.nodeSize ||
+              target.kind !== 'block' ||
+              target.address ||
+              target.cell ||
+              hasDeletionRevision(item)
+            )
+              return failure(
+                'The target must be an eligible top-level paragraph or list item.',
+                'invalid_input',
+              )
+            if (
+              target.expectedHtml !== undefined &&
+              projectedTargetHtml(doc.editor, target) !== target.expectedHtml
+            )
+              return failure(
+                'List item content precondition failed; query_document again.',
+                'invalid_input',
+              )
+            resolvedTargets = [target]
+            call = { ...call, input: { ...call.input, blockIndex: position.index(0) } }
+          } else if (call.input.engineTarget !== undefined) {
             const target = call.input.engineTarget as DocsEngineTarget
             if (
               target.documentId !== boundState.documentId ||
@@ -1035,8 +1080,9 @@ export function createDocsRuntime(bindings: DocsRuntimeBindings): DocsRuntime {
           const stateWasCurrent = seenState === doc.stateVersion
           const writesDocument =
             !(
-              ['apply_ops', 'replace_blocks', 'replace_selection'].includes(call.name) &&
-              call.input.dryRun === true
+              ['apply_ops', 'replace_blocks', 'replace_selection', 'set_list_numbering'].includes(
+                call.name,
+              ) && call.input.dryRun === true
             ) &&
             !DOCS_READ_TOOLS.has(call.name) &&
             !DOCS_DRAFT_CONTROLS.has(call.name) &&
@@ -1075,6 +1121,37 @@ export function createDocsRuntime(bindings: DocsRuntimeBindings): DocsRuntime {
             }
           if (hasActiveDocumentDraft(doc.editor) && !isDraftTool && !DOCS_READ_TOOLS.has(call.name))
             return failure('Settle the active document draft before editing')
+          if (
+            call.name === 'apply_ops' &&
+            Array.isArray(call.input.ops) &&
+            resolvedTargets.some(
+              (target) => isStoryFormatTarget(target) || isHfPictureFormatTarget(target),
+            )
+          ) {
+            const dryRun = call.input.dryRun === true
+            const ops = call.input.ops
+            const outcome = ownApply(() =>
+              resolvedTargets.some(isHfPictureFormatTarget)
+                ? executeHfPictureFormatting(doc.headerFooter, ops, dryRun)
+                : executeStoryFormatting(doc, ops, boundState, dryRun),
+            )
+            if (!outcome.ok)
+              return failure(outcome.error ?? 'Story formatting failed.', 'invalid_input')
+            operationResults = outcome.previewResults ?? outcome.results
+            const changed = !dryRun && outcome.results.some((result) => result.changed > 0)
+            if (changed) {
+              seen = doc.editor.state.doc
+              seenState = stateVersionOf(bindings.current())
+              markDocSeen(doc.editor)
+            }
+            return {
+              output: dryRun ? 'Story format preview validated.' : outcome.summary,
+              summary: 'Story formatting',
+              mutated: changed,
+              matchCount: outcome.results.reduce((sum, result) => sum + result.matched, 0),
+              changeCount: outcome.results.reduce((sum, result) => sum + result.changed, 0),
+            }
+          }
           if (structurePlan) {
             operationResults = [
               {
@@ -1131,13 +1208,21 @@ export function createDocsRuntime(bindings: DocsRuntimeBindings): DocsRuntime {
             'delete_comment',
             'edit_note',
           ].includes(call.name)
-          let changesHistory = !DOCS_READ_TOOLS.has(call.name) && !storeOnly && !isDraftTool
+          let changesHistory =
+            !DOCS_READ_TOOLS.has(call.name) &&
+            !storeOnly &&
+            !isDraftTool &&
+            !(
+              call.name === 'set_list_numbering' &&
+              (call.input.dryRun || call.input.mode === 'editLevel')
+            )
           if (call.name === 'apply_ops') {
             const preview = executeOps(doc.editor, call.input.ops, {
               numIds: doc.numIds,
               track: doc.track,
               selection: frozen?.doc === doc.editor.state.doc ? frozen.scope : null,
               styles: doc.extras?.styles,
+              pageSetup: doc.pageSetup,
               dryRun: true,
               engineEpoch: boundState,
             })
@@ -1176,6 +1261,7 @@ export function createDocsRuntime(bindings: DocsRuntimeBindings): DocsRuntime {
                           track: doc.track,
                           selection: frozen?.doc === doc.editor.state.doc ? frozen.scope : null,
                           styles: doc.extras?.styles,
+                          pageSetup: doc.pageSetup,
                           dryRun: call.input.dryRun === true,
                           engineEpoch: boundState,
                         })
@@ -1376,8 +1462,12 @@ export function createDocsRuntime(bindings: DocsRuntimeBindings): DocsRuntime {
                       ? changed
                         ? 'failure-after-commit'
                         : 'rejected'
-                      : ['apply_ops', 'replace_blocks', 'replace_selection'].includes(call.name) &&
-                          call.input.dryRun === true
+                      : [
+                            'apply_ops',
+                            'replace_blocks',
+                            'replace_selection',
+                            'set_list_numbering',
+                          ].includes(call.name) && call.input.dryRun === true
                         ? 'preview'
                         : changed
                           ? 'applied'

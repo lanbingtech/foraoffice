@@ -516,7 +516,7 @@ export function applySectionSettings(sectPrXml: string, settings: SectionSetting
     const pgMar =
       `<w:pgMar w:top="${settings.marginTop - (settings.gutterAtTop ? gutter : 0)}" w:right="${settings.marginRight}"` +
       ` w:bottom="${settings.marginBottom}" w:left="${settings.marginLeft - (settings.gutterAtTop ? 0 : gutter)}"` +
-      ` w:header="708" w:footer="708" w:gutter="${gutter}"/>`
+      ` w:header="${settings.headerDist ?? 708}" w:footer="${settings.footerDist ?? 708}" w:gutter="${gutter}"/>`
     xml = xml.replace(/<\/w:sectPr>/, `${pgMar}</w:sectPr>`)
   }
 

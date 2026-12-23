@@ -63,6 +63,7 @@ import {
   type TableCell,
   type TableModel,
   type TableParagraph,
+  mergeTableParagraphProperties,
   type TextboxDisplay,
   type TextboxParaPatch,
   type TextboxParasPatchSet,
@@ -272,6 +273,7 @@ function formatAttrs(format: ParaFormat | undefined, runs?: Run[]): Record<strin
     widowControl: format?.widowControl ?? null,
     suppressLineNumbers: format?.suppressLineNumbers ?? null,
     pageBreakBefore: format?.pageBreakBefore ?? false,
+    pageBreakBeforeOwn: format?.pageBreakBefore ?? null,
     shadingFill: format?.shadingFill ?? null,
     shadingDisplay: format?.shadingDisplay ?? null,
     shadingClear: format?.shadingClear ?? null,
@@ -285,6 +287,7 @@ function formatAttrs(format: ParaFormat | undefined, runs?: Run[]): Record<strin
     frameBox: format?.frameBox ? JSON.stringify(format.frameBox) : null,
     textDirection: format?.textDirection ?? null,
     bidi: format?.bidi ?? false,
+    bidiOwn: format?.bidi ?? null,
     bidiInherited: format?.bidiInherited ?? false,
     bidiInferred: inferredBidi(format, runs) || format?.bidiInherited === true,
     autoSpace: format?.autoSpace ?? null,
@@ -1588,12 +1591,26 @@ function cellContentNodes(cell: TableCell): PmNode[] {
     const styleId = ('styleId' in paragraph ? paragraph.styleId : undefined) ?? null
     const commentEndOffsets: Record<string, number> = {}
     const content = runsToInline(paragraph.runs, commentEndOffsets)
+    const { runs: _runs, ...sourceCellParagraph } = paragraph
+    const a = formatAttrs(paragraph, paragraph.runs)
+    const rawPPr = 'sourcePPr' in paragraph ? paragraph.sourcePPr : undefined
+    const direct = rawPPr ? readDirectSpecialIndent(rawPPr) : {}
+    Object.assign(a, {
+      sourceCellParagraph: rawPPr ? sourceCellParagraph : null,
+      specialIndentOrigin: {
+        direct,
+        twips: a.indentFirstLine,
+        chars: a.indentFirstLineChars,
+        gridTwips: 0,
+        hadCharacters: direct.firstLineChars !== undefined || direct.hangingChars !== undefined,
+      },
+    })
     const endpoints = Object.keys(commentEndOffsets).length ? { commentEndOffsets } : {}
     return list
       ? {
           type: 'docListItem',
           attrs: {
-            ...formatAttrs(paragraph, paragraph.runs),
+            ...a,
             ...endpoints,
             styleId,
             kind: list.kind,
@@ -1604,7 +1621,7 @@ function cellContentNodes(cell: TableCell): PmNode[] {
         }
       : {
           type: 'docParagraph',
-          attrs: { ...formatAttrs(paragraph, paragraph.runs), styleId, ...endpoints },
+          attrs: { ...a, styleId, ...endpoints },
           content,
         }
   })
@@ -1878,13 +1895,15 @@ export function tableFormattingSignature(table: PmNode): string {
             ? [paragraph.attrs?.kind, paragraph.attrs?.numId, paragraph.attrs?.ilvl]
             : null,
           inlineFormattingSignature(paragraph.content),
+          paragraph.attrs?.styleId ?? null,
+          paragraph.attrs?.specialIndentMode ?? null,
         ]),
       ),
     ),
   )
 }
 
-type TableParagraphSignature = [unknown, unknown, string[]]
+type TableParagraphSignature = [unknown, unknown, string[], unknown, unknown]
 
 /** Rich cell patches can change run/paragraph styling, but not list topology. */
 function tableFormatChanges(
@@ -2141,19 +2160,34 @@ export function pmTableToModel(table: PmNode): TableModel {
         cell: {
           ...style,
           paras: cellParas.map(paragraphText),
-          richParas: cellParas.map((paragraph) => ({
-            ...nodeFormat(paragraph),
-            ...(paragraph.type === 'docListItem' && paragraph.attrs?.numId
-              ? {
-                  list: {
-                    kind: (paragraph.attrs.kind as 'bullet' | 'ordered') ?? 'bullet',
-                    numId: String(paragraph.attrs.numId),
-                    ilvl: Number(paragraph.attrs.ilvl) || 0,
-                  },
-                }
-              : {}),
-            runs: inlineToRuns(paragraph.content ?? []),
-          })),
+          richParas: cellParas.map((paragraph) => {
+            const result: TableParagraph = {
+              ...nodeFormat(paragraph),
+              styleId: (paragraph.attrs?.styleId as string | null) ?? undefined,
+              ...(paragraph.type === 'docListItem' && paragraph.attrs?.numId
+                ? {
+                    list: {
+                      kind: (paragraph.attrs.kind as 'bullet' | 'ordered') ?? 'bullet',
+                      numId: String(paragraph.attrs.numId),
+                      ilvl: Number(paragraph.attrs.ilvl) || 0,
+                    },
+                  }
+                : {}),
+              runs: inlineToRuns(paragraph.content ?? []),
+            }
+            const source = paragraph.attrs?.sourceCellParagraph as Omit<
+              TableParagraph,
+              'runs'
+            > | null
+            if (source)
+              result.rawPPr = mergeTableParagraphProperties(
+                source.sourcePPr ?? '',
+                result,
+                source,
+                paragraph.attrs?.specialIndentMode != null,
+              )
+            return result
+          }),
           ...(nestedModels.length > 0
             ? { nestedTables: nestedModels, nestedTableAnchors: nestedAnchors }
             : {}),
@@ -3903,7 +3937,9 @@ function tableTextsPatchFromModel(
               ? null
               : {
                   runs: p.runs,
-                  ...(formats?.[i] ? { format: p, original: originalCell.richParas?.[i] } : {}),
+                  ...(formats?.[i]
+                    ? { format: p, original: originalCell.richParas?.[i], rawPPr: p.rawPPr }
+                    : {}),
                 },
           )
         }
@@ -4290,7 +4326,9 @@ function nodeFormat(node: PmNode): ParaFormat | undefined {
   for (const key of PAGINATION_FLAG_KEYS)
     if (node.attrs?.[key] != null) format[key] = node.attrs[key] as boolean
   if (node.attrs?.pageBreakBefore) format.pageBreakBefore = true
-  if (node.attrs?.bidi) format.bidi = true
+  else if (node.attrs?.pageBreakBeforeOwn === false && node.attrs?.pageBreakBefore === false)
+    format.pageBreakBefore = false
+  if (node.attrs?.bidi || node.attrs?.bidiOwn === false) format.bidi = Boolean(node.attrs?.bidi)
   else if (node.attrs?.bidiInherited) format.bidiInherited = true
   if (node.attrs?.autoSpace != null) format.autoSpace = node.attrs.autoSpace as AutoSpace
   if (node.attrs?.wordWrap != null) format.wordWrap = node.attrs.wordWrap as boolean
@@ -5031,7 +5069,7 @@ function normalizedFormatFields(format: ParaFormat): unknown[] {
     format.lineSpacing ?? null,
     format.lineRule ?? null,
     format.lineRawTwips ?? null,
-    format.bidi ?? false,
+    format.bidi ?? null,
     format.indentLeft ?? null,
     format.indentRight ?? null,
     format.indentFirstLine ?? null,
@@ -5044,7 +5082,7 @@ function normalizedFormatFields(format: ParaFormat): unknown[] {
     format.directCharIndents?.firstLine ?? null,
     format.spaceBefore ?? null,
     format.spaceAfter ?? null,
-    format.pageBreakBefore ?? false,
+    format.pageBreakBefore ?? null,
     format.keepNext ?? null,
     format.keepLines ?? null,
     format.widowControl ?? null,

@@ -1487,6 +1487,10 @@ export interface NewChart {
 /** Editable interchange model of one table cell (type === 'table' blocks). */
 export interface TableParagraph extends ParaFormat {
   runs: Run[]
+  /** Source properties retained for in-place editor patches. */
+  sourcePPr?: string
+  /** Properties already merged by the editor for direct emission. */
+  rawPPr?: string
   /** w:pStyle of the cell paragraph (style CSS: fonts/spacing reach cell content) */
   styleId?: string
   /** list paragraph inside the cell (w:numPr) */
@@ -2516,6 +2520,7 @@ export interface StyleInfo {
   headingOutlineOff?: true
   /** w:basedOn (the parent's own id, unresolved) */
   basedOn?: string
+  next?: string
   /** w:semiHidden — Word itself hides it from the style gallery (e.g. DefaultParagraphFont) */
   semiHidden?: boolean
   /** w:qFormat — candidate for Word's quick style gallery */
@@ -2530,6 +2535,8 @@ export interface StyleInfo {
   linkedCharShell?: boolean
   /** rendering hints from the style definition, basedOn chain resolved; never written back on save */
   display?: StyleDisplay
+  /** Format declared on this style before merging the basedOn chain. */
+  directDisplay?: StyleDisplay
   /** table-style rendering hints (type === 'table') */
   tableDisplay?: TableStyleDisplay
   /** w:pPr/w:numPr on the style — list numbering referenced via pStyle (ListBullet/ListNumber);

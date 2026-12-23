@@ -517,7 +517,12 @@ for (const resize of [true, false]) {
         ])
         expect(initial.items[1]).toMatchObject({
           imageLayout: { unit: 'px', positionBases: ['paragraph', 'page', 'margin'] },
-          supportedOperations: ['read_document_media', 'setImageProperties', 'setImageWrap'],
+          supportedOperations: [
+            'read_document_media',
+            'setImageProperties',
+            'setImageWrap',
+            'setImagePosition',
+          ],
         })
         const inlineTarget = initial.items[1].target
         const invalid = await mcp.call('apply_ops', {

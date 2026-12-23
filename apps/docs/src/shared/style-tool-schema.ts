@@ -121,6 +121,14 @@ export const DEFINE_STYLE_TOOL: AgentToolDef = {
 export const LIST_STYLES_TOOL: AgentToolDef = {
   name: 'list_styles',
   description:
-    'List the styles defined in the document (id, name, type, parent, heading level) for define_style / applyStyle.',
-  inputSchema: { type: 'object', properties: {}, required: [] },
+    'List the styles defined in the document. Request details to read a bounded JSON page of style definitions, their authored and inherited formatting, and supported operations.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      details: { type: 'boolean' },
+      styleId: { type: 'string' },
+      offset: { type: 'integer', minimum: 0 },
+      limit: { type: 'integer', minimum: 1, maximum: 50 },
+    },
+  },
 }

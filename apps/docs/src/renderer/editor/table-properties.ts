@@ -1,6 +1,6 @@
 import type { Node as PmNode } from '@tiptap/pm/model'
 import type { Command, EditorState, Transaction } from '@tiptap/pm/state'
-import { isInTable, selectedRect } from '@tiptap/pm/tables'
+import { isInTable, selectedRect, TableMap } from '@tiptap/pm/tables'
 import type { TableAutoFitMode, TableLook } from '@genoffice/docx-engine'
 
 interface SelectedTable {
@@ -68,52 +68,63 @@ export function setTableAutoFit(mode: TableAutoFitMode, contentWidthPx: number):
   return (state, dispatch) => {
     const selected = selectedTable(state)
     if (!selected) return false
-    let tr: Transaction = state.tr
-    const { node: table, rect, tableStart } = selected
-    const tablePatch: Record<string, unknown> = {
-      tblAutoFit: mode,
-      tblAutoFitEdited: true,
-    }
-
-    if (mode === 'contents') {
-      tablePatch.gridWidthsPx = null
-      tablePatch.widthPx = null
-      tablePatch.widthPct = null
-      tablePatch.colWidthsPct = null
-      table.descendants((node, pos) => {
-        if (node.type.name !== 'docTableCell' && node.type.name !== 'docTableHeader') return
-        if (node.attrs.colwidth) {
-          tr = tr.setNodeMarkup(tableStart + pos, undefined, { ...node.attrs, colwidth: null })
-        }
-      })
-    } else if (mode === 'window') {
-      tablePatch.widthPx = null
-      tablePatch.widthPct = 100
-    } else {
-      const widths = fixedGridWidths(table, rect.map.width, contentWidthPx)
-      const total = widths.reduce((sum, width) => sum + width, 0)
-      tablePatch.widthPx = total
-      tablePatch.widthPct = null
-      tablePatch.colWidthsPct = widths.map((width) => (width / total) * 100)
-      if (!table.attrs.gridWidthsPx)
-        table.descendants((node, pos) => {
-          if (node.type.name !== 'docTableCell' && node.type.name !== 'docTableHeader') return
-          try {
-            const cell = rect.map.findCell(pos)
-            tr = tr.setNodeMarkup(tableStart + pos, undefined, {
-              ...node.attrs,
-              colwidth: widths.slice(cell.left, cell.right),
-            })
-          } catch {
-            // A malformed grid should not prevent the table-level mode switch.
-          }
-        })
-    }
-
-    tr = tr.setNodeMarkup(selected.pos, undefined, { ...table.attrs, ...tablePatch })
+    const tr = state.tr
+    applyTableAutoFit(tr, selected.pos, mode, contentWidthPx)
     dispatch?.(tr)
     return true
   }
+}
+
+export function applyTableAutoFit(
+  tr: Transaction,
+  pos: number,
+  mode: TableAutoFitMode,
+  contentWidthPx: number,
+): void {
+  const table = tr.doc.nodeAt(pos)!
+  const map = TableMap.get(table)
+  const tableStart = pos + 1
+  const tablePatch: Record<string, unknown> = {
+    tblAutoFit: mode,
+    tblAutoFitEdited: true,
+  }
+
+  if (mode === 'contents') {
+    tablePatch.gridWidthsPx = null
+    tablePatch.widthPx = null
+    tablePatch.widthPct = null
+    tablePatch.colWidthsPct = null
+    table.descendants((node, pos) => {
+      if (node.type.name !== 'docTableCell' && node.type.name !== 'docTableHeader') return
+      if (node.attrs.colwidth) {
+        tr.setNodeMarkup(tableStart + pos, undefined, { ...node.attrs, colwidth: null })
+      }
+    })
+  } else if (mode === 'window') {
+    tablePatch.widthPx = null
+    tablePatch.widthPct = 100
+  } else {
+    const widths = fixedGridWidths(table, map.width, contentWidthPx)
+    const total = widths.reduce((sum, width) => sum + width, 0)
+    tablePatch.widthPx = total
+    tablePatch.widthPct = null
+    tablePatch.colWidthsPct = widths.map((width) => (width / total) * 100)
+    if (!table.attrs.gridWidthsPx)
+      table.descendants((node, pos) => {
+        if (node.type.name !== 'docTableCell' && node.type.name !== 'docTableHeader') return
+        try {
+          const cell = map.findCell(pos)
+          tr.setNodeMarkup(tableStart + pos, undefined, {
+            ...node.attrs,
+            colwidth: widths.slice(cell.left, cell.right),
+          })
+        } catch {
+          // A malformed grid should not prevent the table-level mode switch.
+        }
+      })
+  }
+
+  tr.setNodeMarkup(pos, undefined, { ...table.attrs, ...tablePatch })
 }
 
 export interface RepeatHeaderState {

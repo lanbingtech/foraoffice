@@ -678,6 +678,7 @@ import {
   currentListValue,
   editListLevel as editListLevelImpl,
   hasPreviousList,
+  formatListNumbering,
   setNumberingValue as setNumberingValueImpl,
   createCustomListDef as createCustomListDefImpl,
   restartNumbering as restartNumberingImpl,
@@ -8543,13 +8544,13 @@ export function App({
   useEffect(() => {
     const parsed = doc?.parsed
     const upserts = Object.values(styleUpserts)
-    if (!parsed || upserts.length === 0) {
+    if (!parsed || (upserts.length === 0 && !themeFontsDirty && !themeColorsDirty)) {
       liveStylesRef.current = null
       setLiveStyles(null)
       return
     }
     let cancelled = false
-    previewFontSettings(parsed, upserts, defaultFonts)
+    previewFontSettings({ ...parsed, themeFonts, themeColors }, upserts, defaultFonts)
       .then((r) => {
         // a document switch or a save re-parse while resolving: their open path already set fresh styles
         if (cancelled || fileCtxRef.current.doc?.parsed !== parsed) return
@@ -8562,7 +8563,16 @@ export function App({
     return () => {
       cancelled = true
     }
-  }, [doc, styleUpserts, defaultFonts, editor])
+  }, [
+    doc,
+    styleUpserts,
+    defaultFonts,
+    editor,
+    themeFonts,
+    themeColors,
+    themeFontsDirty,
+    themeColorsDirty,
+  ])
   // shallow-stable snapshot of every editor read the ribbon displays: caret moves
   // that change none of it keep the reference, so the memoized Ribbon skips
   const formatState = useShallowStable(
@@ -8780,12 +8790,14 @@ export function App({
                   : {}),
               ...(headingLevel ? { headingLevel } : {}),
               pending: true,
+              pendingPatch: up,
             })
           }
           return [...out.values()]
         },
         upsert: upsertStyleDef,
       },
+      formatNumbering: (input) => formatListNumbering(numberingCtxRef.current, input),
       watermark: {
         current: () => fileCtxRef.current.watermark,
         set: (spec) => {
@@ -8862,6 +8874,7 @@ export function App({
     effective: sections.map((_s, i) => effectiveSectPrXml(i) ?? ''),
     locked: isProtected || readMode,
     isBlank: !doc,
+    documentFormat: { mirrorMargins, pageColor, themeFonts, themeColors },
   }
   const aiPageCtxRef = useRef(aiPageCtx)
   aiPageCtxRef.current = aiPageCtx
@@ -8895,6 +8908,32 @@ export function App({
               aiHfFlagsRef.current.deletedBreaks,
             )[index]
           : undefined,
+      documentFormat: () => aiPageCtxRef.current.documentFormat,
+      setDocumentFormat: (patch) => {
+        const ctx = aiPageCtxRef.current
+        if (ctx.locked || ctx.isBlank) return 'the document page formatting is read-only'
+        if (
+          patch.mirrorMargins !== undefined &&
+          patch.mirrorMargins !== ctx.documentFormat.mirrorMargins
+        ) {
+          setMirrorMargins(patch.mirrorMargins)
+          setMirrorMarginsDirty(true)
+        }
+        if (patch.pageColor !== undefined && patch.pageColor !== ctx.documentFormat.pageColor) {
+          setPageColor(patch.pageColor)
+          setPageColorDirty(true)
+        }
+        if (patch.themeFonts && patch.themeFonts !== ctx.documentFormat.themeFonts) {
+          setThemeFonts(patch.themeFonts)
+          setThemeFontsDirty(true)
+        }
+        if (patch.themeColors && patch.themeColors !== ctx.documentFormat.themeColors) {
+          setThemeColors(patch.themeColors)
+          setThemeColorsDirty(true)
+        }
+        ctx.documentFormat = { ...ctx.documentFormat, ...patch }
+        return null
+      },
       set: (index, resolved) => {
         const ctx = aiPageCtxRef.current
         if (ctx.locked) return 'the document is read-only; the page setup cannot be changed'

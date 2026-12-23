@@ -47,6 +47,7 @@ import type { AiNotesAccess, NoteKind } from '../../../../apps/docs/src/renderer
 import type { AiCommentsAccess } from '../../../../apps/docs/src/renderer/ai/tools'
 import { HTML_RULES } from '../../../../apps/docs/src/shared/html-rules'
 import { CLI_DOCS_OPS } from '../../../../apps/docs/src/shared/op-contracts'
+import { LIVE_PAGE_FORMAT_FIELDS } from '../../../../apps/docs/src/shared/page-tool-schema'
 import { ensureDom } from '../dom'
 import type { PathContext } from '../fs'
 import type { BatchMode } from '../batch'
@@ -1828,8 +1829,9 @@ function insertPictureSchema(tool: JsonSchema, key: 'url' | 'image' = 'url'): Js
 }
 
 /** The in-app tool schemas describe the cursor default; headless, an omitted position appends. */
-function cliToolSchema(schema: JsonSchema): JsonSchema {
+function cliToolSchema(schema: JsonSchema, omit: readonly string[] = []): JsonSchema {
   const copy = JSON.parse(JSON.stringify(schema)) as JsonSchema
+  if (copy.properties) for (const key of omit) delete copy.properties[key]
   const after = copy.properties?.afterBlockIndex
   if (after) after.description = AFTER_BLOCK_INDEX
   return copy
@@ -1866,7 +1868,10 @@ export async function docsCatalog(): Promise<{ catalog: OpCatalog; htmlRules: st
             ? insertPictureSchema(tool!.inputSchema as JsonSchema)
             : op === 'set_watermark'
               ? insertPictureSchema(tool!.inputSchema as JsonSchema, 'image')
-              : cliToolSchema(tool!.inputSchema as JsonSchema)
+              : cliToolSchema(
+                  tool!.inputSchema as JsonSchema,
+                  op === 'set_page_setup' ? LIVE_PAGE_FORMAT_FIELDS : [],
+                )
     return {
       op,
       group: 'content',

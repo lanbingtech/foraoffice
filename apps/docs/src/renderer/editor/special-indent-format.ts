@@ -19,12 +19,16 @@ interface SpecialIndentOrigin {
   hadCharacters: boolean
 }
 
-export function paragraphFormatContext(editor: Editor): ResolveCtx {
+export function paragraphFormatContext(
+  editor: Editor,
+  theme?: Pick<ResolveCtx, 'themeFonts' | 'themeColors'>,
+): ResolveCtx {
   const numbering = editor.storage.listNumbering
   return resolveCtxOf({
     styles: numbering?.styles ?? new Map(),
     docDefaults: numbering?.docDefaults,
     numbering: numbering?.defs ?? new Map(),
+    ...(theme && { themeFonts: theme.themeFonts, themeColors: theme.themeColors }),
   })
 }
 

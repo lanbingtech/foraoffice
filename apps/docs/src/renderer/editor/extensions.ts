@@ -351,6 +351,7 @@ const anchorAttrs = directlyRenderedAttributes({
   specialIndentOrigin: { default: null },
   /** Inherited display values remain available for layout without becoming direct DOCX properties. */
   specialIndentMode: { default: null as 'direct' | 'inherit' | null },
+  sourceCellParagraph: { default: null, rendered: false, keepOnSplit: false },
   spaceBefore: { default: null as number | null },
   spaceAfter: { default: null as number | null },
   /** w:beforeAutospacing / w:afterAutospacing: Word's HTML auto spacing (14pt) replaces
@@ -370,8 +371,10 @@ const anchorAttrs = directlyRenderedAttributes({
   // character before the paragraph content, so a newline must not clone the
   // break onto the new paragraph
   pageBreakBefore: { default: false, keepOnSplit: false },
+  pageBreakBeforeOwn: { default: null as boolean | null, rendered: false, keepOnSplit: false },
   /** RTL paragraph (w:bidi); align is already the visual value */
   bidi: { default: false },
+  bidiOwn: { default: null as boolean | null, rendered: false },
   /** w:bidi from the style chain / pPrDefault: mirrors jc like bidi, never saved */
   bidiInherited: { default: false },
   /** render-only RTL inferred from run w:rtl / RTL script when w:bidi is absent
@@ -5786,7 +5789,7 @@ function attrsEqualExcept(
 type TextboxPara = TextboxDisplay['paras'][number]
 
 /** ProseMirror doc JSON for one textbox's rich content */
-function textboxDocJson(box: TextboxDisplay): Record<string, unknown> {
+export function textboxDocJson(box: TextboxDisplay): PmJson {
   const paras = box.paras.map((para) => ({
     type: 'docParagraph',
     attrs: {
@@ -5822,7 +5825,11 @@ function textboxDocJson(box: TextboxDisplay): Record<string, unknown> {
 
 /** TextboxDisplay paragraphs from a sub-editor's current doc */
 function subEditorParas(sub: Editor): TextboxPara[] {
-  return ((sub.getJSON().content ?? []) as PmJson[]).map((p) => {
+  return textboxParasFromJson(sub.getJSON() as PmJson)
+}
+
+export function textboxParasFromJson(doc: PmJson): TextboxPara[] {
+  return (doc.content ?? []).map((p) => {
     const para: TextboxPara = { runs: inlineToRuns(p.content ?? []) }
     const attrs = p.attrs ?? {}
     const keys = [

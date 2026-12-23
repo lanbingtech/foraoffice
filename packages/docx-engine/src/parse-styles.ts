@@ -319,6 +319,7 @@ export async function parseStyles(
         numPr = mergeNumPr(own, undefined)
       }
     }
+    const display = type === 'table' ? undefined : styleDisplayOf(styleNode, theme, themeFonts)
     styles.set(styleId, {
       styleId,
       name,
@@ -326,13 +327,15 @@ export async function parseStyles(
       headingLevel,
       headingOutlineOff: outlineOffIds.has(styleId) ? true : undefined,
       basedOn,
+      next: attrsOf(findChild(styleNode, 'w:next') ?? {})['w:val'],
       semiHidden: onOffOf(styleNode, 'w:semiHidden'),
       qFormat: onOffOf(styleNode, 'w:qFormat'),
       uiPriority,
       unhideWhenUsed: onOffOf(styleNode, 'w:unhideWhenUsed'),
       custom:
         attrs['w:customStyle'] === '1' || attrs['w:customStyle'] === 'true' ? true : undefined,
-      display: type === 'table' ? undefined : styleDisplayOf(styleNode, theme, themeFonts),
+      display,
+      directDisplay: display,
       tableDisplay:
         type === 'table' ? tableStyleDisplayOf(styleNode, theme, themeFonts) : undefined,
       numPr,

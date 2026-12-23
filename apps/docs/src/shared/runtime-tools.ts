@@ -21,7 +21,7 @@ export const DOCS_RUNTIME_TOOLS: AgentToolDef[] = [
   {
     name: 'query_document',
     description:
-      'Read a bounded current-content window with revision-bound mutation targets. Body paragraphs report their authored and effective special indent, including unit and source. Set scope to "selection" for the captured action selection or the live selection if this is an ordinary connection. For picture layout, use the images domain. It reports supported edit operations, occurrence IDs, authored dimensions and rendered page rectangles in CSS px when available. No image bytes are needed to inspect picture layout. Partial reads refresh only the body baseline. Continue using nextCursor; stale continuation requires a fresh query.',
+      'Read a bounded current-content window with revision-bound mutation targets. Body and paragraphs report authored and effective paragraph formatting, including source and units. The paragraphs domain includes paragraphs inside table cells. Use runs for exact character-format targets. Set scope to "selection" for the captured action selection or the live selection if this is an ordinary connection. The images domain reports picture layout, supported operations, occurrence IDs, authored dimensions and rendered page rectangles in CSS px when available. Partial reads refresh only the body baseline. Continue using nextCursor; stale continuation requires a fresh query.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -31,9 +31,24 @@ export const DOCS_RUNTIME_TOOLS: AgentToolDef[] = [
         endBlockIndex: { type: 'integer', minimum: 0 },
         type: { type: 'string' },
         containsText: { type: 'string', maxLength: 2000 },
+        storyTarget: {
+          type: 'object',
+          description:
+            'Header, footer or textbox target from a fresh query. Use domain paragraphs or runs to inspect its text format.',
+        },
         domain: {
           type: 'string',
-          enum: ['body', 'cells', 'images', 'sections', 'headers', 'footers'],
+          enum: [
+            'body',
+            'paragraphs',
+            'runs',
+            'cells',
+            'images',
+            'objects',
+            'sections',
+            'headers',
+            'footers',
+          ],
         },
         limit: { type: 'integer', minimum: 1, maximum: 50 },
         maxItemChars: { type: 'integer', minimum: 1, maximum: 4000 },

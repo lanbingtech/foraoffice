@@ -4338,7 +4338,7 @@ function extractParaFormat(
 ): ParaFormat | undefined {
   const format: ParaFormat = {}
   const bidiOwn = onOffOf(pPr, 'w:bidi')
-  if (bidiOwn) format.bidi = true
+  if (bidiOwn !== undefined) format.bidi = bidiOwn
   else if (bidiOwn === undefined && styleBidi) format.bidiInherited = true
   const jc = attrsOf(findChild(pPr, 'w:jc') ?? {})['w:val']
   if (jc && JC_ALIGN[jc]) format.align = JC_ALIGN[jc]
@@ -6693,6 +6693,7 @@ function extractCell(
     const markSz = cellRef ? markSizeOf(eff, pPr) : undefined
     richParas.push({
       ...format,
+      ...(pPr ? { sourcePPr: serializeXNode(pPr) } : {}),
       ...(cellStyleId ? { styleId: cellStyleId } : {}),
       ...(emptySz ? { emptyRunSizeHalfPoints: emptySz } : {}),
       ...(emptyFont ? { emptyRunFontFamily: emptyFont } : {}),

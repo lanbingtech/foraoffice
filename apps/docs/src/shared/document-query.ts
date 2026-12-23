@@ -2,10 +2,28 @@ import type { IMAGE_POSITION_BASES } from './op-contracts'
 
 /** Revision-scoped address, valid only in its issuing live document generation. */
 export interface DocsEngineTarget {
-  kind?: 'block' | 'cell' | 'image' | 'section' | 'header' | 'footer' | 'textbox'
+  kind?:
+    | 'block'
+    | 'paragraph'
+    | 'run'
+    | 'cell'
+    | 'image'
+    | 'shape'
+    | 'section'
+    | 'header'
+    | 'footer'
+    | 'textbox'
+    | 'storyParagraph'
+    | 'storyRun'
   documentId: string
   revision: number
   range: { from: number; to: number }
+  /** A character range inside the addressed paragraph, in the same coordinate system. */
+  textRange?: { from: number; to: number }
+  objectIndex?: number
+  /** Extent of a body textbox's carrier; story positions are local to the textbox. */
+  storyCarrier?: { from: number; to: number }
+  storyScope?: 'section' | 'shared'
   expectedType: string
   expectedHtml?: string
   cell?: { row: number; col: number }
@@ -35,6 +53,10 @@ export interface DocsImageLayout {
   wrap: string | null
   /** Standalone paragraph alignment, separate from floating anchor alignment. */
   align: 'left' | 'center' | 'right' | null
+  rotationDegrees?: number
+  flipHorizontal?: boolean
+  flipVertical?: boolean
+  zOrder?: number
   /** Optional basis presets for floating layout. Check supportedOperations for write access. */
   positionBases?: ReadonlyArray<(typeof IMAGE_POSITION_BASES)[number]>
   /** Rendered bounding box in CSS px from the physical page's top-left at 100% zoom.
@@ -61,7 +83,22 @@ export interface DocsQueryItem {
   html: string
   complete: boolean
   supportedOperations: string[]
-  format?: { specialIndent: DocsSpecialIndent }
+  format?: {
+    specialIndent?: DocsSpecialIndent
+    paragraph?: Record<string, DocsFormatValue>
+    character?: Record<string, DocsFormatValue>
+    table?: Record<string, unknown>
+    row?: Record<string, unknown>
+    cell?: Record<string, unknown>
+    section?: Record<string, unknown>
+    list?: Record<string, unknown>
+    object?: Record<string, unknown>
+    story?: {
+      owner?: number
+      inherited?: boolean
+      sharedTargets?: Array<{ section: number; view: string }>
+    }
+  }
   mediaRef?: string
   /** Opaque occurrence ID within the live document generation. Use target for writes. */
   imageId?: string
@@ -95,6 +132,12 @@ export interface DocsSpecialIndent {
     | { kind: 'none' }
     | { kind: 'firstLine' | 'hanging'; unit: 'characters' | 'twips'; value: number }
   )
+}
+
+export interface DocsFormatValue<T = unknown> {
+  direct: T | null
+  effective: T | null
+  source: DocsSpecialIndent['effective']['source']
 }
 
 export interface DocsQueryResult {

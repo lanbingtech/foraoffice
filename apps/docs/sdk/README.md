@@ -1116,17 +1116,18 @@ await client.execute({
 })
 ```
 
-Domains are `body` (default), `cells`, `images`, `sections`, `headers`, and
-`footers`. Filters include inclusive `startBlockIndex`/`endBlockIndex`, `type`,
+Domains are `body` (default), `paragraphs`, `runs`, `cells`, `images`,
+`objects`, `sections`, `headers`, and `footers`. Filters include inclusive
+`startBlockIndex`/`endBlockIndex`, `type`,
 and case-sensitive `containsText`. Filtering uses the same redacted, current
 content projection as output; deleted and withheld words are not searchable.
 Cell targets address one physical merged owner and support `setTableCellText`
 without an additional `range`. Image items expose `mediaRef` for
 `read_document_media` and `imageLayout` for text-only layout queries. An image
 target does not authorize a whole-block write.
-For cells, `supportedOperations` reflects the current target's ordinary-text
-eligibility. A mixed/protected cell instead includes `limitations` with the
-operation, code and reason. Execution repeats the same checks and still validates
+For cells, `supportedOperations` reports both ordinary-text and cell-format
+eligibility. `limitations` describes why an operation such as whole-cell text
+replacement is unavailable. Execution repeats the same checks and validates
 parameters and freshness; capability discovery does not reserve permission or
 a revision. Cell `projection: { lossless: false, contentKinds }` identifies
 content kinds that restricted HTML cannot round-trip. An image reference may be
@@ -1138,6 +1139,34 @@ for explicit carrier-level operations. Reading an image or knowing its carrier
 does not grant deletion authority.
 Section and header/footer/textbox items use `engineTarget: item.target` on
 `set_page_setup` or `set_header_footer`; explicit address parameters must agree.
+
+#### Document formatting
+
+Use `query_document` to discover the target and its `supportedOperations`, then
+pass `{ engine: item.target }` to the matching `apply_ops` operation. Request
+`dryRun: true` to validate the fields and targets. Query again after an edit,
+check the receipt, and use `save_document` to persist the result.
+
+| Editor surface                                                                 | Query                                                                                                                                                                             | Edit                                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Body paragraphs, headings, list items and paragraphs inside native table cells | `body` or `paragraphs`. `format.paragraph` reports authored and effective alignment, direction, line spacing, indents, paragraph spacing, pagination, shading, borders and tabs.  | `setParagraphFormat`, `setOutlineLevel` where offered, and `clearFormatting`.                                                                                                                                                                                                         |
+| Character formatting, including mixed formatting in one paragraph              | `runs`. Each item has a `textRange` within its paragraph, and `format.character` has direct, effective and source values. `scope: "selection"` clips the ranges to the selection. | `setFont` or `clearFormatting` with `mode: "character"`. Set script-specific fonts, size, color, highlight, emphasis, caps, visibility, baseline, scale, spacing, position and kerning.                                                                                               |
+| Lists and numbering                                                            | `format.list` on a list paragraph shows its definition, level, current counter and restart value.                                                                                 | `setList`, `clearList`, `setListLevel`. `set_list_numbering` accepts `engineTarget` and can apply a definition, edit its shared level, or restart or continue from the addressed item.                                                                                                |
+| Style definitions and application                                              | `list_styles` with `details: true`, optional `styleId`, `offset` and `limit` returns direct and effective definitions, inheritance and pending patches.                           | `define_style`, paragraph `applyStyle`, character `setFont.characterStyleId`, or `setTableStyle`. Use `clearDirect: true` with `applyStyle` for the gallery's majority-format rule.                                                                                                   |
+| Table, rows, grid columns and cells                                            | `format.table` on a table body item. `cells` reports the physical owner's span, dimensions, margins, borders and fill, with `format.row` for the owning row.                      | `setTableFormat` and `setTableStyle` on the table, `setTableRowFormat` on zero-based rows, `setTableCellFormat` on an exact cell or a range of grid coordinates. Width adjusts the covered grid columns.                                                                              |
+| Pictures, shapes, textboxes and charts                                         | `images` for pictures and `objects` for other drawings. `format.object.editableFields` lists the applicable layout fields.                                                        | `setImageProperties`, `setImageWrap`, `setImagePosition`, or `setShapeFormat`, as offered by the particular target.                                                                                                                                                                   |
+| Pages and sections                                                             | `sections` shows `format.section`, its block ownership and document page settings when the host exposes them.                                                                     | `set_page_setup` with a section target. Omit the section selector for a document-wide change. Mirror margins, page color and theme presets take document scope.                                                                                                                       |
+| Header, footer and textbox contents                                            | Pass a target from `headers`, `footers`, or `objects` as `storyTarget` and query `paragraphs` or `runs`.                                                                          | Format the returned story targets with `setParagraphFormat`, `setFont` or character `clearFormatting`. Keep each batch within one story. Header and footer changes default to the addressed section. Add `storyScope: "shared"` to the returned engine targets to edit a shared part. |
+
+`format.paragraph` and `format.character` use `direct: null` for absent
+overrides and identify the source of the effective value. Paragraph lengths,
+tab stops and page geometry use twips unless a field specifies another unit.
+`lineHeight` takes `{ rule: "auto", multiple }` or
+`{ rule: "exact" | "atLeast", twips }`. Character `fontSize` uses points,
+`spacingTwips` uses twips, and `positionHalfPoints` and `kerningHalfPoints`
+use half-points. Object and grid dimensions labeled `Px` use CSS pixels.
+Provided fields update the target and omitted fields preserve it. Use the
+field's documented null or reset value to restore inheritance where supported.
 
 #### Paragraph first-line and hanging indents
 

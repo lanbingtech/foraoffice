@@ -39,7 +39,13 @@ import {
   type AiWatermarkAccess,
   type FloatSpec,
 } from './floating-ops'
-import { describeStyles, resolveStyleDefinition, type AiStyleAccess } from './style-ops'
+import {
+  describeStyles,
+  resolveStyleDefinition,
+  styleDefinition,
+  type AiStyleAccess,
+} from './style-ops'
+import { THEME_PRESETS, THEME_FONT_PRESETS, THEME_COLOR_PRESETS } from '../theme-presets'
 import {
   applyRevisionSelection,
   describePending,
@@ -99,6 +105,20 @@ export const DOCS_EDITOR_TOOLS = docsToolCatalog()
  */
 export interface AiHeaderFooterAccess {
   read(): AiHfState
+  pictures?(
+    section: number,
+    kind: 'header' | 'footer',
+    view: 'default' | 'first' | 'even',
+  ): Array<
+    Omit<import('@genoffice/docx-engine').HfImage, 'dataUrl' | 'wordArt'> & { editable: boolean }
+  >
+  setPicture?(
+    target: import('../../shared/document-query').DocsEngineTarget,
+    edit: import('@genoffice/docx-engine').HfPictureEdit,
+  ): string | null
+  formattingStory?(
+    address: NonNullable<import('../../shared/document-query').DocsEngineTarget['address']>,
+  ): import('../editor/story-format').StoryFormatSource | undefined
   /** returns an error message, or null on success */
   set(
     kind: 'header' | 'footer',
@@ -118,6 +138,7 @@ export interface AiHeaderFooterAccess {
 /** Document-level stores beyond the PM doc (styles.xml, the page watermark), handed to the tool executor. */
 export interface AiDocExtras {
   styles?: AiStyleAccess
+  formatNumbering?: (input: Record<string, unknown>) => string | null
   watermark?: AiWatermarkAccess
   /** protection (read-only or enforced tracked changes) forbids accepting / rejecting revisions */
   revisionsLocked?: boolean
@@ -1610,7 +1631,50 @@ function executeSyncTool(
       if (!pageSetup) return fail(summary, 'page setup is not available here')
       const sections = pageSetup.list()
       if (sections.length === 0) return fail(summary, 'the document has no sections yet')
-      const { section, blockIndex, ...fields } = call.input
+      const {
+        section,
+        blockIndex,
+        engineTarget: _target,
+        mirrorMargins,
+        pageColor,
+        themePreset,
+        themeFontPreset,
+        themeColorPreset,
+        ...fields
+      } = call.input
+      const documentFormat = [
+        mirrorMargins,
+        pageColor,
+        themePreset,
+        themeFontPreset,
+        themeColorPreset,
+      ].some((field) => field !== undefined)
+      if (documentFormat && (section != null || blockIndex != null))
+        return fail(summary, 'Page color, mirror margins, and themes require document scope.')
+      if (mirrorMargins !== undefined && typeof mirrorMargins !== 'boolean')
+        return fail(summary, 'mirrorMargins must be boolean')
+      if (
+        pageColor != null &&
+        (typeof pageColor !== 'string' || !/^#?[\da-f]{6}$/i.test(pageColor))
+      )
+        return fail(summary, 'pageColor must be #RRGGBB or null')
+      if (documentFormat && !pageSetup.setDocumentFormat)
+        return fail(summary, 'Document page formatting is unavailable here.', 'unavailable')
+      const theme = THEME_PRESETS.find(
+        (preset) => themePreset !== undefined && preset.colors.name === themePreset,
+      )
+      const fonts = THEME_FONT_PRESETS.find(
+        (preset) => preset.nameKey.replace('ribbonThemeFont', '') === themeFontPreset,
+      )
+      const colors = THEME_COLOR_PRESETS.find(
+        (preset) => themeColorPreset !== undefined && preset.colors.name === themeColorPreset,
+      )
+      if (
+        (themePreset !== undefined && !theme) ||
+        (themeFontPreset !== undefined && !fonts) ||
+        (themeColorPreset !== undefined && !colors)
+      )
+        return fail(summary, 'Use a native theme preset returned by query_document.')
       let targets: number[]
       if (section !== undefined && section !== null) {
         if (!Number.isInteger(section) || Number(section) < 0 || Number(section) >= sections.length)
@@ -1628,12 +1692,33 @@ function executeSyncTool(
         targets = sections.map((s) => s.index)
       }
       const lines: string[] = []
-      for (const index of targets) {
+      const changes: Array<{
+        index: number
+        resolved: Exclude<ReturnType<typeof resolvePageSetup>, { error: string }>
+      }> = []
+      for (const index of Object.keys(fields).length || !documentFormat ? targets : []) {
         const current = pageSetup.current(index)
         if (!current) return fail(summary, `section ${index} is not available`)
         const resolved = resolvePageSetup(fields, current)
         if ('error' in resolved) return fail(summary, resolved.error)
+        changes.push({ index, resolved })
+      }
+      for (const { index, resolved } of changes) {
         const error = pageSetup.set(index, resolved)
+        if (error) return fail(summary, error)
+      }
+      if (documentFormat) {
+        const error = pageSetup.setDocumentFormat!({
+          ...(typeof mirrorMargins === 'boolean' ? { mirrorMargins } : {}),
+          ...(pageColor !== undefined
+            ? {
+                pageColor:
+                  typeof pageColor === 'string' ? pageColor.replace(/^#/, '').toUpperCase() : null,
+              }
+            : {}),
+          ...((fonts || theme) && { themeFonts: fonts?.fonts ?? theme!.fonts }),
+          ...((colors || theme) && { themeColors: colors?.colors ?? theme!.colors }),
+        })
         if (error) return fail(summary, error)
       }
       for (const s of pageSetup.list()) {
@@ -1674,10 +1759,42 @@ function executeSyncTool(
       }
     }
 
+    case 'set_list_numbering': {
+      const summary = 'List numbering'
+      if (!extras?.formatNumbering)
+        return fail(summary, 'List numbering editing is unavailable here.', 'unavailable')
+      const error = extras.formatNumbering(call.input)
+      if (error) return fail(summary, error)
+      return {
+        summary,
+        output: call.input.dryRun ? 'List numbering request is valid.' : 'List numbering updated.',
+        mutated: !call.input.dryRun && call.input.mode !== 'editLevel',
+      }
+    }
+
     case 'list_styles': {
       const summary = t('aiSumListStyles')
       if (!extras?.styles) return fail(summary, 'the style catalog is not available here')
-      return { output: describeStyles(extras.styles.list()), mutated: false, summary }
+      const styles = extras.styles.list()
+      const { details, styleId, offset, limit } = call.input
+      if (!details && styleId === undefined && offset === undefined && limit === undefined)
+        return { output: describeStyles(styles), mutated: false, summary }
+      const start = Number(offset ?? 0)
+      const count = Number(limit ?? 20)
+      const matches = styles.filter((style) => styleId === undefined || style.styleId === styleId)
+      const items = matches
+        .slice(start, start + count)
+        .map((style) =>
+          styleDefinition(style, editor.storage.listNumbering.styles, editor.isEditable),
+        )
+      return {
+        output: JSON.stringify({
+          items,
+          ...(start + count < matches.length ? { nextOffset: start + count } : {}),
+        }),
+        mutated: false,
+        summary,
+      }
     }
 
     case 'define_style': {
@@ -1731,6 +1848,7 @@ function executeSyncTool(
         selection: scope,
         dryRun,
         styles: extras?.styles,
+        pageSetup,
       })
       if (!outcome.ok) return fail(t('aiSumApplyCommands'), outcome.error ?? 'op execution failed')
       if (dryRun) {

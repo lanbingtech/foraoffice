@@ -23,10 +23,13 @@ import type {
   StyleInfo,
   TableCell,
   TableLook,
+  TableAutoFitMode,
 } from '@genoffice/docx-engine'
 import type { Op, OpDef, OpResult, RunEnv, Target, TopBlock } from './ops'
 import { hasDeletionRevision } from './doc-utils'
 import { REDACT_MARK } from './redact'
+import { applyTableAutoFit } from '../editor/table-properties'
+import { sectionIndexOfBlock } from './page-setup'
 
 /**
  * Table ops: cell text, rows, columns, merges, cell formatting and the table
@@ -129,6 +132,18 @@ const isInt = (v: unknown): v is number => Number.isInteger(v) && Number(v) >= 0
 
 function checkIndex(op: Op, where: string, key: string): string | null {
   return isInt(op[key]) ? null : `${where}: ${key} must be a non-negative integer (0-based)`
+}
+
+function validEdges(input: unknown): boolean {
+  return (
+    input == null ||
+    (typeof input === 'object' &&
+      !Array.isArray(input) &&
+      Object.entries(input).every(
+        ([key, val]) =>
+          ['top', 'right', 'bottom', 'left'].includes(key) && isInt(val) && val <= MAX_TABLE_TWIPS,
+      ))
+  )
 }
 
 function checkCount(op: Op, where: string): string | null {
@@ -539,6 +554,16 @@ export function ordinaryCellTextState(table: PmNode, row: PmNode, cell: PmNode) 
   }
 }
 
+export function canFormatTableCell(table: PmNode, row: PmNode, cell: PmNode): boolean {
+  return (
+    !cell.attrs.gridGap &&
+    !cell.attrs.mergeGap &&
+    ![table, row, cell].some(
+      (node) => hasDeletionRevision(node) || node.attrs.sdtShell || node.attrs.redact,
+    )
+  )
+}
+
 export function tableOpDefs(h: TableOpHelpers): OpDef[] {
   const tableTarget = (op: Op, env: RunEnv) => resolveTable(op, env, h)
 
@@ -813,26 +838,138 @@ export function tableOpDefs(h: TableOpHelpers): OpDef[] {
     const cells = cellsInRect(map, rect)
     const start = pos + 1
     const fill = op.fill === undefined ? undefined : h.normalizeHex(op.fill, op.op, 'fill')
+    let changed = 0
     for (const cellPos of cells) {
       const cell = table.nodeAt(cellPos)!
+      const row = table.child(map.findCell(cellPos).top)
+      if (!canFormatTableCell(table, row, cell)) {
+        if (op.target?.engine?.cell) throw new Error('The addressed cell is not editable.')
+        continue
+      }
       const patch: Record<string, unknown> = {}
       if (fill !== undefined) patch.fill = fill
       if (op.vAlign !== undefined) patch.vAlign = op.vAlign === 'top' ? null : op.vAlign
       if (op.borders !== undefined) {
         patch.borders = mergeBorders(cell.attrs.borders as CellBorders | null, op.borders, h)
       }
-      if (Object.keys(patch).length > 0) {
+      if (op.margins !== undefined)
+        patch.cellMar =
+          op.margins === null ? null : { ...cell.attrs.cellMar, ...(op.margins as object) }
+      if (op.wrapText !== undefined) patch.noWrap = op.wrapText ? null : true
+      if (op.textDirection !== undefined) patch.textDirection = op.textDirection
+      if (['margins', 'wrapText', 'textDirection'].some((key) => op[key] !== undefined))
+        patch.tcPrEdited = true
+      if (
+        Object.keys(patch).some(
+          (key) => JSON.stringify(patch[key]) !== JSON.stringify(cell.attrs[key]),
+        )
+      ) {
         env.tr.setNodeMarkup(start + cellPos, undefined, { ...cell.attrs, ...patch })
+        changed++
       }
     }
     if (op.width !== undefined) {
       const px = Math.max(1, Math.round(parseTableLength(op.width)! / 15))
       const widths = columnWidthsPx(table, map) ?? derivedWidthsPx(table, map)
-      for (let c = rect.left; c < rect.right; c++) widths[c] = px
-      reflowColumns(env.tr, pos, widths, pctOf(table, map, widths))
+      if (widths.slice(rect.left, rect.right).some((width) => width !== px)) {
+        for (let c = rect.left; c < rect.right; c++) widths[c] = px
+        reflowColumns(env.tr, pos, widths, pctOf(table, map, widths))
+        changed = Math.max(changed, cells.length)
+      }
     }
-    h.markChanged(env.tr, pos, env.ctx)
-    return tableResult(op.op, cells.length)
+    if (changed) h.markChanged(env.tr, pos, env.ctx)
+    return { op: op.op, matched: cells.length, changed, skippedProtected: 0 }
+  }
+
+  function runSetTableFormat(op: Op, env: RunEnv): OpResult {
+    const hit = tableTarget(op, env)
+    if (!hit) return noMatch(op.op)
+    const { pos, node: table } = hit
+    const { tr } = env
+    const step = tr.steps.length
+    const before = table.attrs
+    if (
+      op.autoFit !== undefined &&
+      (op.autoFit !== before.tblAutoFit || !before.tblAutoFitEdited)
+    ) {
+      const pages = env.ctx.pageSetup
+      const section = pages?.current(
+        sectionIndexOfBlock(pages.list(), tr.doc.resolve(pos).index(0)),
+      )?.settings
+      const contentWidthPx = section
+        ? (section.pageWidth - section.marginLeft - section.marginRight) / 15
+        : Number(before.widthPx) || 576
+      applyTableAutoFit(tr, pos, op.autoFit as TableAutoFitMode, contentWidthPx)
+    }
+    const patch: Record<string, unknown> = {}
+    if (op.align !== undefined) patch.tblAlign = op.align
+    if (op.margins !== undefined) {
+      patch.cellMar = op.margins === null ? null : { ...before.cellMar, ...(op.margins as object) }
+      patch.cellMarEdited = true
+    }
+    if (
+      op.wrap !== undefined ||
+      op.floatXTwips !== undefined ||
+      op.floatYTwips !== undefined ||
+      op.distance !== undefined
+    ) {
+      const mode = op.wrap ?? before.tblFloatSource ?? before.tblFloat
+      if (mode !== 'left' && mode !== 'right' && op.wrap !== 'none')
+        throw new Error('Set wrap to left or right to position a floating table.')
+      const floating = mode === 'left' || mode === 'right'
+      Object.assign(patch, {
+        tblFloat: floating && !before.tblFloatSuppressed ? mode : null,
+        tblFloatSource: floating ? mode : 'none',
+        tblFloatSuppressed: floating && before.tblFloatSuppressed,
+        tblFloatXTwips: floating ? (op.floatXTwips ?? before.tblFloatXTwips) : null,
+        tblFloatYTwips: floating ? (op.floatYTwips ?? before.tblFloatYTwips) : null,
+        tblFloatHorzAnchor: floating ? (before.tblFloatHorzAnchor ?? 'margin') : null,
+        tblFloatVertAnchor: floating ? (before.tblFloatVertAnchor ?? 'margin') : null,
+        tblFloatDistance:
+          floating && op.distance !== null
+            ? { ...before.tblFloatDistance, ...(op.distance as object) }
+            : null,
+        tblFloatEdited: true,
+      })
+    }
+    const current = tr.doc.nodeAt(pos)!
+    if (
+      Object.keys(patch).some(
+        (key) => JSON.stringify(patch[key]) !== JSON.stringify(current.attrs[key]),
+      )
+    )
+      tr.setNodeMarkup(pos, undefined, { ...current.attrs, ...patch })
+    const changed = Number(tr.steps.length > step)
+    return { op: op.op, matched: 1, changed, skippedProtected: 0 }
+  }
+
+  function runSetRowFormat(op: Op, env: RunEnv): OpResult {
+    const hit = tableTarget(op, env)
+    if (!hit) return noMatch(op.op)
+    const first = Number(op.row)
+    const last = Number(op.rowEnd ?? first)
+    if (last >= hit.node.childCount || last < first) throw new Error('Invalid table row range.')
+    if (op.repeatHeader !== undefined && first !== 0)
+      throw new Error('Repeating header rows must start at the first row.')
+    const patch: Record<string, unknown> = {}
+    if (op.height !== undefined) {
+      const height = op.height as { twips: number; rule: string } | null
+      patch.heightTwips = height?.twips ?? null
+      patch.heightRule = height?.rule ?? null
+    }
+    if (op.allowBreak !== undefined)
+      Object.assign(patch, { cantSplit: !op.allowBreak, cantSplitEdited: true })
+    if (op.repeatHeader !== undefined)
+      Object.assign(patch, { repeatHeader: op.repeatHeader, repeatHeaderEdited: true })
+    let changed = 0
+    hit.node.forEach((row, offset, index) => {
+      if (index < first || index > last) return
+      if (hasDeletionRevision(row)) throw new Error('The addressed row is marked for deletion.')
+      if (!Object.keys(patch).some((key) => patch[key] !== row.attrs[key])) return
+      env.tr.setNodeMarkup(hit.pos + offset + 1, undefined, { ...row.attrs, ...patch })
+      changed++
+    })
+    return { op: op.op, matched: last - first + 1, changed, skippedProtected: 0 }
   }
 
   function runSetTableStyle(op: Op, env: RunEnv): OpResult {
@@ -944,6 +1081,57 @@ export function tableOpDefs(h: TableOpHelpers): OpDef[] {
       apply: runSetCellText,
     },
     {
+      ...OP_CONTRACTS.setTableFormat,
+      validate(op, where) {
+        const shape = h.validateShape(op, this, where)
+        if (shape) return shape
+        if (!validEdges(op.margins) || !validEdges(op.distance))
+          return `${where}: margins and distance accept nonnegative side lengths in twips or null`
+        if (op.align != null && !['left', 'center', 'right'].includes(String(op.align)))
+          return `${where}: invalid table alignment`
+        if (
+          op.autoFit !== undefined &&
+          !['contents', 'window', 'fixed'].includes(String(op.autoFit))
+        )
+          return `${where}: invalid AutoFit mode`
+        if (op.wrap !== undefined && !['none', 'left', 'right'].includes(String(op.wrap)))
+          return `${where}: invalid wrap mode`
+        if (
+          [op.floatXTwips, op.floatYTwips].some((v) => v !== undefined && !Number.isSafeInteger(v))
+        )
+          return `${where}: offsets must be whole twips`
+        return this.keys.some((key) => op[key] !== undefined)
+          ? null
+          : `${where}: provide table formatting`
+      },
+      apply: runSetTableFormat,
+    },
+    {
+      ...OP_CONTRACTS.setTableRowFormat,
+      validate(op, where) {
+        const error = h.validateShape(op, this, where) ?? checkIndex(op, where, 'row')
+        if (error) return error
+        if (op.rowEnd !== undefined && !isInt(op.rowEnd)) return `${where}: invalid rowEnd`
+        if (op.height != null) {
+          const height = op.height as { twips?: number; rule?: string }
+          if (
+            !isInt(height.twips) ||
+            height.twips === 0 ||
+            height.twips > MAX_TABLE_TWIPS ||
+            !['exact', 'atLeast'].includes(height.rule ?? '')
+          )
+            return `${where}: height needs positive twips and an exact or atLeast rule`
+        }
+        for (const key of ['allowBreak', 'repeatHeader'])
+          if (op[key] !== undefined && typeof op[key] !== 'boolean')
+            return `${where}: ${key} must be boolean`
+        return ['height', 'allowBreak', 'repeatHeader'].some((key) => op[key] !== undefined)
+          ? null
+          : `${where}: provide row formatting`
+      },
+      apply: runSetRowFormat,
+    },
+    {
       ...OP_CONTRACTS.setTableCellFormat,
       validate(op, where) {
         const shape = h.validateShape(op, this, where)
@@ -970,8 +1158,17 @@ export function tableOpDefs(h: TableOpHelpers): OpDef[] {
           const b = checkBorders(op.borders, where, h)
           if (b) return b
         }
-        if (['fill', 'vAlign', 'width', 'borders'].every((k) => op[k] === undefined)) {
-          return `${where}: give at least one of fill, vAlign, width, borders`
+        if (!validEdges(op.margins))
+          return `${where}: margins must be side lengths in twips or null`
+        if (op.wrapText !== undefined && typeof op.wrapText !== 'boolean')
+          return `${where}: wrapText must be boolean`
+        if (
+          op.textDirection != null &&
+          !['tbRl', 'btLr', 'tbRlV', 'lrTbV'].includes(String(op.textDirection))
+        )
+          return `${where}: invalid cell text direction`
+        if (this.keys.every((key) => key === 'range' || op[key] === undefined)) {
+          return `${where}: provide cell formatting`
         }
         return null
       },

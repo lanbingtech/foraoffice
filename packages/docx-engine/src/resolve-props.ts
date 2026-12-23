@@ -639,6 +639,18 @@ export function resolveParagraphPropsXml(
   return resolveParagraphProps(paragraphPropertiesFromXml(xml), ctx, opts)
 }
 
+/** Resolve the run properties serialized by the editor, without serializing run content. */
+export function resolveRunPropsXml(
+  xml: string,
+  paragraph: EffectivePPr,
+  ctx: ResolveCtx,
+): EffectiveRPr {
+  const rPr = xml
+    ? (xmlParser.parse(xml) as XNode[]).find((node) => nameOf(node) === 'w:rPr')
+    : undefined
+  return resolveRunProps(rPr, paragraph, ctx)
+}
+
 export function readDirectSpecialIndent(xml: string): DirectSpecialIndent {
   if (!xml.includes('<w:ind')) return {}
   const pPr = paragraphPropertiesFromXml(xml)
