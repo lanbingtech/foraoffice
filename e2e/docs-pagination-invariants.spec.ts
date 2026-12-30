@@ -378,7 +378,7 @@ test.describe('pagination invariants (rendered)', () => {
                 ? pm.getBoundingClientRect().top
                 : turns[pageIdx - 1].bottom - turns[pageIdx - 1].mt * zoom
             const box = pm.querySelector<HTMLElement>(
-              '.doc-cell-boxes-page > .doc-textbox[data-cell-page]',
+              '.doc-cell-boxes-page .doc-textbox[data-cell-page]',
             )
             const tr = box?.closest('tr')
             const table = tr?.closest('table')

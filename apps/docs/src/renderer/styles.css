@@ -7469,7 +7469,7 @@ body.docs-crop-active .doc-protected[data-doc-protected='image'] .doc-img-wrap {
 /* preview: page-positioned cell boxes draw once per owning page at page
    coordinates (.pv-cell-page-box, PaginationPreview); the in-flow clones stay
    for layout but never paint */
-.pv-clip .doc-cell-boxes-page > .doc-textbox[data-cell-page] {
+.pv-clip .doc-cell-boxes-page {
   visibility: hidden;
 }
 .pv-cell-page-box {
@@ -7478,7 +7478,8 @@ body.docs-crop-active .doc-protected[data-doc-protected='image'] .doc-img-wrap {
   height: 0;
   overflow: visible;
 }
-.pv-cell-page-box > .doc-textbox {
+.pv-cell-page-box > :is(.doc-textbox, .box-rotator),
+.pv-cell-page-box > .box-rotator > .doc-textbox {
   left: 0 !important;
   top: 0 !important;
   translate: none;
@@ -14665,8 +14666,16 @@ tr > .page-gap-cut {
 
 /* the zero-width host must not collapse an absolutely-positioned box:
    its own width (from the anchor extent) wins over the 100% cap */
-.doc-cell-boxes > .doc-textbox {
+.doc-cell-boxes > .doc-textbox,
+.doc-cell-boxes > .box-rotator,
+.doc-cell-boxes > .box-rotator > .doc-textbox {
   max-width: none;
+}
+
+/* The cell frame owns the authored extent and offset. Paragraph spacing
+   inside it would push the visible box away from the frame and rotate grip. */
+.doc-cell-boxes > .box-rotator > .doc-textbox {
+  margin: 0;
 }
 
 .doc-nested-table .doc-table {

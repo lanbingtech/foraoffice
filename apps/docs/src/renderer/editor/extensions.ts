@@ -4572,7 +4572,9 @@ function protectedDomSpec(node: PmNode): DomSpec {
       shapeRotatorSpec(box, renderTextboxSpec(box, { inCell: true, editorChrome: true }), true),
     )
     const a = spec[1] as Record<string, string>
-    a.class += ' doc-protected doc-protected-textboxes doc-drawing-objects doc-protected-floating'
+    // The cell strut owns its width and page translation. A body float
+    // would reset the strut to full width and override its page offsets.
+    a.class += ' doc-protected doc-protected-textboxes doc-drawing-objects'
     a['data-doc-protected'] = 'cell-drawings'
     spec.splice(2, 0, ...drawingMoveHandles(boxes, node).handles)
     if (boxes.some((b) => b.drawingSource?.grouped)) a.class += ' doc-protected-drawing-group'

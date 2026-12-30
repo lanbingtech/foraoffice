@@ -1,3 +1,4 @@
+import { collectCellPageBoxes } from '../src/renderer/components/PaginationPreview'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -416,6 +417,42 @@ describe('pinCellBoxesToPage', () => {
     expect(bar.style.getPropertyValue('--cell-page-dy')).toBe('-172.0px')
     expect(bar.style.getPropertyValue('--cell-page-dx')).toBe('-113.0px')
     expect(marginX.style.getPropertyValue('--cell-page-dx')).toBe('-10.0px')
+  })
+
+  it('pins the editable object frame once and preserves its rotation in the preview', () => {
+    const pm = paper()
+    const box = pageBox(pm, 355, 205, {
+      cellPageX: '20',
+      cellPageY: '55',
+      pageRelFrom: 'page',
+      pageRelXFrom: 'page',
+    })
+    const frame = document.createElement('div')
+    frame.className = 'box-rotator'
+    frame.style.transform = 'rotate(15deg)'
+    frame.style.zIndex = '-1'
+    box.replaceWith(frame)
+    frame.append(box)
+    frame.getBoundingClientRect = () => rect(355, 205, 108, 88)
+    pinCellBoxesToPage(pm, 1)
+    expect(frame.style.getPropertyValue('--cell-page-dy')).toBe('-300.0px')
+    expect(frame.style.getPropertyValue('--cell-page-dx')).toBe('-185.0px')
+    expect(box.style.getPropertyValue('--cell-page-dy')).toBe('')
+    expect(box.dataset.pinPage).toBe('0')
+    clampCellBoxTops(pm, 400, 1)
+    expect(frame.style.getPropertyValue('--page-float-dy')).toBe('')
+    frame.getBoundingClientRect = () => rect(55, 20, 108, 88)
+    pinCellBoxesToPage(pm, 1)
+    expect(frame.style.getPropertyValue('--cell-page-dy')).toBe('-300.0px')
+    expect(collectCellPageBoxes(pm)).toEqual([
+      expect.objectContaining({
+        page: 0,
+        offX: 20,
+        offY: 55,
+        behind: true,
+        html: expect.stringContaining('rotate(15deg)'),
+      }),
+    ])
   })
 
   it('adds the centered page offset (--page-cx) of the owning block', () => {

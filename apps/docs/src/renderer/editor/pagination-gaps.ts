@@ -1987,9 +1987,7 @@ export function syncAnchorBands(pm: HTMLElement, factor: number, modernLayout = 
  */
 export function clampCellBoxTops(pm: HTMLElement, paperTop: number, factor: number): void {
   const boxes = Array.from(
-    pm.querySelectorAll<HTMLElement>(
-      '.doc-cell-boxes > .doc-textbox:not([data-cell-page]), .doc-cell-boxes > div:not([data-cell-page])',
-    ),
+    pm.querySelectorAll<HTMLElement>('.doc-cell-boxes:not(.doc-cell-boxes-page) > div'),
   )
   const rects = boxes.map((box) => box.getBoundingClientRect())
   boxes.forEach((box, i) => {
@@ -1998,6 +1996,21 @@ export function clampCellBoxTops(pm: HTMLElement, paperTop: number, factor: numb
     const naturalTop = r.top - appliedFloatShift(box) * factor
     writeFloatShift(box, Math.max(0, (paperTop - naturalTop) / factor))
   })
+}
+
+/**
+ * Page ownership belongs to the native textbox. In the editor the rotation
+ * frame owns the float geometry and handles. A read-only box is its own frame.
+ */
+export function pageCellBoxes(pm: HTMLElement) {
+  return Array.from(
+    pm.querySelectorAll<HTMLElement>('.doc-cell-boxes-page .doc-textbox[data-cell-page]'),
+    (box) => {
+      const parent = box.parentElement
+      const frame = parent?.classList.contains('box-rotator') ? parent : box
+      return { box, frame }
+    },
+  )
 }
 
 /**
@@ -2076,9 +2089,7 @@ export function pinCellBoxesToPage(
   factor: number,
   cuts?: readonly PageCut[],
 ): void {
-  const boxes = Array.from(
-    pm.querySelectorAll<HTMLElement>('.doc-cell-boxes-page > .doc-textbox[data-cell-page]'),
-  )
+  const boxes = pageCellBoxes(pm)
   if (boxes.length === 0) return
   const pmRect = pm.getBoundingClientRect()
   const pmCs = getComputedStyle(pm)
@@ -2092,12 +2103,12 @@ export function pinCellBoxesToPage(
     while (block && block.parentElement !== pm) block = block.parentElement
     return block ? parseFloat(getComputedStyle(block).getPropertyValue('--page-cx')) || 0 : 0
   }
-  const rects = boxes.map((box) => box.getBoundingClientRect())
-  boxes.forEach((box, i) => {
+  const rects = boxes.map(({ frame }) => frame.getBoundingClientRect())
+  boxes.forEach(({ box, frame }, i) => {
     const r = rects[i]
     if (r.height <= 0) return
-    const appliedX = parseFloat(box.dataset.cellPageDx ?? '') || 0
-    const appliedY = parseFloat(box.dataset.cellPageDy ?? '') || 0
+    const appliedX = parseFloat(frame.dataset.cellPageDx ?? '') || 0
+    const appliedY = parseFloat(frame.dataset.cellPageDy ?? '') || 0
     const naturalTop = r.top - appliedY * factor
     const naturalLeft = r.left - appliedX * factor
     const idx = paperPageAt(pages, naturalTop)
@@ -2115,13 +2126,13 @@ export function pinCellBoxesToPage(
     const targetLeft = pmRect.left + (pageLeftOf(box) + (fromPaperEdge ? offX : ml + offX)) * factor
     const dy = (targetTop - naturalTop) / factor
     const dx = (targetLeft - naturalLeft) / factor
-    if (Math.abs(dy - appliedY) > 0.5 || !box.dataset.cellPageDy) {
-      box.style.setProperty('--cell-page-dy', `${dy.toFixed(1)}px`)
-      box.dataset.cellPageDy = String(dy)
+    if (Math.abs(dy - appliedY) > 0.5 || !frame.dataset.cellPageDy) {
+      frame.style.setProperty('--cell-page-dy', `${dy.toFixed(1)}px`)
+      frame.dataset.cellPageDy = String(dy)
     }
-    if (Math.abs(dx - appliedX) > 0.5 || !box.dataset.cellPageDx) {
-      box.style.setProperty('--cell-page-dx', `${dx.toFixed(1)}px`)
-      box.dataset.cellPageDx = String(dx)
+    if (Math.abs(dx - appliedX) > 0.5 || !frame.dataset.cellPageDx) {
+      frame.style.setProperty('--cell-page-dx', `${dx.toFixed(1)}px`)
+      frame.dataset.cellPageDx = String(dx)
     }
     if (box.dataset.pinPage !== String(page)) box.dataset.pinPage = String(page)
   })

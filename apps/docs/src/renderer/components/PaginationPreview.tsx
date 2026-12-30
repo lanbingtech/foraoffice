@@ -94,7 +94,11 @@ import {
   type AnchorBlock,
   type AnchorPoint,
 } from '../editor/margin-annotations'
-import { pageBorderArtStripStyle, pageBorderStyleOf } from '../editor/pagination-gaps'
+import {
+  pageBorderArtStripStyle,
+  pageBorderStyleOf,
+  pageCellBoxes,
+} from '../editor/pagination-gaps'
 import { textColorValue } from '../editor/text-color'
 import { textOutlineCssValue } from '../editor/text-outline'
 import { noteMarkText } from '../note-format'
@@ -912,9 +916,7 @@ export interface CellPageBox {
 
 export function collectCellPageBoxes(pm: HTMLElement): CellPageBox[] {
   const out: CellPageBox[] = []
-  for (const box of pm.querySelectorAll<HTMLElement>(
-    '.doc-cell-boxes-page > .doc-textbox[data-cell-page]',
-  )) {
+  for (const { box, frame } of pageCellBoxes(pm)) {
     const page = parseInt(box.dataset.pinPage ?? '', 10)
     if (!Number.isFinite(page)) continue
     out.push({
@@ -923,8 +925,8 @@ export function collectCellPageBoxes(pm: HTMLElement): CellPageBox[] {
       offY: parseFloat(box.dataset.cellPageY ?? '') || 0,
       fromPaperEdge: box.dataset.pageRelXFrom === 'page',
       fromPage: box.dataset.pageRelFrom === 'page',
-      behind: (parseInt(box.style.zIndex, 10) || 0) < 0,
-      html: box.outerHTML,
+      behind: (parseInt(frame.style.zIndex, 10) || 0) < 0,
+      html: frame.outerHTML,
     })
   }
   return out
