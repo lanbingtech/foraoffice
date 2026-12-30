@@ -46,6 +46,9 @@ import { inlineToRuns } from '../editor/convert'
 import { DIRECT_PARA_ATTRS } from '../editor/style-formatting'
 import {
   editableBoxText,
+  removeDrawingObjects,
+  drawingOrdinals,
+  drawingMembers,
   isDrawingCarrier,
   DRAWING_GROUP_TRANSLATIONS,
   drawingGroupTranslations,
@@ -1479,7 +1482,13 @@ function runClearList(op: Op, env: RunEnv): OpResult {
   return { op: 'clearList', matched: matched.length, changed, skippedProtected }
 }
 
-const IMAGE_TARGET_OPS = ['replaceImage', 'setImageProperties', 'setImageWrap', 'setImagePosition']
+const IMAGE_TARGET_OPS = [
+  'deleteDrawing',
+  'replaceImage',
+  'setImageProperties',
+  'setImageWrap',
+  'setImagePosition',
+]
 function mappedPictureKind(kind: string, type: string): string {
   return type === 'docInlineImage' ? 'image' : type === 'docProtected' ? 'protected' : kind
 }
@@ -1935,7 +1944,9 @@ register({
     if (
       !size ||
       node.attrs.drawingIndex == null ||
-      tr.doc.resolve(pos).parent.type.name !== 'docDrawingParagraph'
+      !['docDrawingParagraph', 'docParagraph', 'docListItem'].includes(
+        tr.doc.resolve(pos).parent.type.name,
+      )
     )
       throw new Error('Use a replaceable image in a drawing paragraph.')
     const attrs = replaceInFrame(node, url, size)
@@ -1995,6 +2006,43 @@ register({
     )
   },
   apply: runPictureLayout,
+})
+
+register({
+  ...OP_CONTRACTS.deleteDrawing,
+  validate(op, where) {
+    const error = validateShape(op, this, where)
+    if (error) return error
+    const target = op.target?.engine
+    if (op.group !== undefined && (typeof op.group !== 'boolean' || target?.kind !== 'shape'))
+      return where + ': group applies to an exact queried shape.'
+    if (
+      !target ||
+      Object.keys(op.target!).length !== 1 ||
+      !(
+        (target.kind === 'shape' && Number.isSafeInteger(target.objectIndex)) ||
+        target.kind === 'image'
+      )
+    )
+      return where + ': query an exact native drawing or inline picture.'
+    return null
+  },
+  apply(op, { tr, ctx }) {
+    const target = targetOf(op)
+    const pos = target.range!.from
+    const node = tr.doc.nodeAt(pos)!
+    if (ctx.track) throw Error('Drawing deletion cannot be represented as a tracked change.')
+    if (target.engine?.kind === 'image') {
+      if (node.type.name !== 'docInlineImage' || node.attrs.drawingIndex == null)
+        throw Error('Address a mixed inline picture.')
+      tr.delete(pos, pos + node.nodeSize)
+    } else {
+      const index = target.engine!.objectIndex!
+      if (!node.attrs.textboxes?.[index]?.drawingSource) throw Error('Missing native shape target')
+      removeDrawingObjects(tr, pos, drawingMembers(node.attrs.textboxes, index, op.group === true))
+    }
+    return { op: op.op, matched: 1, changed: 1, skippedProtected: 0 }
+  },
 })
 
 register({
@@ -2141,7 +2189,10 @@ register({
         if (dxEmu !== current.dxEmu || dyEmu !== current.dyEmu)
           attrs[DRAWING_GROUP_TRANSLATIONS] = { ...moves, [source.drawingIndex]: { dxEmu, dyEmu } }
       } else {
-        if (idx !== 0 || boxes.length !== 1 || !shapeWrapOf(box))
+        if (
+          !(source && !source.grouped && box.floating) &&
+          (idx !== 0 || boxes.length !== 1 || !shapeWrapOf(box))
+        )
           throw new Error('Position changes require an independent floating object.')
         box.offsetXEmu = Math.round(
           Number(op.xPx ?? (box.offsetXEmu ?? 0) / EMU_PER_PX) * EMU_PER_PX,
@@ -2149,8 +2200,10 @@ register({
         box.offsetYEmu = Math.round(
           Number(op.yPx ?? (box.offsetYEmu ?? 0) / EMU_PER_PX) * EMU_PER_PX,
         )
-        attrs.imageOffsetXEmu = box.offsetXEmu
-        attrs.imageOffsetYEmu = box.offsetYEmu
+        if (boxes.length === 1 && node.type.name !== 'docCellBoxes') {
+          attrs.imageOffsetXEmu = box.offsetXEmu
+          attrs.imageOffsetYEmu = box.offsetYEmu
+        }
       }
     }
     if (!Object.keys(attrs).length && JSON.stringify(box) === JSON.stringify(original))
@@ -2436,7 +2489,7 @@ export function executeOps(editor: Editor, ops: unknown, ctx: OpContext = {}): E
         if (
           (target.kind === 'shape' || target.objectIndex !== undefined) &&
           (target.kind !== 'shape' ||
-            !['setShapeFormat', 'setShapeText'].includes(op.op) ||
+            !['setShapeFormat', 'setShapeText', 'deleteDrawing'].includes(op.op) ||
             target.textRange)
         )
           throw new Error('Use setShapeFormat or setShapeText on an object target.')
@@ -2496,12 +2549,16 @@ export function executeOps(editor: Editor, ops: unknown, ctx: OpContext = {}): E
         if (
           imageTarget &&
           original.attrs.drawingIndex != null &&
-          !['setImageProperties', 'replaceImage'].includes(op.op)
+          !['setImageProperties', 'replaceImage', 'deleteDrawing'].includes(op.op)
         )
           throw new Error('Mixed-paragraph pictures retain their inline anchor.')
         if (imageTarget && !canEditBodyPicture(original, tr.before.resolve(range.from).depth))
           throw new Error('Only editable body pictures support this operation.')
         const parent = tr.before.resolve(range.from)
+        if (imageTarget && original.attrs.drawingIndex != null) {
+          for (let level = 1; level <= parent.depth; level++)
+            if (hasDeletionRevision(parent.node(level))) throw Error('Deleted drawing host.')
+        }
         if (paragraphTarget || runTarget || target.textRange) {
           if (!PARAGRAPH_TYPES.has(original.type.name) || hasDeletionRevision(original))
             throw new Error('This target does not address a live editable paragraph.')
@@ -2510,6 +2567,15 @@ export function executeOps(editor: Editor, ops: unknown, ctx: OpContext = {}): E
             if (isDrawingCarrier(ancestor.type.name) || hasDeletionRevision(ancestor))
               throw new Error('The target belongs to protected or deleted content.')
           }
+        } else if (target.kind === 'shape' && original.type.name === 'docCellBoxes') {
+          if (
+            parent.depth !== 3 ||
+            parent.node(1).type.name !== 'docTable' ||
+            (parent.parent.type.spec.tableRole !== 'cell' &&
+              parent.parent.type.spec.tableRole !== 'header_cell') ||
+            [1, 2, 3].some((d) => hasDeletionRevision(parent.node(d)))
+          )
+            throw Error('Invalid or protected table drawing.')
         } else if (!imageTarget && parent.depth !== 0) {
           throw new Error('Use a paragraph or run target for content inside a block.')
         }
@@ -2542,10 +2608,26 @@ export function executeOps(editor: Editor, ops: unknown, ctx: OpContext = {}): E
             : undefined
         if (target.textRange && (op.op === 'setFont' || op.op === 'clearFormatting') && !text)
           throw new Error('The targeted characters were removed by an earlier operation.')
+        // Resolve against the revision the client queried. Two deletes in
+        // one atomic request must not shift the second child onto its neighbour.
+        if (target.kind === 'shape' && original.attrs.textboxes) {
+          const index = target.objectIndex!
+          const id = drawingOrdinals(
+            original.attrs.textboxes.length,
+            original.attrs.removedBoxes ?? [],
+          )[index]
+          const next = drawingOrdinals(
+            current.attrs.textboxes?.length ?? 0,
+            current.attrs.removedBoxes ?? [],
+          ).indexOf(id)
+          if (next < 0 || !original.attrs.textboxes[index])
+            throw Error('The addressed drawing was removed by a previous operation.')
+          resolved = { ...op, target: { ...op.target, engine: { ...target, objectIndex: next } } }
+        }
         resolved = {
-          ...op,
+          ...resolved,
           target: {
-            ...op.target,
+            ...resolved.target,
             range: {
               from: text?.from ?? mapped.from,
               to: text?.to ?? mapped.to,

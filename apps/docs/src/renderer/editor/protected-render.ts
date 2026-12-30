@@ -2294,7 +2294,10 @@ function cellParaSpec(
 /** anchored shapes/textboxes of a table cell: a zero-width float strut whose
  * height reserves the lowest box bottom (Word grows the row to hold them);
  * wrapNone boxes overlay the cell without growing it */
-export function cellBoxesSpec(boxes: TextboxDisplay[]): DomSpec {
+export function cellBoxesSpec(
+  boxes: TextboxDisplay[],
+  render?: (box: TextboxDisplay) => DomSpec,
+): DomSpec {
   if (boxes.length === 0) return ['div', { class: 'doc-cell-boxes' }]
   // a page-positioned group (splitCellBoxGroup) gets its own strut: the
   // preview un-positions it so the boxes resolve against the page box like
@@ -2313,7 +2316,7 @@ export function cellBoxesSpec(boxes: TextboxDisplay[]): DomSpec {
       style: bottom > 0 ? `height:${bottom.toFixed(1)}px` : '',
     },
     ...boxes.map((b): DomSpec => {
-      const spec = renderTextboxSpec(b, { inCell: true })
+      const spec = render?.(b) ?? renderTextboxSpec(b, { inCell: true })
       if (b.floating) return spec
       const left = (b.offsetXEmu ?? 0) / 9525
       const top = (b.offsetYEmu ?? 0) / 9525

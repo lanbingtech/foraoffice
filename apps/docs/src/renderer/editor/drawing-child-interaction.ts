@@ -62,7 +62,12 @@ export function drawingChildInteraction(document?: FloatingObjectDragDocument): 
           }
           if (!el || !rotator) return false
           const index = elements.indexOf(el)
-          if (index < 0 || !boxes[index].drawingSource?.grouped) return false
+          if (index < 0 || !boxes[index].drawingSource) return false
+          const oldStandalone =
+            node?.type.name === 'docProtected' &&
+            boxes.length === 1 &&
+            !boxes[index].drawingSource?.grouped
+          if (oldStandalone) return false
           cancelActive?.()
           const box = boxes[index]
           const resize = target.classList.contains('box-resize-handle')
@@ -210,7 +215,7 @@ function dragDrawingGroup(
   const y = event.clientY
   event.preventDefault()
   event.stopPropagation()
-  view.dispatch(selectBoxAt(view.state.tr, pos, first))
+  view.dispatch(selectBoxAt(view.state.tr, pos, first, true))
   view.focus()
   const localDoc = view.state.doc
   const sourceDoc = source?.readState().doc
@@ -286,6 +291,7 @@ function dragDrawingGroup(
         ),
         position,
         first,
+        true,
       ).setMeta(COMMIT_GEOMETRY, true)
       scroller?.removeEventListener('scroll', paint)
       if (source) {

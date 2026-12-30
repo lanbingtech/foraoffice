@@ -75,8 +75,7 @@ describe('styles.css flow gaps', () => {
   it('reveals resize handles inside the selected chart frame and floating shape box', () => {
     expect(
       rule(`
-      :is(.doc-protected-textboxes:hover, .ProseMirror-focused .doc-protected-textboxes.ProseMirror-selectednode)
-      > :is(.box-rotator, .doc-textbox-side) .box-resize-handle
+      .doc-protected-textboxes:not(.doc-content-editing) > .box-rotator:hover .box-resize-handle
     `),
     ).toMatch(/opacity:\s*1/)
     expect(

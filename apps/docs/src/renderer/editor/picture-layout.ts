@@ -79,7 +79,7 @@ export function canEditBodyPicture(node: Node, depth: number): boolean {
   if (depth === 0) return canEditStandalonePicture(node)
   const a = node.attrs
   return (
-    depth === 1 &&
+    (depth === 1 || (depth === 4 && a.drawingIndex != null)) &&
     node.type.name === 'docInlineImage' &&
     a.bodyPicture === true &&
     !!a.dataUrl &&

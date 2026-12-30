@@ -1,4 +1,5 @@
-﻿import { afterEach, describe, expect, it, vi } from 'vitest'
+import { removeDrawingObjects } from '../src/renderer/editor/drawing-group'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor } from '@tiptap/core'
 import {
   inlinePictureDrawingXml,
@@ -41,6 +42,81 @@ async function open(bodyXml = GROUPED_DRAWING) {
   }
   return { editor, parsed, boxes, update, save }
 }
+
+describe('drawing occurrence deletion', () => {
+  it('keeps the surviving native group at its cell paragraph after a table rebuild', async () => {
+    const group = GROUPED_DRAWING_WITH_FALLBACK.replace(
+      '<wp:inline>',
+      '<wp:anchor relativeHeight="1" behindDoc="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>',
+    )
+      .replace('</wp:inline>', '</wp:anchor>')
+      .replace('<wp:docPr', '<wp:wrapNone/><wp:docPr')
+    const { editor, save } = await open(
+      '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>First</w:t></w:r></w:p>' +
+        group +
+        '</w:tc></w:tr></w:tbl>',
+    )
+    const tr = editor.state.tr
+    editor.state.doc.descendants((node, pos) => {
+      if (node.type.name === 'docTableCell') tr.setNodeAttribute(pos, 'colwidth', [420])
+      if (node.type.name === 'docCellBoxes') {
+        removeDrawingObjects(tr, pos, [0])
+        tr.insert(pos, editor.schema.nodes.docParagraph.create())
+      }
+    })
+    editor.view.dispatch(tr)
+    const table = (await save()).blocks[0]
+    const cell = table.table!.rows[0][0]
+    expect(cell.anchoredBoxes?.map((b) => b.shapeId)).toEqual(['11', '12', '13', '14'])
+    expect(cell.anchoredBoxAnchors).toEqual([2, 2, 2, 2])
+    expect(cell.paras[0]).toBe('First')
+    expect(table.originalXml).not.toContain('id="Box 10"')
+    expect(table.originalXml).toContain('id="Box 11"')
+    expect(table.originalXml).toContain('w:w="6300"')
+  })
+  it('keeps source ordinals across two non-adjacent cuts, editing the surviving child and undoing', async () => {
+    const { editor, save, parsed, update, boxes } = await open(GROUPED_DRAWING_WITH_FALLBACK)
+    const before = boxes()
+    expect(before.length).toBeGreaterThanOrEqual(3)
+    editor.view.dispatch(removeDrawingObjects(editor.state.tr, 0, [0]))
+    editor.view.dispatch(removeDrawingObjects(editor.state.tr, 0, [1]))
+    update(0, { widthPx: 241 })
+    const stored = (await save()).blocks[0]
+    expect(stored.textboxes?.[0].widthPx).toBe(241)
+    expect(stored.textboxes?.map((b) => b.shapeId)).toEqual(
+      before.filter((_, i) => ![0, 2].includes(i)).map((b) => b.shapeId),
+    )
+    expect(stored.originalXml).not.toContain('id="' + before[0].drawingSource!.name + '"')
+    expect(stored.originalXml).not.toContain('id="' + before[2].drawingSource!.name + '"')
+    expect((await save()).blocks[0].originalXml).toEqual(stored.originalXml)
+    for (let attempt = 0; attempt < 3 && editor.can().undo(); attempt++) editor.commands.undo()
+    expect(boxes()).toEqual(parsed.blocks[0].textboxes)
+  })
+  it('removes the entire addressed group including its VML twin and retains adjacent runs', async () => {
+    const xml = GROUPED_DRAWING_WITH_FALLBACK.replace(
+      /<\/w:p>$/,
+      '<w:r><w:t>After</w:t></w:r></w:p>',
+    )
+    const { editor, boxes, save } = await open(xml)
+    editor.view.dispatch(
+      removeDrawingObjects(
+        editor.state.tr,
+        0,
+        boxes().map((_, i) => i),
+      ),
+    )
+    const result = { originalXml: (await save()).blocks.map((b) => b.originalXml).join('') }
+    expect(result.originalXml).not.toContain('<w:drawing')
+    expect(result.originalXml).not.toContain('<v:group')
+    expect(result.originalXml).toContain('After')
+  })
+  it('rejects invalid and missing targets without changing the source', async () => {
+    const { editor, boxes } = await open()
+    const before = boxes()
+    expect(() => removeDrawingObjects(editor.state.tr, 0, [before.length])).toThrow()
+    expect(boxes()).toBe(before)
+  })
+})
 
 describe('manual grouped drawing edits', () => {
   it('resizes and moves the second child without changing its siblings or group extent', async () => {
@@ -268,6 +344,9 @@ describe('inline drawings beside a native group', () => {
     expect(widths(deleted)).toEqual([150])
     expect(deleted.textboxes).toEqual(parsed.blocks[0].textboxes)
     expect(editor.commands.undo()).toBe(true)
+    expect(widths(await save())).toEqual([120, 150])
+    editor.view.dispatch(removeDrawingObjects(editor.state.tr, 0, [0]))
+    expect(editor.state.selection.$from.parent.type.name).not.toBe('docDrawingParagraph')
     expect(widths(await save())).toEqual([120, 150])
   })
 })

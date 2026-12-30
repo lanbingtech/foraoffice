@@ -1545,6 +1545,8 @@ export interface TableCell {
   /** nested tables inside this cell (shown as read-only sub-tables; bytes kept faithful by the outer table) */
   nestedTables?: TableModel[]
   /** anchored shapes/textboxes inside cell paragraphs (display-only; Word grows the row to hold them) */
+  /** Part-local anchor runs for structural table regeneration only. */
+  sourceAnchors?: string[]
   anchoredBoxes?: TextboxDisplay[]
   /** per anchored box: index of its anchor paragraph (positionV "paragraph" origin); absent = cell top */
   anchoredBoxAnchors?: number[]

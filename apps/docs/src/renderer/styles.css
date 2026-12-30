@@ -6614,8 +6614,10 @@ tr:has(> :is(td, th) .page-gap-cell-spacer) {
   pointer-events: none;
 }
 
-.doc-protected:hover > .doc-move-handle,
-.ProseMirror-focused .doc-protected.ProseMirror-selectednode > .doc-move-handle {
+.doc-protected:not(.doc-drawing-objects):hover > .doc-move-handle,
+.ProseMirror-focused
+  .doc-protected:not(.doc-drawing-objects).ProseMirror-selectednode
+  > .doc-move-handle {
   opacity: 1;
   pointer-events: auto;
 }
@@ -6676,11 +6678,15 @@ body.docs-crop-active .doc-protected[data-doc-protected='image'] .doc-img-wrap {
   max-width: 100%;
 }
 
-:is(
-    .doc-protected-textboxes:hover,
-    .ProseMirror-focused .doc-protected-textboxes.ProseMirror-selectednode
-  )
-  > :is(.box-rotator, .doc-textbox-side)
+.doc-protected-textboxes:not(.doc-content-editing) > .box-rotator:hover .box-resize-handle,
+.ProseMirror-focused
+  .doc-protected-textboxes:not(.doc-content-editing)
+  > .box-rotator.drawing-selected
+  .box-resize-handle,
+.doc-protected-textboxes:not(.doc-content-editing) > .doc-textbox-side:hover .box-resize-handle,
+.ProseMirror-focused
+  .doc-protected-textboxes:not(.doc-content-editing).ProseMirror-selectednode
+  > .doc-textbox-side
   .box-resize-handle {
   opacity: 1;
   pointer-events: auto;
@@ -6710,11 +6716,15 @@ body.docs-crop-active .doc-protected[data-doc-protected='image'] .doc-img-wrap {
   pointer-events: none;
 }
 
-:is(
-    .doc-protected-textboxes:hover,
-    .ProseMirror-focused .doc-protected-textboxes.ProseMirror-selectednode
-  )
-  > :is(.box-rotator, .doc-textbox-side)
+.doc-protected-textboxes:not(.doc-content-editing) > .box-rotator:hover .box-rotate-handle,
+.ProseMirror-focused
+  .doc-protected-textboxes:not(.doc-content-editing)
+  > .box-rotator.drawing-selected
+  .box-rotate-handle,
+.doc-protected-textboxes:not(.doc-content-editing) > .doc-textbox-side:hover .box-rotate-handle,
+.ProseMirror-focused
+  .doc-protected-textboxes:not(.doc-content-editing).ProseMirror-selectednode
+  > .doc-textbox-side
   .box-rotate-handle {
   opacity: 1;
   pointer-events: auto;
@@ -6725,26 +6735,18 @@ body.docs-crop-active .doc-protected[data-doc-protected='image'] .doc-img-wrap {
   pointer-events: none;
 }
 
-/* A group's handles belong to the hovered child. Showing every child's grips
-   on the shared node lets neighbouring handles cover a different shape. */
-.doc-protected-drawing-group:hover > .box-rotator > :is(.box-resize-handle, .box-rotate-handle),
-.ProseMirror-focused
-  .doc-protected-drawing-group.ProseMirror-selectednode
-  > .box-rotator
-  > :is(.box-resize-handle, .box-rotate-handle) {
-  opacity: 0;
-  pointer-events: none;
-}
-
-.doc-protected-drawing-group:not(.doc-content-editing)
-  > .box-rotator:hover
-  > :is(.box-resize-handle, .box-rotate-handle),
-.ProseMirror-focused
-  .doc-protected-drawing-group.ProseMirror-selectednode:not(.doc-content-editing)
-  > .box-rotator:hover
-  > :is(.box-resize-handle, .box-rotate-handle) {
+/* The carrier also contains inline runs. Only a hit on the drawing itself
+   or a projected object selection may expose that drawing's chrome. */
+.doc-drawing-objects:not(.doc-content-editing):has(> .box-rotator:hover) > .doc-move-handle,
+.ProseMirror-focused .doc-drawing-objects:has(> .drawing-selected) > .doc-move-handle,
+.doc-drawing-objects > .doc-move-handle:hover {
   opacity: 1;
   pointer-events: auto;
+}
+
+.doc-drawing-objects > .box-rotator:hover > .doc-textbox,
+.ProseMirror-focused .doc-drawing-objects > .drawing-selected > .doc-textbox {
+  outline: 1px dashed var(--word-blue);
 }
 
 /* a turned box draws its own selection frame: the wrapper's border stays
@@ -7340,7 +7342,7 @@ body.docs-crop-active .doc-protected[data-doc-protected='image'] .doc-img-wrap {
   max-width: 100%;
 }
 
-.doc-protected-textboxes:hover {
+.doc-protected-textboxes:not(.doc-drawing-objects):hover {
   border-color: var(--border);
 }
 

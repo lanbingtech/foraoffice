@@ -1,3 +1,4 @@
+import { pasteCutDrawing } from './drawing-objects'
 /**
  * Clipboard pastes started from the UI (ribbon Paste, its split menu, Paste
  * Special, the context menu). Every entry runs the editor's full paste
@@ -83,6 +84,7 @@ export function pastePayload(
   mode?: PasteChoice,
 ): boolean {
   const { html, text, image } = payload
+  if (!mode && html && pasteCutDrawing(editor.view, html)) return true
   if (mode === 'picture') {
     if (!image) return false
     insertBlobImage(editor, image)

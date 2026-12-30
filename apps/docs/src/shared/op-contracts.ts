@@ -159,6 +159,14 @@ export const OP_CONTRACTS = {
     keys: [],
     target: 'required',
   },
+  deleteDrawing: {
+    name: 'deleteDrawing',
+    liveOnly: true,
+    signature:
+      '{ op: "deleteDrawing", target: { engine: item.target }, group?, deleteStructures? } // Remove one shape or mixed picture from a current query. group:true deletes its entire native group. For pictures include deleteStructures with that image’s exact structure id.',
+    keys: ['deleteStructures', 'group'],
+    target: 'required',
+  },
   replaceImage: {
     name: 'replaceImage',
     liveOnly: true,
@@ -639,6 +647,10 @@ const fieldOverrides: Record<string, Record<string, Record<string, unknown>>> = 
   setListLevel: { level: { ...integer, minimum: 0, maximum: 8 } },
   setOutlineLevel: { level: { ...integer, minimum: 0, maximum: 9 } },
   setTableFormat: { align: nullable(oneOf('left', 'center', 'right')) },
+  deleteDrawing: {
+    group: { type: 'boolean' },
+    deleteStructures: { type: 'array', items: { type: 'string' } },
+  },
   setShapeFormat: {
     wrap: nullable(oneOf(...IMAGE_WRAP_MODES)),
     outlineColor: patchString,

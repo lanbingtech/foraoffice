@@ -25,6 +25,7 @@ import { COMMIT_GEOMETRY, HOLD_GEOMETRY_PAINT, dragPaperAt } from './geometry-ed
 import { captureDragScroll, trackMouseGesture } from './mouse-gesture'
 import { createDragGuide, createDrawingResizePreview } from './drag-guide'
 import { selectBoxAt, selectedBoxPlugin } from './selected-box'
+import { drawingCommands } from './drawing-objects'
 import { drawingChildInteraction } from './drawing-child-interaction'
 import {
   isDrawingCarrier,
@@ -3615,24 +3616,6 @@ export const DocTableHeader = Node.create({
   },
 })
 
-/** Anchored shapes/textboxes inside a table cell (display-only): Word renders them
- *  in the cell and grows the row to hold them, so the wrapper takes the boxes'
- *  bottom extent as in-flow height (pagination then pushes the row like Word) */
-export const DocCellBoxes = Node.create({
-  name: 'docCellBoxes',
-  atom: true,
-  selectable: false,
-  addAttributes() {
-    return { boxes: { default: null as TextboxDisplay[] | null } }
-  },
-  parseHTML() {
-    return []
-  },
-  renderHTML({ node }) {
-    return cellBoxesSpec((node.attrs.boxes as TextboxDisplay[] | null) ?? [])
-  },
-})
-
 /** Nested table inside a cell: read-only atomic child table (editing the outer cell's text
  *  doesn't affect it; saving is byte-faithful via the outer table's originalXml, dropped on structural rebuild — matching old behavior) */
 export const DocNestedTable = Node.create({
@@ -4122,6 +4105,9 @@ export const DocProtected = Node.create({
       anchorLine: { default: null as Record<string, unknown> | null },
       /** display-only anchored textboxes (code boxes, callout cards) */
       textboxes: { default: null as TextboxDisplay[] | null },
+      removedBoxes: { default: null, rendered: false },
+      sourceOrdinals: { default: null, rendered: false },
+      anchor: { default: null, rendered: false },
       [DRAWING_GROUP_TRANSLATIONS]: { default: null },
       anchorSnapToGrid: { default: null as false | null },
       /** the anchor paragraph's own runs next to content textboxes (display-only) */
@@ -4233,7 +4219,11 @@ export const DocProtected = Node.create({
         node.type.name === 'docDrawingParagraph'
           ? (dom.querySelector<HTMLElement>('.doc-textbox-stray') ?? undefined)
           : undefined
-      if (contentDOM) dom.contentEditable = 'false'
+      if (contentDOM) {
+        dom.contentEditable = 'false'
+        // The inline story needs its own editable root for native cut/copy.
+        contentDOM.contentEditable = String(view.editable)
+      }
       const releasePicture = screenPicturesKey.getState(view.state)?.bind(node, dom)
       const getNode = () => currentNode
       const pos = getPos as () => number | undefined
@@ -4269,7 +4259,11 @@ export const DocProtected = Node.create({
           }
           // textbox commits only swap the textboxes attr; the sub-editors are
           // the source of truth, so keep the DOM (and editing session) alive
-          if (textboxes && attrsEqualExcept(n.attrs, currentNode.attrs, 'textboxes')) {
+          if (
+            textboxes &&
+            n.attrs.textboxes?.length === currentNode.attrs.textboxes?.length &&
+            attrsEqualExcept(n.attrs, currentNode.attrs, 'textboxes')
+          ) {
             currentNode = n
             textboxes.sync(n.attrs.textboxes as TextboxDisplay[] | null)
             return true
@@ -4287,6 +4281,14 @@ export const DocProtected = Node.create({
           // Let ProseMirror plugins receive handle presses; floating-object
           // dragging is implemented at the editor-view level.
           if (target?.closest?.('.doc-move-handle')) return false
+          if (
+            event.type === 'mousedown' &&
+            (event as MouseEvent).detail < 2 &&
+            target?.closest('.box-rotator') &&
+            dom.classList.contains('doc-drawing-objects') &&
+            !dom.classList.contains('doc-content-editing')
+          )
+            return false
           // Shape bodies (prst textboxes) drag-to-move on a plain press (Word
           // parity); a double-click still reaches the inner editor for the caret
           if (
@@ -4438,10 +4440,10 @@ function sideWrappedBoxSpec(box: TextboxDisplay, chrome = false): DomSpec {
  * orbit the column instead of the shape. An inline box sizes the rotator by
  * flow, so its only style is the turn.
  */
-function shapeRotatorStyle(box: TextboxDisplay): string {
+function shapeRotatorStyle(box: TextboxDisplay, inCell = false): string {
   const parts: string[] = []
   if (box.floating) {
-    parts.push(textboxFloatPlacement(box))
+    parts.push(textboxFloatPlacement(box, { inCell }))
     // a static box cannot paint its own rank: the rotator carries it
     if (box.behind) parts.push(`z-index:${Math.min(-1, -1000 + (box.z ?? 0))}`)
     else if (box.z !== undefined) parts.push(`z-index:${Math.max(1, 2 + box.z)}`)
@@ -4462,8 +4464,8 @@ function shapeRotatorStyle(box: TextboxDisplay): string {
  * still carries the rotation everywhere chrome-free (pagination preview,
  * cells, HTML export), which is why the editor spec suppresses it.
  */
-function shapeRotatorSpec(box: TextboxDisplay, boxSpec: DomSpec): DomSpec {
-  const style = shapeRotatorStyle(box)
+function shapeRotatorSpec(box: TextboxDisplay, boxSpec: DomSpec, inCell = false): DomSpec {
+  const style = shapeRotatorStyle(box, inCell)
   return [
     'div',
     { class: 'box-rotator', ...(style ? { style } : {}) },
@@ -4520,6 +4522,17 @@ const DrawingParagraph = DocProtected.extend({
   addProseMirrorPlugins: () => [],
 })
 
+/** Cell anchors share the same NodeView, selection, gestures and text editor
+ * as body anchors. Their layout strut is still relative to the cell. */
+export const DocCellBoxes = DocProtected.extend({
+  name: 'docCellBoxes',
+  group: '',
+  selectable: true,
+  draggable: false,
+  parseHTML: () => [],
+  addProseMirrorPlugins: () => [],
+})
+
 const DrawingText = Node.create({
   name: 'docDrawingText',
   inline: true,
@@ -4531,8 +4544,40 @@ const DrawingText = Node.create({
   },
 })
 
+function drawingMoveHandles(boxes: TextboxDisplay[], node: PmNode) {
+  const groups = new Map<
+    number,
+    NonNullable<NonNullable<TextboxDisplay['drawingSource']>['group']>
+  >()
+  for (const { drawingSource: source } of boxes)
+    if (source?.group) groups.set(source.drawingIndex, source.group)
+  const handles = [...groups].map(([index, group]) => {
+    const move = drawingGroupTranslations(node.attrs)[index]
+    const x = (group.originXEmu + (move?.dxEmu ?? 0)) / DRAWING_EMU_PER_PX
+    const y = (group.originYEmu + (move?.dyEmu ?? 0)) / DRAWING_EMU_PER_PX
+    return moveHandleSpec(t('editorMoveTextbox'), {
+      'data-drawing-group': String(index),
+      style: `left:${x - 14}px;top:${y - 14}px`,
+    })
+  })
+  return { groups, handles }
+}
+
 /** shared DOM spec for protected blocks (renderHTML + node view) */
 function protectedDomSpec(node: PmNode): DomSpec {
+  if (node.type?.name === 'docCellBoxes') {
+    const boxes = placedDrawingBoxes(node.attrs.textboxes ?? [], node.attrs)
+    const spec = cellBoxesSpec(boxes, (box) =>
+      shapeRotatorSpec(box, renderTextboxSpec(box, { inCell: true, editorChrome: true }), true),
+    )
+    const a = spec[1] as Record<string, string>
+    a.class += ' doc-protected doc-protected-textboxes doc-drawing-objects doc-protected-floating'
+    a['data-doc-protected'] = 'cell-drawings'
+    spec.splice(2, 0, ...drawingMoveHandles(boxes, node).handles)
+    if (boxes.some((b) => b.drawingSource?.grouped)) a.class += ' doc-protected-drawing-group'
+    return spec
+  }
+
   const {
     blockType,
     label,
@@ -4594,7 +4639,10 @@ function protectedDomSpec(node: PmNode): DomSpec {
     if (style) lineAttrs.style = style
     return ['div', attrs, ['span', lineAttrs]]
   }
-  if (Array.isArray(textboxes) && textboxes.length > 0) {
+  if (
+    Array.isArray(textboxes) &&
+    (textboxes.length > 0 || node.type?.name === 'docDrawingParagraph')
+  ) {
     attrs.class += ' doc-protected-textboxes'
     // paragraph justification centers inline shapes (WordArt) like Word
     const boxAlign = node.attrs.imageAlign
@@ -4602,6 +4650,12 @@ function protectedDomSpec(node: PmNode): DomSpec {
       attrs.class += ` doc-protected-boxes-${boxAlign}`
     }
     const boxes = placedDrawingBoxes(textboxes as TextboxDisplay[], node.attrs)
+    if (
+      node.type?.name === 'docDrawingParagraph' ||
+      boxes.length > 1 ||
+      boxes[0]?.drawingSource?.grouped
+    )
+      attrs.class += ' doc-drawing-objects'
     if (boxes.some((b) => b.drawingSource?.grouped)) attrs.class += ' doc-protected-drawing-group'
     const diagram = node.attrs.diagramDisplay as DiagramDisplay | null
     // every box floats at its own anchor offset (wrapNone / multi-drawing
@@ -4697,7 +4751,8 @@ function protectedDomSpec(node: PmNode): DomSpec {
       : singleBox
         ? [shapeRotatorSpec(boxes[0], renderTextboxSpec(boxes[0], { editorChrome: true }))]
         : boxes.map((b) =>
-            b.drawingSource?.grouped
+            b.drawingSource &&
+            (b.drawingSource.grouped || node.type?.name === 'docDrawingParagraph')
               ? shapeRotatorSpec(b, renderTextboxSpec(b, { editorChrome: true }))
               : renderTextboxSpec(b),
           )
@@ -4773,7 +4828,8 @@ function protectedDomSpec(node: PmNode): DomSpec {
     if (diagram?.shapes?.length) children.push(diagramSpecOf(diagram))
     // a turned single box draws its selection frame itself: the wrapper border
     // is axis-aligned around a box the rotator has turned (Word turns both)
-    if (singleBox && boxes[0].rotDeg) attrs.class += ' has-turned-box'
+    if (singleBox && boxes[0].rotDeg && !attrs.class.includes('doc-drawing-objects'))
+      attrs.class += ' has-turned-box'
     // page-type w:br the anchor paragraph carries next to the boxes: Word keeps
     // the anchor's flow line, so render the break chip as a stray line (nonzero
     // height — a zero-height carrier cannot advance the pagination Y coordinate)
@@ -4782,22 +4838,8 @@ function protectedDomSpec(node: PmNode): DomSpec {
       const spec = renderFieldSpec(fieldDisplay as FieldDisplay)
       if (spec) children.push(spec)
     }
-    const groups = new Map<
-      number,
-      NonNullable<NonNullable<TextboxDisplay['drawingSource']>['group']>
-    >()
-    for (const { drawingSource: source } of boxes)
-      if (source?.group) groups.set(source.drawingIndex, source.group)
-    const handles = [...groups].map(([index, group]) => {
-      const move = drawingGroupTranslations(node.attrs)[index]
-      const x = (group.originXEmu + (move?.dxEmu ?? 0)) / DRAWING_EMU_PER_PX
-      const y = (group.originYEmu + (move?.dyEmu ?? 0)) / DRAWING_EMU_PER_PX
-      return moveHandleSpec(t('editorMoveTextbox'), {
-        'data-drawing-group': String(index),
-        style: `left:${x - 14}px;top:${y - 14}px`,
-      })
-    })
-    if (!groups.size || boxes.some((box) => !box.drawingSource?.group))
+    const { groups, handles } = drawingMoveHandles(boxes, node)
+    if (boxes.length && (!groups.size || boxes.some((box) => !box.drawingSource?.group)))
       handles.push(moveHandleSpec(t('editorMoveTextbox')))
     return ['div', attrs, ...handles, ...children]
   }
@@ -5497,12 +5539,19 @@ function wireProtectedInteractionMode(
   contentEditor: ProtectedContentEditor | null,
 ): (() => void) | null {
   const handle = dom.querySelector('.doc-move-handle') as HTMLElement | null
-  if (!handle && !contentEditor) return null
+  if (!handle && !contentEditor && !dom.querySelector('.doc-textbox')) return null
 
-  const selectObject = () => {
+  let pressed: HTMLElement | null = null
+  const selectObject = (target: HTMLElement | null = pressed) => {
     const pos = getPos()
     if (typeof pos !== 'number') return
-    view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, pos)))
+    pressed = target
+    const box = target?.closest('.doc-textbox')
+    const index = box ? Array.from(dom.querySelectorAll('.doc-textbox')).indexOf(box) : -1
+    const tr = view.state.tr
+    view.dispatch(
+      index >= 0 ? selectBoxAt(tr, pos, index) : tr.setSelection(NodeSelection.create(tr.doc, pos)),
+    )
   }
   const setEditing = (editing: boolean) => {
     if (!contentEditor) editing = false
@@ -5520,18 +5569,44 @@ function wireProtectedInteractionMode(
     if (event.button !== 0) return
     const target = event.target as HTMLElement | null
     if (!target) return
-    if (target.closest('.doc-textbox-stray') && dom.querySelector('img[data-body-picture]')) {
+    if (target.closest('.doc-textbox-stray[contenteditable]')) {
       if (dom.classList.contains('doc-content-editing')) setEditing(false)
       return
     }
     if (target.closest('.doc-move-handle')) {
       setEditing(false)
-      selectObject()
+      const group = target.closest<HTMLElement>('[data-drawing-group]')
+      if (group) {
+        const pos = getPos()
+        if (typeof pos === 'number') {
+          const boxes = view.state.doc.nodeAt(pos)?.attrs.textboxes as TextboxDisplay[] | null
+          const drawing = Number(group.dataset.drawingGroup)
+          const index = boxes?.findIndex((b) => b.drawingSource?.drawingIndex === drawing) ?? -1
+          if (index >= 0) view.dispatch(selectBoxAt(view.state.tr, pos, index, true))
+        }
+        return
+      }
+      selectObject(target)
       return
     }
+    // Gesture ownership is resolved in drawingChildInteraction. Selecting
+    // the table or carrier here would cancel the child's mousedown.
+    if (
+      event.detail < 2 &&
+      target.closest('.box-rotator') &&
+      dom.classList.contains('doc-drawing-objects') &&
+      !dom.classList.contains('doc-content-editing')
+    )
+      return
     const content = target.closest(EDITABLE_PROTECTED_SELECTOR)
     if (content && dom.contains(content)) {
-      if (!dom.classList.contains('doc-content-editing')) selectObject()
+      if (!dom.classList.contains('doc-content-editing')) {
+        selectObject(target)
+        if (dom.classList.contains('doc-cell-boxes')) {
+          event.preventDefault()
+          view.focus()
+        }
+      }
       dom.draggable = !!handle && !dom.classList.contains('doc-content-editing')
       return
     }
@@ -5933,8 +6008,12 @@ function mountTextboxEditors(
   const boxEls = Array.from(dom.querySelectorAll('.doc-textbox')) as HTMLElement[]
   // only a box under the chrome rotator hands its float slot and turn to that
   // layer; the boxes of a multi-shape node (no rotator) keep both themselves
+  const inCell = getNode().type.name === 'docCellBoxes'
   const boxStyle = (box: TextboxDisplay, el: HTMLElement) =>
-    textboxBoxStyle(box, { editorChrome: el.parentElement?.classList.contains('box-rotator') })
+    textboxBoxStyle(box, {
+      inCell,
+      editorChrome: el.parentElement?.classList.contains('box-rotator'),
+    })
   const minHeights = knownBoxes.map((box) => box.minHeightPx ?? box.heightPx)
   const measuredHeights = knownBoxes.map((box) => box.heightPx)
   const resizeFrames: Array<number | undefined> = []
@@ -6069,7 +6148,7 @@ function mountTextboxEditors(
         el.setAttribute('style', boxStyle(placed[i], el))
         el.classList.toggle('doc-textbox-filled', textboxIsFilled(box))
         if (el.parentElement?.classList.contains('box-rotator')) {
-          el.parentElement.setAttribute('style', shapeRotatorStyle(placed[i]))
+          el.parentElement.setAttribute('style', shapeRotatorStyle(placed[i], inCell))
         }
       }
       // corner resize only rewrites the attrs; without refreshing the minimum
@@ -6091,7 +6170,7 @@ function mountTextboxEditors(
       // syncFloatShifts parks the canvas page-gap display shift on this layer
       // (--page-float-dy): keep it across the reseat.
       const pageFloatDy = rotator.style.getPropertyValue('--page-float-dy')
-      const style = shapeRotatorStyle(single)
+      const style = shapeRotatorStyle(single, inCell)
       if (style) rotator.setAttribute('style', style)
       else rotator.removeAttribute('style')
       if (pageFloatDy) rotator.style.setProperty('--page-float-dy', pageFloatDy)
@@ -6155,7 +6234,7 @@ export function inlinePictureResizePlugin(): Plugin {
         mousedown: (view, event) => {
           if (!view.editable || event.button !== 0) return false
           const target = event.target as HTMLElement
-          if (target.closest?.('.doc-textbox-stray') && !target.closest('.img-resize-handle')) {
+          if (target.matches?.('img.doc-inline-img')) {
             const hit = runPictureAtEvent(view, target, event.clientX, event.clientY)
             if (hit && view.state.doc.nodeAt(hit.pos)?.attrs.drawingIndex != null) {
               event.preventDefault()
@@ -6557,11 +6636,12 @@ export interface FloatingPicturePaper extends ImageDropPage {
 
 export function protectedBoxPlugins(document?: FloatingObjectDragDocument): Plugin[] {
   return [
+    drawingCommands(document),
     drawingChildInteraction(document),
     imageResizePlugin(document),
     shapeRotatePlugin(),
     floatingObjectDragPlugin(document),
-    selectedBoxPlugin(),
+    selectedBoxPlugin(document),
   ]
 }
 

@@ -13,7 +13,14 @@ export {
 } from './font-table'
 export { decodeEntities } from './parse-xml-text'
 export { fieldInstructions } from './parse-props'
-export { inlineDrawingPictures, patchDrawingGroups, patchDrawingShapes } from './drawing-edit'
+export {
+  anchoredDrawingRuns,
+  removeDrawingShapes,
+  patchCellDrawings,
+  inlineDrawingPictures,
+  patchDrawingGroups,
+  patchDrawingShapes,
+} from './drawing-edit'
 export { sdtCheckboxGlyphs, sdtCheckboxIsChecked } from './checkbox-control'
 export {
   buildContentControlXml,

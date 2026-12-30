@@ -1,8 +1,9 @@
+import { Selection, type Transaction } from '@tiptap/pm/state'
 import type { DrawingGroupTranslations, TextboxDisplay } from '@genoffice/docx-engine'
 
-/** Both hosts keep the anchored object tree. Only mixed paragraphs also own inline children. */
+/** Body paragraphs and native table cells keep the anchored object tree. Only mixed paragraphs also own inline children. */
 export function isDrawingCarrier(name: string | undefined) {
-  return name === 'docProtected' || name === 'docDrawingParagraph'
+  return name === 'docProtected' || name === 'docDrawingParagraph' || name === 'docCellBoxes'
 }
 
 /** Expose whole-text replacement only when it cannot discard embedded objects or fields. */
@@ -76,4 +77,66 @@ export function drawingGroupBands(
     if (bottom > 0) result.push([Math.max(0, y), bottom])
   }
   return result
+}
+
+/** A PM child index is live. Its OOXML occurrence is stable across sibling cuts. */
+export function drawingOrdinals(count: number, removed: readonly number[] = []) {
+  const deleted = new Set(removed)
+  return Array.from({ length: count + removed.length }, (_, i) => i).filter((i) => !deleted.has(i))
+}
+
+export function removeDrawingObjects(tr: Transaction, pos: number, indices: readonly number[]) {
+  const node = tr.doc.nodeAt(pos)
+  const boxes = node?.attrs.textboxes as TextboxDisplay[] | undefined
+  if (
+    !node ||
+    !isDrawingCarrier(node.type.name) ||
+    !boxes ||
+    !indices.length ||
+    indices.some((i) => !boxes[i]?.drawingSource)
+  )
+    throw Error('Missing native drawing source')
+  if (new Set(indices).size !== indices.length) throw Error('Duplicate native drawing occurrence')
+  const removed: number[] = node.attrs.removedBoxes ?? []
+  const ordinals = drawingOrdinals(boxes.length, removed)
+  const keep = boxes.filter((_, i) => !indices.includes(i))
+  tr.setNodeAttribute(
+    pos,
+    'removedBoxes',
+    [...removed, ...indices.map((i) => ordinals[i])].sort((a, b) => a - b),
+  )
+  tr.setNodeAttribute(pos, 'textboxes', keep)
+  const moves = drawingGroupTranslations(node.attrs)
+  if (Object.keys(moves).length) {
+    const next = Object.fromEntries(
+      Object.entries(moves).filter(([id]) =>
+        keep.some((b) => b.drawingSource?.drawingIndex === Number(id)),
+      ),
+    )
+    if (Object.keys(next).length !== Object.keys(moves).length)
+      tr.setNodeAttribute(pos, DRAWING_GROUP_TRANSLATIONS, Object.keys(next).length ? next : null)
+  }
+  // An object cut must leave the keyboard in the document, outside any
+  // child story that will be replaced on paste.
+  const after = tr.doc.resolve(pos + node.nodeSize)
+  tr.setSelection(
+    Selection.findFrom(after, 1, true) ??
+      Selection.findFrom(tr.doc.resolve(pos), -1, true) ??
+      Selection.near(after),
+  )
+  return tr
+}
+
+/** A real group shares the outer DrawingML occurrence, never just its paragraph. */
+export function drawingMembers(
+  boxes: readonly TextboxDisplay[],
+  index: number,
+  wholeGroup: boolean,
+) {
+  const source = boxes[index]?.drawingSource
+  if (!wholeGroup) return [index]
+  if (!source?.group) throw Error('The target has no editable group.')
+  return boxes.flatMap((box, i) =>
+    box.drawingSource?.drawingIndex === source.drawingIndex ? [i] : [],
+  )
 }

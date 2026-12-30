@@ -44,17 +44,7 @@ export function patchDrawingShapes(
     const dy = (box.offsetYEmu ?? 0) - (old.offsetYEmu ?? 0)
     if (width === undefined && height === undefined && !dx && !dy && !Object.keys(style).length)
       return
-    const drawing = drawings[source.drawingIndex]
-    if (!drawing) throw new Error('Drawing edit target is missing')
-    const shapeTag = old.picture ? 'pic:pic' : 'wps:wsp'
-    const shapes = xmlSegments(xml, shapeTag, drawing.start, drawing.end)
-    const idPattern = old.picture
-      ? /<pic:cNvPr\b[^>]*\bid="([^"]+)"/
-      : /<wps:cNvPr\b[^>]*\bid="([^"]+)"/
-    const shape = old.shapeId
-      ? shapes.find((s) => idPattern.exec(xml.slice(s.start, s.end))?.[1] === old.shapeId)
-      : shapes[source.shapeIndex]
-    if (!shape) throw new Error('Drawing child edit target is missing')
+    const { drawing, shape } = locateDrawingShape(xml, drawings, old)
     let next = xml.slice(shape.start, shape.end)
     const shapeProperties = old.picture
       ? /<pic:spPr(?:\s[^>]*)?>[\s\S]*?<\/pic:spPr>/
@@ -79,7 +69,7 @@ export function patchDrawingShapes(
               )
             return value
           })
-        if (dx || dy)
+        if (source.grouped && (dx || dy))
           out = out.replace(/<a:off\b[^>]*>/, (tag) =>
             setAttr(
               setAttr(tag, 'x', Math.round(numAttr(tag, 'x') + dx / source.scaleX)),
@@ -103,6 +93,18 @@ export function patchDrawingShapes(
       source.scaleY === 1 &&
       !xml.slice(drawing.start, drawing.end).includes('<wpg:')
     ) {
+      if ((dx || dy) && old.floating) {
+        const bytes = xml.slice(drawing.start, drawing.end)
+        const start = bytes.indexOf('<wp:extent')
+        if (start < 0) throw Error('Floating shape has no drawing placement')
+        const placement = bytes.slice(0, start)
+        const anchor = patchImageParagraphXml(placement, {
+          ...(dx && { posOffsetX: box.offsetXEmu }),
+          ...(dy && { posOffsetY: box.offsetYEmu }),
+        })
+        if (anchor !== placement)
+          edits.push({ start: drawing.start, end: drawing.start + start, xml: anchor })
+      }
       const extent = /<wp:extent\b[^>]*>/.exec(xml.slice(drawing.start, drawing.end))
       if (extent && (width !== undefined || height !== undefined)) {
         let tag = extent[0]
@@ -389,4 +391,127 @@ function patchFallback(
       tag = setAttr(tag, 'strokeweight', `${((patch.borderWidthPx ?? 1) * 72) / 96}pt`)
     return tag
   })
+}
+
+function locateDrawingShape(xml: string, drawings: XmlSpan[], old: TextboxDisplay) {
+  const source = old.drawingSource
+  if (!source) throw new Error('Missing drawing identity')
+  const drawing = drawings[source.drawingIndex]
+  if (!drawing) throw new Error('Drawing edit target is missing')
+  const shapeTag = old.picture ? 'pic:pic' : 'wps:wsp'
+  const shapes = xmlSegments(xml, shapeTag, drawing.start, drawing.end)
+  const idPattern = old.picture
+    ? /<pic:cNvPr\b[^>]*\bid="([^"]+)"/
+    : /<wps:cNvPr\b[^>]*\bid="([^"]+)"/
+  const shape = old.shapeId
+    ? shapes.find((s) => idPattern.exec(xml.slice(s.start, s.end))?.[1] === old.shapeId)
+    : shapes[source.shapeIndex]
+  if (!shape) throw new Error('Drawing child edit target is missing')
+
+  return { drawing, shape }
+}
+
+/** Remove the addressed DrawingML occurrences after all ordinal-based patches.
+ * A group member owns only its shape. A detached anchor also owns its VML twin. */
+export function removeDrawingShapes(
+  xml: string,
+  boxes: readonly TextboxDisplay[],
+  removed: readonly number[],
+) {
+  if (!removed.length) return xml
+  const drawings = editableDrawings(xml)
+  const edits: XmlSpan[] = []
+  const targets = new Set(removed)
+  for (const index of targets) {
+    const old = boxes[index]
+    const source = old?.drawingSource
+    if (!source) throw new Error('Missing drawing deletion source')
+    const { drawing, shape } = locateDrawingShape(xml, drawings, old)
+    const alternative = xmlSegments(xml, 'mc:AlternateContent', 0, xml.length).find(
+      (a) => a.start < drawing.start && a.end > drawing.end,
+    )
+    const grouped = source.grouped
+    const children = grouped
+      ? [
+          ...xmlSegments(xml, 'wps:wsp', drawing.start, drawing.end),
+          ...xmlSegments(xml, 'pic:pic', drawing.start, drawing.end),
+        ]
+      : []
+    const deletingWhole =
+      !grouped ||
+      (children.length ===
+        boxes.filter(
+          (b, i) => targets.has(i) && b.drawingSource?.drawingIndex === source.drawingIndex,
+        ).length &&
+        !/<(?:wpg:grpSp|wpc:wpc|a:graphicFrame)\b/.test(xml.slice(drawing.start, drawing.end)))
+    if (deletingWhole) {
+      if (
+        alternative &&
+        drawings.filter((d) => d.start > alternative.start && d.end < alternative.end).length !== 1
+      )
+        throw Error('Cannot split a multi-object AlternateContent branch safely')
+      edits.push(alternative ?? drawing)
+    } else {
+      edits.push(shape)
+      const twin = fallbackShape(xml, source.name, drawing)
+      if (twin) edits.push(twin)
+    }
+  }
+  const unique = new Map(edits.map((e) => [e.start, e]))
+  for (const { start, end } of [...unique.values()].sort((a, b) => b.start - a.start))
+    xml = xml.slice(0, start) + xml.slice(end)
+  return xml
+}
+
+/** XML ordinals in a cell count its own paragraphs only. Textbox stories
+ * and nested tables each have separate coordinates. */
+export function patchCellDrawings(
+  xml: string,
+  patch: (paragraph: string, row: number, cell: number, para: number) => string,
+) {
+  const changes: (XmlSpan & { xml: string })[] = []
+  xmlSegments(xml, 'w:tr', 0, xml.length).forEach((tr, row) => {
+    xmlSegments(xml, 'w:tc', tr.start, tr.end).forEach((tc, cell) => {
+      const nested = xmlSegments(xml, 'w:tbl', tc.start, tc.end)
+      const paras = xmlSegments(xml, 'w:p', tc.start, tc.end).filter(
+        (s) => !nested.some((t) => s.start > t.start && s.end < t.end),
+      )
+      paras.forEach((p, para) => {
+        const before = xml.slice(p.start, p.end)
+        if (!before.includes('<w:drawing')) return
+        const next = patch(before, row, cell, para)
+        if (next !== before) changes.push({ ...p, xml: next })
+      })
+    })
+  })
+  for (const { start, end, xml: next } of changes.reverse())
+    xml = xml.slice(0, start) + next + xml.slice(end)
+  return xml
+}
+
+/** Keep native drawing children without duplicating the paragraph's text
+ * or inline pictures when table geometry requires new row and cell wrappers. */
+export function anchoredDrawingRuns(xml: string) {
+  return xmlSegments(xml, 'w:r', 0, xml.length)
+    .map(({ start, end }) => {
+      const payload = xml.slice(start, end)
+      if (!/<wp:anchor\b/.test(payload)) return ''
+      const alternatives = xmlSegments(payload, 'mc:AlternateContent', 0, payload.length)
+      const drawings = editableDrawings(payload).filter((d) =>
+        /<wp:anchor\b/.test(payload.slice(d.start, d.end)),
+      )
+      const fragments = drawings.map(
+        (d) => alternatives.find((a) => a.start < d.start && a.end > d.end) ?? d,
+      )
+      const slots = new Map(fragments.map((item) => [item.start, item]))
+      if (!slots.size) return ''
+      const props = /<w:rPr(?:\s[^>]*)?>[\s\S]*?<\/w:rPr>/.exec(payload)?.[0] ?? ''
+      return (
+        '<w:r>' +
+        props +
+        [...slots.values()].map((i) => payload.slice(i.start, i.end)).join('') +
+        '</w:r>'
+      )
+    })
+    .join('')
 }
