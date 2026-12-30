@@ -69,7 +69,7 @@ import {
   sendToBack,
   setFloatingWrap,
 } from '../editor/floating-z-order'
-import { selectedBoxIndex } from '../editor/selected-box'
+import { selectedDrawingType, selectedBoxIndex } from '../editor/selected-box'
 import { setInactiveSelectionShown } from '../editor/inactive-selection'
 import { stepParagraphIndent } from '../editor/indent'
 import { pasteFromClipboard } from '../editor/paste-actions'
@@ -161,6 +161,7 @@ import {
 import { useSystemFontFamilies } from '../system-fonts'
 import { cssFontFamily } from '../line-metrics'
 import type { RevisionFilter, RevisionScope } from '../editor/revision-filters'
+import { replaceInFrame } from '../editor/picture-layout'
 import {
   DesignTab,
   DrawTab,
@@ -1198,6 +1199,8 @@ function RibbonInner({
     pictureSelection instanceof NodeSelection &&
     pictureSelection.node.attrs.bodyPicture === true
 
+  const mixedPicture = bodyInlinePicture && pictureSelection.node.attrs.drawingIndex != null
+
   const updateInlinePicture = (attrs: Record<string, unknown>) => {
     const { state, view } = ed
     const sel = state.selection
@@ -1319,7 +1322,8 @@ function RibbonInner({
 
   /** the selected node's boxes and the one the ribbon addresses (the pressed box of a multi-drawing paragraph) */
   const selectedBoxes = (): { boxes: TextboxDisplay[]; index: number } | null => {
-    const boxes = editor.getAttributes('docProtected')?.textboxes as TextboxDisplay[] | null
+    const boxes = editor.getAttributes(selectedDrawingType(editor))?.textboxes as
+      TextboxDisplay[] | null
     if (!Array.isArray(boxes) || boxes.length === 0) return null
     return { boxes, index: selectedBoxIndex(editor.state) }
   }
@@ -1327,7 +1331,9 @@ function RibbonInner({
     editor
       .chain()
       .focus()
-      .updateAttributes('docProtected', { textboxes: boxes.map((b, i) => (i === index ? box : b)) })
+      .updateAttributes(selectedDrawingType(editor), {
+        textboxes: boxes.map((b, i) => (i === index ? box : b)),
+      })
       .run()
 
   /**
@@ -1458,7 +1464,8 @@ function RibbonInner({
    * Original images (docxIndex set) swap bytes in place via the imageReplace patch: the
    * drawing XML survives, so wrap/position/docxIndex — and with them the Position gallery —
    * keep working. Images not yet saved (genImage) just update their pending payload.
-   * Display size keeps the current width; height adapts to the new image's aspect ratio.
+   * Shared drawing paragraphs keep the picture frame and crop the replacement to fit.
+   * Other pictures retain their width and adapt their height.
    */
   const applyPictureBytes = async (dataUrl: string) => {
     if (!canEdit) return
@@ -1473,6 +1480,10 @@ function RibbonInner({
           ed.state.doc.nodeAt(pictureSelection.from) !== pictureSelection.node
         )
           return
+        if (mixedPicture) {
+          updateInlinePicture(replaceInFrame(pictureSelection.node, dataUrl, natural))
+          return
+        }
         const widthPx = fs.imageWidthPx || Math.min(natural.width, 620)
         updateInlinePicture({
           dataUrl,
@@ -2969,60 +2980,64 @@ function RibbonInner({
                 </div>
                 <div className="ribbon-sep" />
                 {/* ---- Arrange: wrap text / align ---- */}
-                <div className="table-tool-group">
-                  <div className="table-tool-row">
-                    <Dropdown
-                      className="rb-wrap-dd"
-                      disabled={!canEdit}
-                      tip={t('ribbonWrapText')}
-                      value={fs.imageWrap ?? ''}
-                      options={WRAP_OPTIONS.map((opt) => ({
-                        value: opt.value ?? '',
-                        label: t(opt.labelKey),
-                      }))}
-                      onPick={(v) => canEdit && setFloatingWrap(editor, v || null)}
-                    />
-                  </div>
-                  <div className="table-tool-row">
-                    {(
-                      [
-                        ['left', <IconAlignLeft key="l" />, t('ribbonAlignLeftTip')],
-                        ['center', <IconAlignCenter key="c" />, t('ribbonAlignCenterTip')],
-                        ['right', <IconAlignRight key="r" />, t('ribbonAlignRightTip')],
-                      ] as const
-                    ).map(([value, icon, label]) => (
-                      <button
-                        key={value}
-                        className={
-                          (fs.imageAlign ?? 'left') === value
-                            ? 'table-tool-button active'
-                            : 'table-tool-button'
-                        }
-                        disabled={!canEdit}
-                        data-tip={label}
-                        aria-label={label}
-                        onClick={() => {
-                          if (!canEdit) return
-                          if (bodyInlinePicture) {
-                            setSelectionAlign(ed, value)
-                            return
-                          }
-                          editor
-                            .chain()
-                            .focus()
-                            .updateAttributes('docProtected', {
-                              imageAlign: value === 'left' ? null : value,
-                            })
-                            .run()
-                        }}
-                      >
-                        {icon}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="ribbon-group-label">{t('ribbonGroupArrange')}</div>
-                </div>
-                <div className="ribbon-sep" />
+                {!mixedPicture && (
+                  <>
+                    <div className="table-tool-group">
+                      <div className="table-tool-row">
+                        <Dropdown
+                          className="rb-wrap-dd"
+                          disabled={!canEdit}
+                          tip={t('ribbonWrapText')}
+                          value={fs.imageWrap ?? ''}
+                          options={WRAP_OPTIONS.map((opt) => ({
+                            value: opt.value ?? '',
+                            label: t(opt.labelKey),
+                          }))}
+                          onPick={(v) => canEdit && setFloatingWrap(editor, v || null)}
+                        />
+                      </div>
+                      <div className="table-tool-row">
+                        {(
+                          [
+                            ['left', <IconAlignLeft key="l" />, t('ribbonAlignLeftTip')],
+                            ['center', <IconAlignCenter key="c" />, t('ribbonAlignCenterTip')],
+                            ['right', <IconAlignRight key="r" />, t('ribbonAlignRightTip')],
+                          ] as const
+                        ).map(([value, icon, label]) => (
+                          <button
+                            key={value}
+                            className={
+                              (fs.imageAlign ?? 'left') === value
+                                ? 'table-tool-button active'
+                                : 'table-tool-button'
+                            }
+                            disabled={!canEdit}
+                            data-tip={label}
+                            aria-label={label}
+                            onClick={() => {
+                              if (!canEdit) return
+                              if (bodyInlinePicture) {
+                                setSelectionAlign(ed, value)
+                                return
+                              }
+                              editor
+                                .chain()
+                                .focus()
+                                .updateAttributes('docProtected', {
+                                  imageAlign: value === 'left' ? null : value,
+                                })
+                                .run()
+                            }}
+                          >
+                            {icon}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="ribbon-group-label">{t('ribbonGroupArrange')}</div>
+                    </div>
+                    <div className="ribbon-sep" />
+                  </>
+                )}
               </>
             )}
             {fs.inlinePicture && !bodyInlinePicture && (

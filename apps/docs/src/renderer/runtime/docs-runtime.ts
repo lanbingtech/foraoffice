@@ -1,4 +1,5 @@
 // Modified for ForaOffice: reliable document targeting and portable inspection.
+import { decodeReplacement } from '../ai/image-input'
 import type { Editor } from '@tiptap/core'
 import { hasDeletionRevision } from '../ai/doc-utils'
 import { executeStoryFormatting, isStoryFormatTarget } from '../editor/story-format'
@@ -1216,7 +1217,36 @@ export function createDocsRuntime(bindings: DocsRuntimeBindings): DocsRuntime {
               call.name === 'set_list_numbering' &&
               (call.input.dryRun || call.input.mode === 'editLevel')
             )
+          const replacements = new Map<string, { width: number; height: number }>()
           if (call.name === 'apply_ops') {
+            // Decode once for both the atomic preview and the live transaction.
+            // An edit while the decoder is running invalidates the whole batch.
+            const before = doc.editor.state.doc
+            try {
+              for (const op of call.input.ops as Record<string, unknown>[]) {
+                if (op?.op !== 'replaceImage') continue
+                if (operationSignal.aborted) return failure('Operation canceled.', 'canceled')
+                const url = String(op.dataUrl)
+                if (!replacements.has(url)) replacements.set(url, await decodeReplacement(url))
+              }
+            } catch {
+              return failure(
+                'Supply a decodable PNG, JPEG or GIF data URL within the document media limit.',
+                'invalid_input',
+              )
+            }
+            if (
+              replacements.size &&
+              (operationSignal.aborted ||
+                !doc.editor.isEditable ||
+                bindings.current()?.identity !== boundIdentity ||
+                before !== bindings.current()?.editor.state.doc ||
+                doc.stateVersion !== stateVersionOf(bindings.current()))
+            )
+              return failure(
+                'Document changed while loading the image. Refresh targets.',
+                'stale_target',
+              )
             const preview = executeOps(doc.editor, call.input.ops, {
               numIds: doc.numIds,
               track: doc.track,
@@ -1225,6 +1255,7 @@ export function createDocsRuntime(bindings: DocsRuntimeBindings): DocsRuntime {
               pageSetup: doc.pageSetup,
               dryRun: true,
               engineEpoch: boundState,
+              replacements,
             })
             if (!preview.ok)
               return {
@@ -1264,6 +1295,7 @@ export function createDocsRuntime(bindings: DocsRuntimeBindings): DocsRuntime {
                           pageSetup: doc.pageSetup,
                           dryRun: call.input.dryRun === true,
                           engineEpoch: boundState,
+                          replacements,
                         })
                         if (!outcome.ok)
                           return failure(

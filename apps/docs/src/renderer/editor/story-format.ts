@@ -1,3 +1,4 @@
+import { isDrawingCarrier } from './drawing-group'
 import { Editor, getSchema, type Extensions } from '@tiptap/core'
 import type { Node, Schema } from '@tiptap/pm/model'
 import type { TextboxDisplay } from '@genoffice/docx-engine'
@@ -48,7 +49,7 @@ export function formattingStory(
   const node = body.nodeAt(carrier.from)
   if (
     !node ||
-    node.type.name !== 'docProtected' ||
+    !isDrawingCarrier(node.type.name) ||
     carrier.to !== carrier.from + node.nodeSize ||
     hasDeletionRevision(node)
   )

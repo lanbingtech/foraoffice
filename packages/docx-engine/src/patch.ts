@@ -1,5 +1,6 @@
 // Modified for ForaOffice: reliable document targeting and portable inspection.
 import JSZip from 'jszip'
+import { MOVED_DRAWING_ID, attachDrawingRuns } from './drawing-edit'
 import {
   applyRevisionResolutions,
   cleanMoveRangeMarkers,
@@ -398,6 +399,8 @@ export type SaveBlock = (
       offsetEmu?: { x: number; y: number }
     }
 ) & {
+  /** Native anchored drawing runs moved to this paragraph from the same story. */
+  drawingRuns?: string
   /** Add point bookmarks to the existing paragraph without rewriting its runs. */
   addedBookmarks?: string[]
   /** Top-level tracked insertion/deletion wrapper. */
@@ -1988,7 +1991,16 @@ export async function saveDocx(
     } else {
       xml = embedImage(fb.image)
     }
+    if (fb.drawingRuns) xml = attachDrawingRuns(xml, fb.drawingRuns)
     if (fb.addedBookmarks?.length) xml = prependParagraphBookmarks(xml, fb.addedBookmarks, genCtx)
+    if (xml.includes(MOVED_DRAWING_ID)) {
+      xml = xml.replace(/<wp:docPr\b[^>]*>/g, (tag) =>
+        tag.replace(
+          'id="' + MOVED_DRAWING_ID + '"',
+          () => 'id="' + (DOCPR_ID_BASE + ++docPrSeq) + '"',
+        ),
+      )
+    }
     xml = resolveNewPictures(xml)
     // Inject newly created per-section header/footer references into the section's sectPr
     // (the reference must be the first sectPr child)

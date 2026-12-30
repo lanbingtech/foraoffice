@@ -36,7 +36,12 @@ export function drawingChildInteraction(document?: FloatingObjectDragDocument): 
           const el = rotator?.querySelector<HTMLElement>('.doc-textbox')
           const wrapper = (handle ?? rotator)?.closest<HTMLElement>('.doc-protected')
           if (!wrapper || wrapper.classList.contains('doc-content-editing')) return false
-          const pos = view.posAtDOM(wrapper, 0, -1)
+          const at = view.posAtDOM(wrapper, 0, -1)
+          if (at < 0) return false
+          // A mixed node has contentDOM, so posAtDOM can address its first
+          // child. The object selection always belongs to the carrier.
+          const $at = view.state.doc.resolve(at)
+          const pos = $at.parent.type.name === 'docDrawingParagraph' ? $at.before() : at
           const node = view.state.doc.nodeAt(pos)
           const boxes = node?.attrs.textboxes as TextboxDisplay[] | null
           if (!boxes || view.nodeDOM(pos) !== wrapper) return false
@@ -57,7 +62,12 @@ export function drawingChildInteraction(document?: FloatingObjectDragDocument): 
           }
           if (!el || !rotator) return false
           const index = elements.indexOf(el)
-          if (index < 0 || !boxes[index].drawingSource?.grouped) return false
+          if (index < 0 || !boxes[index].drawingSource) return false
+          const oldStandalone =
+            node?.type.name === 'docProtected' &&
+            boxes.length === 1 &&
+            !boxes[index].drawingSource?.grouped
+          if (oldStandalone) return false
           cancelActive?.()
           const box = boxes[index]
           const resize = target.classList.contains('box-resize-handle')
@@ -205,7 +215,7 @@ function dragDrawingGroup(
   const y = event.clientY
   event.preventDefault()
   event.stopPropagation()
-  view.dispatch(selectBoxAt(view.state.tr, pos, first))
+  view.dispatch(selectBoxAt(view.state.tr, pos, first, true))
   view.focus()
   const localDoc = view.state.doc
   const sourceDoc = source?.readState().doc
@@ -281,6 +291,7 @@ function dragDrawingGroup(
         ),
         position,
         first,
+        true,
       ).setMeta(COMMIT_GEOMETRY, true)
       scroller?.removeEventListener('scroll', paint)
       if (source) {

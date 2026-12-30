@@ -159,6 +159,32 @@ export const OP_CONTRACTS = {
     keys: [],
     target: 'required',
   },
+  moveDrawing: {
+    name: 'moveDrawing',
+    liveOnly: true,
+    signature:
+      '{ op: "moveDrawing", target: { engine: item.target }, destination: paragraph.target, offset?, group?, deleteStructures? } // Move one native shape or mixed picture to a current paragraphs query result, including a native cell. offset is a zero-based inline position. group:true moves the complete group. Include the exact image structure id for a mixed picture.',
+    keys: ['destination', 'offset', 'group', 'deleteStructures'],
+    required: ['destination'],
+    target: 'required',
+  },
+  deleteDrawing: {
+    name: 'deleteDrawing',
+    liveOnly: true,
+    signature:
+      '{ op: "deleteDrawing", target: { engine: item.target }, group?, deleteStructures? } // Remove one shape or mixed picture from a current query. group:true deletes its entire native group. For pictures include deleteStructures with that image’s exact structure id.',
+    keys: ['deleteStructures', 'group'],
+    target: 'required',
+  },
+  replaceImage: {
+    name: 'replaceImage',
+    liveOnly: true,
+    signature:
+      '{ op: "replaceImage", target: { engine: item.target }, dataUrl } // Mixed drawing paragraph picture. PNG, JPEG or GIF data URL. Keep the frame and centre-crop to fit. Query images for replaceImage support.',
+    keys: ['dataUrl'],
+    required: ['dataUrl'],
+    target: 'required',
+  },
   setImageProperties: {
     name: 'setImageProperties',
     signature:
@@ -182,6 +208,15 @@ export const OP_CONTRACTS = {
     keys: ['xPx', 'yPx', 'relativeTo', 'horizontalAlignment', 'verticalAlignment'],
     target: 'required',
     liveOnly: true,
+  },
+  setShapeText: {
+    name: 'setShapeText',
+    liveOnly: true,
+    signature:
+      '{ op: "setShapeText", target: { engine: item.target }, text } // Replace all text of one editable textbox from objects. LF separates paragraphs. Each paragraph inherits the first run style.',
+    keys: ['text'],
+    target: 'required',
+    required: ['text'],
   },
   setShapeFormat: {
     name: 'setShapeFormat',
@@ -567,6 +602,7 @@ const properties: Record<string, Record<string, unknown>> = {
   blockIndexes,
   afterBlockIndex: { ...integer, minimum: -1 },
   kind: oneOf('bullet', 'number'),
+  dataUrl: string,
   widthPx: patchNumber,
   heightPx: patchNumber,
   rotationDegrees: nullable(integer),
@@ -620,6 +656,16 @@ const fieldOverrides: Record<string, Record<string, Record<string, unknown>>> = 
   setListLevel: { level: { ...integer, minimum: 0, maximum: 8 } },
   setOutlineLevel: { level: { ...integer, minimum: 0, maximum: 9 } },
   setTableFormat: { align: nullable(oneOf('left', 'center', 'right')) },
+  moveDrawing: {
+    destination: { type: 'object' },
+    offset: { ...integer, minimum: 0 },
+    group: { type: 'boolean' },
+    deleteStructures: { type: 'array', items: { type: 'string' } },
+  },
+  deleteDrawing: {
+    group: { type: 'boolean' },
+    deleteStructures: { type: 'array', items: { type: 'string' } },
+  },
   setShapeFormat: {
     wrap: nullable(oneOf(...IMAGE_WRAP_MODES)),
     outlineColor: patchString,
@@ -656,7 +702,9 @@ export const APPLY_OPS_ITEMS = {
           ? {}
           : {
               target:
-                op.name === 'setImageWrap' || op.name === 'setImagePosition'
+                op.name === 'replaceImage' ||
+                op.name === 'setImageWrap' ||
+                op.name === 'setImagePosition'
                   ? exactImageTarget
                   : target,
             }),

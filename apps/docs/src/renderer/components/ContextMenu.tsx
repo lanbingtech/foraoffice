@@ -1,4 +1,5 @@
 // Modified for ForaOffice from GenOffice v0.12.852.
+import { isDrawingCarrier } from '../editor/drawing-group'
 import { getDocsHost, getOptionalDocsHost } from '../host/docs-host'
 import type { DocsAiOperation } from '../../shared/editor-action'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -362,7 +363,7 @@ export function EditorContextMenu({
   // that merely spans a picture keeps the text menu
   const protAttrs =
     editor.state.selection instanceof NodeSelection &&
-    editor.state.selection.node.type.name === 'docProtected'
+    isDrawingCarrier(editor.state.selection.node.type.name)
       ? editor.state.selection.node.attrs
       : null
   const isImage = protAttrs?.blockType === 'image'
@@ -835,7 +836,7 @@ export function EditorContextMenu({
             })}
         </>
       )}
-      {(isFloating || runPicture) && (
+      {(isFloating || runPicture) && runPicture?.attrs.drawingIndex == null && (
         <>
           <div className="ctx-sep" />
           <div className="ctx-item-wrap" onMouseLeave={() => setSubmenu(null)}>

@@ -2778,7 +2778,7 @@ function tableCellXml(
         align: cell.align,
         runs: text === '' ? [] : [{ text, bold: cell.bold, color: cell.color }],
       }))
-  const paraXmls = paragraphs.map((paragraph) => {
+  const paraXmls = paragraphs.map((paragraph, paraIndex) => {
     const list = 'list' in paragraph ? paragraph.list : undefined
     const numPr = list
       ? `<w:numPr><w:ilvl w:val="${list.ilvl}"/><w:numId w:val="${escapeXmlAttr(list.numId)}"/></w:numPr>`
@@ -2794,7 +2794,7 @@ function tableCellXml(
       'rawPPr' in paragraph && paragraph.rawPPr !== undefined
         ? paragraph.rawPPr
         : mergePPrFormat(`<w:pPr>${style}${numPr}</w:pPr>`, paragraph)
-    return `<w:p>${pPr}${runsXml(paragraph.runs, null)}</w:p>`
+    return `<w:p>${pPr}${cell.sourceAnchors?.[paraIndex] ?? ''}${runsXml(paragraph.runs, null)}</w:p>`
   })
   // nested tables are regenerated from the model at their paragraph anchors (reverse
   // insertion keeps anchor indexes valid); OOXML requires tc to end with w:p

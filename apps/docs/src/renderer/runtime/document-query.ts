@@ -33,7 +33,11 @@ import { REDACT_MARK } from '../ai/redact'
 import type { SelectionScope } from '../ai/protocol'
 import { shapeWrapOf } from '../editor/floating-z-order'
 import { EMU_PER_PX } from '../editor/anchor-geometry'
-import { drawingGroupTranslations } from '../editor/drawing-group'
+import {
+  editableBoxText,
+  isDrawingCarrier,
+  drawingGroupTranslations,
+} from '../editor/drawing-group'
 import { THEME_PRESETS, THEME_FONT_PRESETS, THEME_COLOR_PRESETS } from '../theme-presets'
 import { formattingStory, storyDocument, storyParagraphFields } from '../editor/story-format'
 
@@ -556,83 +560,109 @@ export function queryDocument(
       expectedType: paragraph.type.name,
     })
     if (query.domain === 'objects') {
-      if (node.type.name !== 'docProtected' || hasDeletionRevision(node)) return
-      const chart = node.attrs.chartDisplay as ChartDisplay | null
-      if (chart) {
-        const editable = chart.layoutEditable || Boolean(node.attrs.genChart)
-        add({
-          target: { ...paragraphTarget(node, pos, 'shape'), objectIndex: 0 },
-          blockIndex: index,
-          type: 'chart',
-          html: escaped(chart.title ?? node.attrs.label ?? ''),
-          supportedOperations: editable ? ['setShapeFormat'] : [],
-          complete: true,
-          format: {
-            object: {
-              widthPx: chart.widthPx ?? null,
-              heightPx: chart.heightPx ?? null,
-              wrap: node.attrs.imageWrap,
-              xPx:
-                node.attrs.imageOffsetXEmu == null
-                  ? null
-                  : Number(node.attrs.imageOffsetXEmu) / EMU_PER_PX,
-              yPx:
-                node.attrs.imageOffsetYEmu == null
-                  ? null
-                  : Number(node.attrs.imageOffsetYEmu) / EMU_PER_PX,
-              editableFields: editable ? ['widthPx', 'heightPx', 'xPx', 'yPx'] : [],
+      const objectsAt = (host: typeof node, offset: number) => {
+        const node = host
+        const pos = offset
+        if (!isDrawingCarrier(node.type.name) || hasDeletionRevision(node)) return
+        const chart = node.attrs.chartDisplay as ChartDisplay | null
+        if (chart) {
+          const editable = chart.layoutEditable || Boolean(node.attrs.genChart)
+          add({
+            target: { ...paragraphTarget(node, pos, 'shape'), objectIndex: 0 },
+            blockIndex: index,
+            type: 'chart',
+            html: escaped(chart.title ?? node.attrs.label ?? ''),
+            supportedOperations: editable ? ['setShapeFormat'] : [],
+            complete: true,
+            format: {
+              object: {
+                widthPx: chart.widthPx ?? null,
+                heightPx: chart.heightPx ?? null,
+                wrap: node.attrs.imageWrap,
+                xPx:
+                  node.attrs.imageOffsetXEmu == null
+                    ? null
+                    : Number(node.attrs.imageOffsetXEmu) / EMU_PER_PX,
+                yPx:
+                  node.attrs.imageOffsetYEmu == null
+                    ? null
+                    : Number(node.attrs.imageOffsetYEmu) / EMU_PER_PX,
+                editableFields: editable ? ['widthPx', 'heightPx', 'xPx', 'yPx'] : [],
+              },
             },
-          },
+          })
+          return
+        }
+        const boxes = node.attrs.textboxes as TextboxDisplay[] | null
+        boxes?.forEach((box, objectIndex) => {
+          const labelText = editableBoxText(box)
+          const source = box.drawingSource
+          const group = source?.group
+          const move = source && drawingGroupTranslations(node.attrs)[source.drawingIndex]
+          add({
+            target: { ...paragraphTarget(node, pos, 'shape'), objectIndex },
+            blockIndex: index,
+            type: box.picture ? 'pictureBox' : box.txbxIndex !== undefined ? 'textbox' : 'shape',
+            html: escaped(box.drawingSource?.name ?? node.attrs.label ?? ''),
+            supportedOperations: [
+              'setShapeFormat',
+              ...(labelText === undefined ? [] : ['setShapeText']),
+              ...(source ? ['deleteDrawing', 'moveDrawing'] : []),
+            ],
+            complete: true,
+            format: {
+              object: {
+                widthPx: box.widthPx ?? null,
+                heightPx: box.heightPx ?? null,
+                rotationDegrees: box.rotDeg ?? 0,
+                fill: box.fill ?? null,
+                outlineColor: box.borderColor ?? null,
+                outlineWidthPx: box.borderWidthPx ?? null,
+                wrap: shapeWrapOf(box),
+                zOrder: box.z ?? 0,
+                xPx: group
+                  ? (group.originXEmu + (move?.dxEmu ?? 0)) / EMU_PER_PX
+                  : box.offsetXEmu == null
+                    ? null
+                    : box.offsetXEmu / EMU_PER_PX,
+                yPx: group
+                  ? (group.originYEmu + (move?.dyEmu ?? 0)) / EMU_PER_PX
+                  : box.offsetYEmu == null
+                    ? null
+                    : box.offsetYEmu / EMU_PER_PX,
+                positionScope: group ? 'group' : 'object',
+                grouped: box.drawingSource?.grouped ?? false,
+                ...(labelText !== undefined && { text: labelText }),
+                editableFields: [
+                  ...(labelText !== undefined ? ['text'] : []),
+                  'wrap',
+                  'zOrder',
+                  'widthPx',
+                  'heightPx',
+                  'rotationDegrees',
+                  ...(!box.picture ? ['fill', 'outlineColor', 'outlineWidthPx'] : []),
+                  ...(group ||
+                  (source && !source.grouped && box.floating) ||
+                  (boxes.length === 1 && shapeWrapOf(box))
+                    ? ['xPx', 'yPx']
+                    : []),
+                ],
+              },
+            },
+          })
         })
-        return
       }
-      const boxes = node.attrs.textboxes as TextboxDisplay[] | null
-      boxes?.forEach((box, objectIndex) => {
-        const source = box.drawingSource
-        const group = source?.group
-        const move = source && drawingGroupTranslations(node.attrs)[source.drawingIndex]
-        add({
-          target: { ...paragraphTarget(node, pos, 'shape'), objectIndex },
-          blockIndex: index,
-          type: box.picture ? 'pictureBox' : box.txbxIndex !== undefined ? 'textbox' : 'shape',
-          html: escaped(box.drawingSource?.name ?? node.attrs.label ?? ''),
-          supportedOperations: ['setShapeFormat'],
-          complete: true,
-          format: {
-            object: {
-              widthPx: box.widthPx ?? null,
-              heightPx: box.heightPx ?? null,
-              rotationDegrees: box.rotDeg ?? 0,
-              fill: box.fill ?? null,
-              outlineColor: box.borderColor ?? null,
-              outlineWidthPx: box.borderWidthPx ?? null,
-              wrap: shapeWrapOf(box),
-              zOrder: box.z ?? 0,
-              xPx: group
-                ? (group.originXEmu + (move?.dxEmu ?? 0)) / EMU_PER_PX
-                : box.offsetXEmu == null
-                  ? null
-                  : box.offsetXEmu / EMU_PER_PX,
-              yPx: group
-                ? (group.originYEmu + (move?.dyEmu ?? 0)) / EMU_PER_PX
-                : box.offsetYEmu == null
-                  ? null
-                  : box.offsetYEmu / EMU_PER_PX,
-              positionScope: group ? 'group' : 'object',
-              grouped: box.drawingSource?.grouped ?? false,
-              editableFields: [
-                'wrap',
-                'zOrder',
-                'widthPx',
-                'heightPx',
-                'rotationDegrees',
-                ...(!box.picture ? ['fill', 'outlineColor', 'outlineWidthPx'] : []),
-                ...(group || (boxes.length === 1 && shapeWrapOf(box)) ? ['xPx', 'yPx'] : []),
-              ],
-            },
-          },
+      if (hasDeletionRevision(node)) return
+      if (node.type.name === 'docTable') {
+        node.descendants((child, at) => {
+          if (hasDeletionRevision(child)) return false
+          if (child.type.name === 'docCellBoxes') {
+            objectsAt(child, pos + 1 + at)
+            return false
+          }
+          return child.type.name !== 'docNestedTable'
         })
-      })
+      } else objectsAt(node, pos)
       return
     }
     if (query.domain === 'paragraphs' || query.domain === 'runs') {
@@ -809,26 +839,44 @@ export function queryDocument(
           pageRect: measureImagePageRect(editor, pos + from),
         }
         const imagePos = pos + from
-        const editable = canEditBodyPicture(image, editor.state.doc.resolve(imagePos).depth)
-        const canPreset = editable && (!from || Boolean(standaloneFloatOf(node)))
+        const parent = editor.state.doc.resolve(imagePos)
+        const editable =
+          canEditBodyPicture(image, parent.depth) &&
+          Array.from({ length: parent.depth }, (_, i) => parent.node(i + 1)).every(
+            (n) => !hasDeletionRevision(n),
+          )
+        const mixed = image.attrs.drawingIndex != null
+        const imageRange = { from: imagePos, to: imagePos + image.nodeSize }
+        const canPreset = editable && !mixed && (!from || Boolean(standaloneFloatOf(node)))
         if (editable && from && node.attrs.align) imageLayout.align = node.attrs.align
         add({
           target: {
             kind: 'image',
             documentId,
             revision,
-            range: { from: imagePos, to: imagePos + image.nodeSize },
+            range: imageRange,
             expectedType: image.type.name,
           },
+          ...(editable &&
+            mixed && {
+              structures: inventoryStructures(editor.state.doc, imageRange.from, imageRange.to)
+                .filter((st) => st.kind === 'image')
+                .map((st) => ({
+                  ...st,
+                  id: 'structure:' + documentId + ':' + revision + ':' + st.id,
+                })),
+              structuresComplete: true,
+            }),
           type: 'image',
           blockIndex: index,
           html: `<img src="${src}">`,
           complete: true,
           mediaRef: src,
           imageId: imageOccurrenceId(editor, documentId, pos + from),
-          imageLayout: editable
-            ? { ...imageLayout, positionBases: IMAGE_POSITION_BASES }
-            : imageLayout,
+          imageLayout:
+            editable && !mixed
+              ? { ...imageLayout, positionBases: IMAGE_POSITION_BASES }
+              : imageLayout,
           carrierTarget: {
             kind: 'block',
             documentId,
@@ -838,8 +886,13 @@ export function queryDocument(
           },
           supportedOperations: [
             'read_document_media',
-            ...(editable ? ['setImageProperties', 'setImageWrap'] : []),
-            ...(editable && (imageLayout.mode === 'floating' || canPreset)
+            ...(editable
+              ? [
+                  'setImageProperties',
+                  ...(mixed ? ['replaceImage', 'deleteDrawing', 'moveDrawing'] : ['setImageWrap']),
+                ]
+              : []),
+            ...(editable && !mixed && (imageLayout.mode === 'floating' || canPreset)
               ? ['setImagePosition']
               : []),
           ],
@@ -895,31 +948,30 @@ export function queryDocument(
       html,
       complete: html.length <= maxChars,
       ...(format && { format }),
-      supportedOperations:
-        node.type.name === 'docProtected'
-          ? ['deleteBlocks']
-          : [
-              'setFont',
-              ...(paragraph ? ['clearFormatting'] : []),
-              'findReplace',
-              'deleteBlocks',
-              ...(paragraph ? ['setParagraphFormat'] : []),
-              ...(paragraph && (node.type.name === 'docParagraph' || node.attrs.outlineOnly)
-                ? ['setOutlineLevel']
-                : []),
-              ...(paragraph && sides?.extras?.styles ? ['applyStyle'] : []),
-              ...(node.type.name === 'docParagraph' || node.type.name === 'docListItem'
-                ? ['setList']
-                : []),
-              ...(node.type.name === 'docListItem' ? ['clearList', 'setListLevel'] : []),
-              ...(['docListItem', 'docParagraph'].includes(node.type.name) &&
-              sides?.extras?.formatNumbering
-                ? ['set_list_numbering']
-                : []),
-              ...(isTable
-                ? ['setTableFormat', 'setTableStyle', 'setTableRowFormat', 'setTableCellFormat']
-                : []),
-            ],
+      supportedOperations: isDrawingCarrier(node.type.name)
+        ? ['deleteBlocks']
+        : [
+            'setFont',
+            ...(paragraph ? ['clearFormatting'] : []),
+            'findReplace',
+            'deleteBlocks',
+            ...(paragraph ? ['setParagraphFormat'] : []),
+            ...(paragraph && (node.type.name === 'docParagraph' || node.attrs.outlineOnly)
+              ? ['setOutlineLevel']
+              : []),
+            ...(paragraph && sides?.extras?.styles ? ['applyStyle'] : []),
+            ...(node.type.name === 'docParagraph' || node.type.name === 'docListItem'
+              ? ['setList']
+              : []),
+            ...(node.type.name === 'docListItem' ? ['clearList', 'setListLevel'] : []),
+            ...(['docListItem', 'docParagraph'].includes(node.type.name) &&
+            sides?.extras?.formatNumbering
+              ? ['set_list_numbering']
+              : []),
+            ...(isTable
+              ? ['setTableFormat', 'setTableStyle', 'setTableRowFormat', 'setTableCellFormat']
+              : []),
+          ],
       structures: structures
         .slice(query.structureOffset ?? 0, (query.structureOffset ?? 0) + 32)
         .map((item) => ({ ...item, id: `structure:${documentId}:${revision}:${item.id}` })),

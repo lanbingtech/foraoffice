@@ -1,4 +1,5 @@
 // Modified for ForaOffice: preserve supported header/footer textbox containers.
+import { inlineDrawingPictures } from './drawing-edit'
 import { parseFieldTree, type FieldFrame } from './field-tree'
 import JSZip from 'jszip'
 import { isEastAsianLangTag } from './char-class'
@@ -2851,6 +2852,29 @@ function strayParaRuns(
     if (!pNode) return null
     const runs = extractRuns(pNode, ctx, [], [], withImages).filter((r) => r.text !== '' || r.image)
     if (runs.length === 0) return null
+    if (withImages && ctx.editableInlinePictures) {
+      const sources = inlineDrawingPictures(paragraphXml)
+      // Resolve the occurrence before the display model drops unavailable
+      // media. An unresolved drawing must never shift the following edits.
+      const identity = (xml: string) => {
+        const docPr = /<wp:docPr\b[^>]*\bid="([^"]+)"/.exec(xml)?.[1]
+        const id = /<a:blip\b[^>]*\br:embed="([^"]+)"/.exec(xml)?.[1]
+        return id && docPr ? docPr + ':' + id : undefined
+      }
+      const ids = sources.map(({ start, end }) => identity(paragraphXml.slice(start, end)))
+      let cursor = 0
+      for (const { image } of runs) {
+        if (!image || image.rule || !/<wp:inline\b/.test(image.xml)) continue
+        const key = identity(image.xml)
+        if (!key) continue
+        const index = ids.indexOf(key, cursor)
+        if (index === -1) continue
+        cursor = index + 1
+        image.xml = paragraphXml.slice(sources[index].start, sources[index].end)
+        image.drawingOrdinal = index
+        image.bodyEditable = true
+      }
+    }
     const pPr = findChild(pNode, 'w:pPr')
     const styleId = pPr ? attrsOf(findChild(pPr, 'w:pStyle') ?? {})['w:val'] : undefined
     // the anchor paragraph's own w:ind shapes the stray line (a wrap column

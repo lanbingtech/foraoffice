@@ -1,6 +1,12 @@
-import { drawingGroupTranslations } from './drawing-group'
 // Modified for ForaOffice from GenOffice v0.12.852.
 import {
+  type DrawingOrigin,
+  drawingOrdinals,
+  isDrawingCarrier,
+  drawingGroupTranslations,
+} from './drawing-group'
+import {
+  inlineDrawingPictures,
   mergePPrFormat,
   readDirectSpecialIndent,
   mergeRPrModel,
@@ -31,6 +37,11 @@ import {
   patchShapeStyles,
   patchDrawingGroups,
   patchDrawingShapes,
+  removeDrawingShapes,
+  drawingRunAt,
+  attachDrawingRuns,
+  anchoredDrawingRuns,
+  patchCellDrawings,
   type ShapeStylePatch,
   type TextboxSizePatch,
   patchTextboxParas,
@@ -968,6 +979,11 @@ function blockToPmNode(
   const inline = ['heading', 'listItem', 'paragraph'].includes(block.type)
     ? runsToInline(block.runs ?? [], commentEndOffsets)
     : []
+  // The in-flow pictures and the anchored objects belong to one source paragraph.
+  const drawings =
+    block.textboxes?.length && block.strayRuns?.some((r) => r.image?.drawingOrdinal != null)
+      ? block.strayRuns
+      : undefined
   switch (block.type) {
     case 'heading':
       return {
@@ -1072,9 +1088,9 @@ function blockToPmNode(
       return node
     }
     default:
-      // image / passthrough: protected whole-unit blocks
       return {
-        type: 'docProtected',
+        type: drawings ? 'docDrawingParagraph' : 'docProtected',
+        ...(drawings && { content: drawingChildren(drawings) }),
         attrs: {
           docxIndex: block.docxIndex,
           blockRevision: block.blockRevision ?? null,
@@ -1160,7 +1176,9 @@ function blockToPmNode(
             : null,
           textboxes: block.textboxes ?? null,
           anchorSnapToGrid: block.anchorSnapToGrid ?? null,
-          strayRuns: block.strayRuns ?? null,
+          strayRuns: drawings
+            ? drawings.map(({ image: _image, ...run }) => run)
+            : (block.strayRuns ?? null),
           strayStyleId: block.strayStyleId ?? null,
           strayIndent: block.strayIndent ?? null,
           strayAlign: block.strayAlign ?? null,
@@ -1170,6 +1188,86 @@ function blockToPmNode(
         },
       }
   }
+}
+
+// Address occurrences in document order. A shared media relationship can
+// appear more than once, including inside the overlaid group.
+function saveDrawingPictures(xml: string, content: PmNode[], runs: Run[]): string {
+  const drawings = inlineDrawingPictures(xml)
+  const children = new Map<number, PmNode>()
+  // An inserted picture is new to this paragraph. Its source ordinal
+  // described a different paragraph and must never retarget a local sibling.
+  const added = new Map<number, string>()
+  let boundary = 0
+  for (const child of content) {
+    if (child.type !== 'docInlineImage') continue
+    const id = child.attrs?.drawingIndex
+    if (id === 'inserted') {
+      const drawing = inlineToRuns([child])[0]?.image?.xml
+      if (!drawing) throw Error('Missing moved inline drawing')
+      added.set(boundary, (added.get(boundary) ?? '') + drawing)
+      continue
+    }
+    boundary = (id as number) + 1
+    if (typeof id !== 'number' || children.has(id))
+      throw new Error('Invalid mixed picture occurrence')
+    children.set(id, child)
+  }
+  const edits: { start: number; end: number; xml: string }[] = []
+  for (const { image: source } of runs) {
+    if (source?.drawingOrdinal == null) continue
+    const drawing = drawings[source.drawingOrdinal]
+    if (!drawing) throw new Error('Missing original paragraph picture')
+    const picture = children.get(source.drawingOrdinal)
+    children.delete(source.drawingOrdinal)
+    const before = xml.slice(drawing.start, drawing.end)
+    if (!picture) {
+      edits.push({ ...drawing, xml: '' })
+      continue
+    }
+    if (picture.attrs?.xml !== source.xml)
+      throw new Error('The picture does not belong to this drawing paragraph')
+    const [written] = inlineToRuns([{ ...picture, attrs: { ...picture.attrs, xml: before } }])
+    const current = written?.image
+    if (!current) throw new Error('Invalid paragraph picture')
+    if (current.xml !== before) edits.push({ ...drawing, xml: current.xml })
+  }
+  if (children.size) throw new Error('Unexpected mixed picture occurrence')
+  for (const [at, fragment] of added) {
+    const offset = at === 0 ? drawings[0]?.start : drawings[at - 1]?.end
+    if (offset === undefined) {
+      xml = attachDrawingRuns(xml, '<w:r>' + fragment + '</w:r>')
+    } else edits.push({ start: offset, end: offset, xml: fragment })
+  }
+  // Insertion before an existing occurrence shares its start, so replace
+  // that occurrence first when applying edits right-to-left.
+  edits.sort((a, b) => a.start - b.start || a.end - b.end)
+  for (const edit of edits.reverse())
+    xml = xml.slice(0, edit.start) + edit.xml + xml.slice(edit.end)
+  return xml
+}
+
+function drawingChildren(runs: Run[]): PmNode[] {
+  return runs.flatMap((run): PmNode[] => {
+    const picture =
+      run.image?.drawingOrdinal == null
+        ? undefined
+        : runsToInline([{ ...run, text: '' }]).find((n) => n.type === 'docInlineImage')
+    if (run.image?.drawingOrdinal != null && !picture)
+      throw new Error('Cannot bind paragraph picture')
+    const children: PmNode[] = []
+    if (run.text || (run.image && !picture))
+      children.push({
+        type: 'docDrawingText',
+        attrs: { run: picture ? { ...run, image: undefined } : run },
+      })
+    if (picture)
+      children.push({
+        ...picture,
+        attrs: { ...picture.attrs, drawingIndex: run.image?.drawingOrdinal },
+      })
+    return children
+  })
 }
 
 function cellRowSpan(model: TableModel, row: number, cell: number, positions: number[][]): number {
@@ -1586,11 +1684,24 @@ function cellContentNodes(cell: TableCell): PmNode[] {
           align: cell.align,
           runs: text === '' ? [] : [{ text, bold: cell.bold, color: cell.color }],
         }))
-  ).map((paragraph) => {
+  ).map((paragraph, paraIndex) => {
     const list = 'list' in paragraph ? paragraph.list : undefined
     const styleId = ('styleId' in paragraph ? paragraph.styleId : undefined) ?? null
     const commentEndOffsets: Record<string, number> = {}
     const content = runsToInline(paragraph.runs, commentEndOffsets)
+    // XML ordinals are local to the cell paragraph, not the table or relationship.
+    let ordinal = 0
+    for (const child of content) {
+      if (child.type !== 'docInlineImage' || !child.attrs) continue
+      const xml = String(child.attrs.xml ?? '')
+      if (!inlineDrawingPictures(xml).length) continue
+      const overlays = cell.anchoredBoxes?.some(
+        (_, i) => (cell.anchoredBoxAnchors?.[i] ?? 0) === paraIndex,
+      )
+      if (overlays && canPatchPictureLayoutXml(xml) && child.attrs.dataUrl)
+        Object.assign(child.attrs, { bodyPicture: true, drawingIndex: ordinal })
+      ordinal++
+    }
     const { runs: _runs, ...sourceCellParagraph } = paragraph
     const a = formatAttrs(paragraph, paragraph.runs)
     const rawPPr = 'sourcePPr' in paragraph ? paragraph.sourcePPr : undefined
@@ -1634,7 +1745,7 @@ function cellContentNodes(cell: TableCell): PmNode[] {
       node: { type: 'docNestedTable', attrs: { model: nested[i] } },
     })
   }
-  // anchored shapes/textboxes (display-only): a zero-width float strut before
+  // anchored drawings: a zero-width float strut before
   // each group's anchor paragraph, so the boxes' positionV offsets resolve from
   // that paragraph like Word and the row grows to max(text, boxes)
   const boxes = cell.anchoredBoxes ?? []
@@ -1647,7 +1758,17 @@ function cellContentNodes(cell: TableCell): PmNode[] {
   }
   for (const [at, group] of boxGroups) {
     for (const boxes of splitCellBoxGroup(group)) {
-      inserts.push({ at, node: { type: 'docCellBoxes', attrs: { boxes } } })
+      inserts.push({
+        at,
+        node: {
+          type: 'docCellBoxes',
+          attrs: {
+            textboxes: boxes,
+            sourceOrdinals: boxes.map((b) => cell.anchoredBoxes!.indexOf(b)),
+            anchor: at,
+          },
+        },
+      })
     }
   }
   const content = [...paraNodes]
@@ -2148,8 +2269,8 @@ export function pmTableToModel(table: PmNode): TableModel {
         else if (n.type === 'docNestedTable' && n.attrs?.model) {
           nestedModels.push(n.attrs.model as TableModel)
           nestedAnchors.push(paraCount)
-        } else if (n.type === 'docCellBoxes' && Array.isArray(n.attrs?.boxes)) {
-          for (const box of n.attrs.boxes as TextboxDisplay[]) {
+        } else if (n.type === 'docCellBoxes' && Array.isArray(n.attrs?.textboxes)) {
+          for (const box of n.attrs.textboxes as TextboxDisplay[]) {
             cellBoxes.push(box)
             cellBoxAnchors.push(paraCount)
           }
@@ -2988,7 +3109,18 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
     emits.push({ at, idx, open, close })
   }
 
-  for (const node of doc.content ?? []) {
+  let drawingRuns = ''
+  for (const item of doc.content ?? []) {
+    if (item.attrs?.drawingOrigin) {
+      drawingRuns += movedDrawingRun(item, originalByIndex)
+      changedCount++
+      continue
+    }
+    const source = item.attrs?.docxIndex as number | null
+    const removed = item.attrs?.removedBoxes as number[] | undefined
+    const native =
+      source != null && removed?.length ? originalByIndex.get(source)?.textboxes : undefined
+    const node = native ? restoreSourceSlots(item, native) : item
     const revision = node.attrs?.blockRevision as {
       kind: 'ins' | 'del'
       author: string
@@ -2996,6 +3128,11 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
       id?: string
     } | null
     const pushBlock = (block: SaveBlock) => {
+      if (drawingRuns) {
+        if (node.type === 'docTable') throw Error('Floating object lost its body paragraph')
+        block = { ...block, drawingRuns }
+        drawingRuns = ''
+      }
       recordSdtEmit(node, block, saveBlocks.length)
       saveBlocks.push(revision ? { ...block, revision } : block)
     }
@@ -3015,6 +3152,7 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
       const model = pmTableToModel(node)
       const sourceStructure = node.attrs?.originalStructure
       const signature = tableStructureSignature(node)
+      const anchoredTable = (xml: string) => anchorMovedCellObjects(xml, node, originalByIndex)
       const ownXml = () =>
         generateTableModelXml(model, node.attrs?.sourceEnvelope as string | undefined, {
           preserveProperties: typeof sourceStructure === 'string' && sourceStructure === signature,
@@ -3046,16 +3184,30 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
           structurallyUnchanged && (formattingUnchanged || formatChanges)
             ? tableTextsPatchFromModel(model, original, formatChanges ?? undefined)
             : null
-        if (structurallyUnchanged && tableTexts && original.originalXml) {
+        const regenerated = !structurallyUnchanged || (!tableTexts && !formattingUnchanged)
+        const drawnTable =
+          original.originalXml && original.table
+            ? patchTableDrawings(
+                original.originalXml,
+                node,
+                original.table,
+                regenerated ? model : undefined,
+              )
+            : original.originalXml
+        const tableXml = drawnTable && !regenerated ? anchoredTable(drawnTable) : drawnTable
+        if (!regenerated && tableXml && (tableTexts || tableXml !== original.originalXml)) {
           changedCount++
-          pushBlock({ kind: 'xml', xml: patchTableCellTexts(original.originalXml, tableTexts) })
+          pushBlock({
+            kind: 'xml',
+            xml: tableTexts ? patchTableCellTexts(tableXml, tableTexts) : tableXml,
+          })
         } else if (structurallyUnchanged && formattingUnchanged) {
           pushBlock({ kind: 'original', docxIndex: idx! })
         } else {
           changedCount++
           pushBlock({
             kind: 'xml',
-            xml: ownXml(),
+            xml: anchoredTable(ownXml()),
           })
         }
       } else {
@@ -3064,7 +3216,7 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
       }
       continue
     }
-    if (node.type === 'docProtected') {
+    if (isDrawingCarrier(node.type)) {
       const idx = node.attrs?.docxIndex as number | null
       if (idx !== null && idx !== undefined && originalByIndex.has(idx) && !usedIndexes.has(idx)) {
         usedIndexes.add(idx)
@@ -3102,6 +3254,9 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
         }
         const imagePatch = imagePatchOf(node, original)
         const tableTexts = tableTextsPatch(node, original)
+        // Patch all surviving siblings against the original source ordinals.
+        // Remove fragments last so earlier cuts cannot retarget later edits.
+
         const textboxTexts = textboxParasPatch(node, original)
         const textboxSizes = textboxSizesPatch(node, original)
         const textboxStyles = textboxStylesPatch(node, original)
@@ -3136,6 +3291,13 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
         const groupMoves = drawingGroupTranslations(node.attrs ?? {})
         if (drawingXml && original.textboxes && Object.keys(groupMoves).length)
           drawingXml = patchDrawingGroups(drawingXml, original.textboxes, groupMoves)
+        // Inline removals must follow occurrence-addressed anchor removals:
+        // an inline picture may precede the very first floating drawing.
+        const mixedStory = node.type === 'docDrawingParagraph' && !!drawingXml
+        const pictureXml = mixedStory
+          ? saveDrawingPictures(drawingXml!, node.content ?? [], original.strayRuns ?? [])
+          : drawingXml
+        const picturesChanged = pictureXml !== drawingXml
         const drawingChanged = drawingXml !== original.originalXml
         const shapeWrapChanges = shapeWrapPatchOf(node, original)
         const fieldText = fieldTextPatch(node, original)
@@ -3228,7 +3390,9 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
           pushBlock({ kind: 'xml', xml: patchTableCellTexts(original.originalXml, tableTexts) })
         } else if (
           (textboxTexts ||
+            removed?.length ||
             drawingChanged ||
+            picturesChanged ||
             textboxSizes ||
             textboxStyles ||
             textboxPositionChanged ||
@@ -3240,19 +3404,7 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
           if (textboxTexts) xml = patchTextboxParas(xml, textboxTexts)
           if (textboxSizes) xml = patchTextboxSizes(xml, textboxSizes)
           if (textboxStyles) xml = patchShapeStyles(xml, textboxStyles)
-          for (const change of [...shapeWrapChanges].sort((a, b) => b.index - a.index)) {
-            const location = { shapeId: change.shapeId, boxIndex: change.index }
-            if (change.wrapChanged) {
-              xml = applyShapeWrapAt(
-                xml,
-                location,
-                change.wrap,
-                change.zChanged ? change.z : undefined,
-              )
-            } else if (change.zChanged) {
-              xml = applyShapeZOrderAt(xml, location, change.z ?? 0)
-            }
-          }
+          xml = patchShapePlacement(xml, shapeWrapChanges)
           const mirrored = node.attrs?.imageWrap as ImageWrap | typeof SHAPE_INLINE_WRAP | null
           // an inline shape has no position: a drag that preceded the inline
           // choice must not rebuild the anchor applyShapeWrapAt just removed
@@ -3281,6 +3433,13 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
                   undefined,
                   rank,
                 )
+          }
+          if (removed?.length) xml = removeDrawingShapes(xml, original.textboxes ?? [], removed)
+          if (picturesChanged) {
+            xml =
+              xml === drawingXml
+                ? pictureXml!
+                : saveDrawingPictures(xml, node.content ?? [], original.strayRuns ?? [])
           }
           pushBlock({ kind: 'xml', xml })
         } else if ((chartSize || chartMoved) && original.originalXml) {
@@ -3526,6 +3685,7 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
     }
   }
 
+  if (drawingRuns) saveBlocks.push({ kind: 'xml', xml: '<w:p>' + drawingRuns + '</w:p>' })
   const attachShell = (emit: { at: number; idx: number }, side: 'open' | 'close') => {
     const group = sdtGroupOf.get(emit.idx)!
     const shell = sdtGroupShells.get(group)!
@@ -4015,7 +4175,10 @@ function boxStillEmpty(paras: TextboxDisplay['paras']): boolean {
  * text); null when untouched. Unchanged paragraphs stay null so the engine
  * keeps their original bytes.
  */
-function textboxParasPatch(node: PmNode, original: Block): TextboxParasPatchSet | null {
+function textboxParasPatch(
+  node: PmNode,
+  original: Pick<Block, 'textboxes'>,
+): TextboxParasPatchSet | null {
   const current = node.attrs?.textboxes as TextboxDisplay[] | null
   const orig = original.textboxes
   if (!current || !orig || current.length !== orig.length) return null
@@ -4133,10 +4296,22 @@ interface ShapeWrapChange {
   zChanged: boolean
 }
 
+function patchShapePlacement(xml: string, changes: ShapeWrapChange[]) {
+  for (const change of [...changes].sort((a, b) => b.index - a.index)) {
+    const location = { shapeId: change.shapeId, boxIndex: change.index }
+    if (change.wrapChanged) {
+      xml = applyShapeWrapAt(xml, location, change.wrap, change.zChanged ? change.z : undefined)
+    } else if (change.zChanged) {
+      xml = applyShapeZOrderAt(xml, location, change.z ?? 0)
+    }
+  }
+  return xml
+}
+
 /** Per-box wrap/rank changes of a shape node vs its parsed original. */
 function shapeWrapPatchOf(
   node: { attrs?: Record<string, unknown> } | null,
-  original: Block,
+  original: Pick<Block, 'textboxes'>,
 ): ShapeWrapChange[] {
   const boxes = node?.attrs?.textboxes as TextboxDisplay[] | undefined
   const originals = original.textboxes
@@ -4564,9 +4739,18 @@ function newPictureXml(node: PmNode): string {
   newPictures.set(token, bytes)
   const original = String(node.attrs?.xml ?? '')
   if (node.attrs?.replaceBytes && /\br:embed="/.test(original)) {
+    const crop = node.attrs.replacementCrop as NonNullable<Run['image']>['crop']
+    const rect = crop
+      ? '<a:srcRect ' +
+        (['l', 't', 'r', 'b'] as const)
+          .map((key) => key + '="' + Math.round(crop[key] * 100000) + '"')
+          .join(' ') +
+        '/>'
+      : ''
     return original
       .replace(/\br:embed="[^"]*"/, `r:embed="${token}"`)
       .replace(/\s*<a:srcRect\b[^>]*\/>/g, '')
+      .replace(/<a:stretch\b/, () => rect + '<a:stretch')
       .replace(/<a:fillRect\b[^>]*\/>/g, '<a:fillRect/>')
   }
   return inlinePictureDrawingXml({
@@ -5145,5 +5329,217 @@ export function signatureOfGenerated(block: GeneratedBlock): string {
     numberingChange: block.numberingChange ?? null,
     sectPrChange: block.sectPrChange ?? null,
     blockRevision: block.blockRevision ?? null,
+  })
+}
+
+function restoreSourceSlots(node: PmNode, original: TextboxDisplay[]): PmNode {
+  const current = node.attrs?.textboxes as TextboxDisplay[]
+  const kept = drawingOrdinals(current.length, node.attrs?.removedBoxes as number[])
+  if (
+    kept.length !== current.length ||
+    current.length + (node.attrs?.removedBoxes as number[]).length !== original.length
+  )
+    throw Error('Inconsistent drawing membership')
+  const boxes = original.slice()
+  current.forEach((box, i) => {
+    boxes[kept[i]] = box
+  })
+  return { ...node, attrs: { ...node.attrs, textboxes: boxes } }
+}
+
+/** Retrieve only from this document's original story. The clipboard never
+ * supplies OOXML, source relationship IDs or a destination address. */
+function movedDrawingRun(node: PmNode, originals: Map<number, Block>): string {
+  const origin = node.attrs!.drawingOrigin as DrawingOrigin
+  const block = originals.get(origin.block)
+  let xml = block?.originalXml
+  let before = block?.textboxes
+  if (origin.cell && xml) {
+    const { row, cell, paragraph } = origin.cell
+    const source = block?.table?.rows[row]?.[cell]
+    before = source?.anchoredBoxes?.filter(
+      (_, i) => (source.anchoredBoxAnchors?.[i] ?? 0) === paragraph,
+    )
+    let anchor: string | undefined
+    patchCellDrawings(xml, (p, r, c, k) => {
+      if (r === row && c === cell && k === paragraph) anchor = p
+      return p
+    })
+    xml = anchor
+  }
+  if (!xml || !before) throw Error('Lost native drawing provenance')
+  const live = node.attrs!.textboxes as TextboxDisplay[]
+  if (!live.length) return ''
+  const index = before[origin.slots[0]]?.drawingSource?.drawingIndex
+  const gone = (node.attrs?.removedBoxes ?? []) as number[]
+  const slots = drawingOrdinals(live.length, gone).map((i) => origin.slots[i])
+  if (
+    index == null ||
+    slots.length !== live.length ||
+    slots.some((i) => before![i]?.drawingSource?.drawingIndex !== index)
+  )
+    throw Error('Invalid moved drawing occurrence')
+  const after = before.slice()
+  slots.forEach((i, k) => (after[i] = live[k]))
+  const patch = textboxParasPatch(
+    { type: 'docCellBoxes', attrs: { textboxes: after } },
+    { textboxes: before },
+  )
+  let next = patchDrawingShapes(xml, before, after)
+  if (patch) next = patchTextboxParas(next, patch)
+  const others = before.flatMap((b, i) =>
+    b.drawingSource?.drawingIndex === index && !slots.includes(i) ? [i] : [],
+  )
+  next = removeDrawingShapes(next, before, others)
+  const box = live[0]
+  const group = box.drawingSource?.group
+  const move = drawingGroupTranslations(node.attrs!)[index]
+  const x = (group?.originXEmu ?? box.offsetXEmu ?? 0) + (move?.dxEmu ?? 0)
+  const y = (group?.originYEmu ?? box.offsetYEmu ?? 0) + (move?.dyEmu ?? 0)
+  return drawingRunAt(next, index, x, y)
+}
+
+function anchorMovedCellObjects(xml: string, table: PmNode, originals: Map<number, Block>): string {
+  const runs = new Map<string, string>()
+  for (const [r, row] of (table.content ?? []).entries()) {
+    let cell = 0
+    for (const tc of row.content ?? []) {
+      if (tc.attrs?.mergeGap) continue
+      let para = 0
+      for (const child of tc.content ?? []) {
+        if (child.type === 'docCellBoxes' && child.attrs?.drawingOrigin) {
+          const key = [r, cell, para].join(':')
+          runs.set(key, (runs.get(key) ?? '') + movedDrawingRun(child, originals))
+        } else if (child.type === 'docParagraph' || child.type === 'docListItem') para++
+      }
+      cell++
+    }
+  }
+  if (!runs.size) return xml
+  const result = patchCellDrawings(xml, (p, r, c, i) => {
+    const key = [r, c, i].join(':')
+    const added = runs.get(key)
+    runs.delete(key)
+    return added ? attachDrawingRuns(p, added) : p
+  })
+  if (runs.size) throw Error('Lost table drawing destination')
+  return result
+}
+
+function patchTableDrawings(
+  xml: string,
+  table: PmNode,
+  original: TableModel,
+  regenerated?: TableModel,
+) {
+  // Rebuilt rows can change indices. Their own source bindings, rather
+  // than current row numbers, locate the original part-local anchors.
+  const destinations = new Map<string, TableCell>()
+  for (const row of regenerated?.rows ?? [])
+    for (const cell of row) {
+      const source = cell.sourceCell
+      if (source) destinations.set(source.row + ':' + source.cell, cell)
+    }
+  const cells = new Map<string, PmNode[]>()
+  for (const row of table.content ?? []) {
+    for (const cell of row.content ?? []) {
+      const source = tableCellSource(cell.attrs?.sourceCell)
+      if (!source || cell.attrs?.mergeGap) continue
+      const children = cell.content ?? []
+      if (
+        children.some(
+          (n) =>
+            n.type === 'docCellBoxes' || n.content?.some((img) => img.attrs?.drawingIndex != null),
+        ) ||
+        original.rows[source.row]?.[source.cell]?.richParas?.some((p) =>
+          p.runs.some((r) => r.image),
+        )
+      )
+        cells.set(source.row + ':' + source.cell, children)
+    }
+  }
+  if (!cells.size) return xml
+  return patchCellDrawings(xml, (p, r, c, at) => {
+    const children = cells.get(r + ':' + c)
+    if (!children) return p
+    const cell = original.rows[r]?.[c]
+    if (!cell) return p
+    const all = cell.anchoredBoxes ?? []
+    const before = all.filter((_, i) => (cell.anchoredBoxAnchors?.[i] ?? 0) === at)
+    const after = before.slice()
+    const removed: number[] = []
+    let next = p
+    for (const n of children) {
+      if (n.type !== 'docCellBoxes' || n.attrs?.drawingOrigin || n.attrs?.anchor !== at) continue
+      const ids = n.attrs.sourceOrdinals as number[]
+      const live = n.attrs.textboxes as TextboxDisplay[]
+      const gone = (n.attrs.removedBoxes ?? []) as number[]
+      const kept = drawingOrdinals(live.length, gone)
+      const slots = ids.map((i) => before.indexOf(all[i]))
+      if (slots.some((i) => i < 0) || slots.length !== live.length + gone.length)
+        throw Error('Lost anchored cell drawing source')
+      kept.forEach((k, i) => {
+        after[slots[k]] = live[i]
+      })
+      removed.push(...gone.map((i) => slots[i]))
+      const moves = drawingGroupTranslations(n.attrs)
+      if (Object.keys(moves).length) next = patchDrawingGroups(next, before, moves)
+    }
+    if (before.length) {
+      const patch = textboxParasPatch(
+        { type: 'docCellBoxes', attrs: { textboxes: after } },
+        { textboxes: before },
+      )
+      next = patchDrawingShapes(next, before, after)
+      next = patchShapePlacement(
+        next,
+        shapeWrapPatchOf({ attrs: { textboxes: after } }, { textboxes: before }),
+      )
+      if (patch) next = patchTextboxParas(next, patch)
+      next = removeDrawingShapes(next, before, removed)
+    }
+    const destination = destinations.get(r + ':' + c)
+    if (destination && before.length) {
+      // The source ordinal identifies the old XML. After inserting a
+      // paragraph the carrier still precedes its own paragraph in the cell.
+      const carrier = children.findIndex((n) => n.type === 'docCellBoxes' && n.attrs?.anchor === at)
+      if (carrier >= 0) {
+        const index = children
+          .slice(0, carrier)
+          .filter((n) => n.type === 'docParagraph' || n.type === 'docListItem').length
+        const dest = Math.min(index, Math.max(0, destination.paras.length - 1))
+        destination.sourceAnchors ??= []
+        destination.sourceAnchors[dest] =
+          (destination.sourceAnchors[dest] ?? '') + anchoredDrawingRuns(next)
+      }
+    }
+    const para = children.filter((n) => n.type === 'docParagraph' || n.type === 'docListItem')[at]
+    if (!para) return next
+    const images = (cell.richParas?.[at]?.runs ?? []).filter(
+      (run) => run.image && inlineDrawingPictures(run.image.xml).length,
+    )
+    const pictures = inlineDrawingPictures(next)
+    if (!before.length || !images.length) return next
+    if (images.length !== pictures.length) {
+      if (para.content?.some((n) => n.attrs?.drawingIndex != null))
+        throw Error('Cannot identify mixed cell pictures')
+      return next
+    }
+    const live = para.content ?? []
+    for (let index = images.length - 1; index >= 0; index--) {
+      const original = images[index].image!
+      if (!canPatchPictureLayoutXml(original.xml) || !original.dataUrl) continue
+      const { start, end } = pictures[index]
+      const child = live.find((n) => n.type === 'docInlineImage' && n.attrs?.drawingIndex === index)
+      if (child && original.xml !== child.attrs?.xml)
+        throw Error('Mixed table picture source changed')
+      const fragment = next.slice(start, end)
+      const written = child
+        ? inlineToRuns([{ ...child, attrs: { ...child.attrs, xml: fragment } }])[0]?.image?.xml
+        : ''
+      if (written === undefined) throw Error('Invalid cell picture')
+      if (written !== fragment) next = next.slice(0, start) + written + next.slice(end)
+    }
+    return next
   })
 }

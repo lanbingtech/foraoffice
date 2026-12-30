@@ -55,11 +55,31 @@ export function canEditStandalonePicture(node: Node): boolean {
   )
 }
 
+export function replaceInFrame(
+  node: Node,
+  dataUrl: string,
+  natural: { width: number; height: number },
+) {
+  const { widthPx, heightPx } = node.attrs
+  const ratio = (natural.width * heightPx) / (natural.height * widthPx)
+  if (!Number.isFinite(ratio) || ratio <= 0) throw new Error('Invalid picture dimensions')
+  // Centre-cover inside the original frame, so anchored labels stay in place.
+  const horizontal = Math.round(50000 * Math.max(0, 1 - 1 / ratio))
+  const vertical = Math.round(50000 * Math.max(0, 1 - ratio))
+  const crop = {
+    l: horizontal / 100000,
+    t: vertical / 100000,
+    r: horizontal / 100000,
+    b: vertical / 100000,
+  }
+  return { dataUrl, replaceBytes: true, crop, replacementCrop: crop, fillRect: null }
+}
+
 export function canEditBodyPicture(node: Node, depth: number): boolean {
   if (depth === 0) return canEditStandalonePicture(node)
   const a = node.attrs
   return (
-    depth === 1 &&
+    (depth === 1 || (depth === 4 && a.drawingIndex != null)) &&
     node.type.name === 'docInlineImage' &&
     a.bodyPicture === true &&
     !!a.dataUrl &&

@@ -1,4 +1,5 @@
 // Modified for ForaOffice: fork product identity and project routing.
+import { isDrawingCarrier } from '../editor/drawing-group'
 import { HTML_RULES } from '../../shared/html-rules'
 import type { Editor } from '@tiptap/core'
 import { REDACT_MARK } from './redact'
@@ -749,6 +750,18 @@ export function serializeRangeToHtml(
           `<p data-doc-readonly="formula">[Protected formula: ${escapeHtml(formula.tokens.join(' '))}, read-only representation; exclude from HTML replacement]</p>`,
         )
       } else {
+        if (node.type === 'docDrawingParagraph') {
+          const pictures = node.content?.filter((n) => n.type === 'docInlineImage').length ?? 0
+          const objects = (node.attrs?.textboxes as unknown[] | undefined)?.length ?? 0
+          parts.push(
+            '<p data-doc-readonly="drawing">Mixed paragraph (' +
+              pictures +
+              ' images, ' +
+              objects +
+              ' drawing objects). Use query_document domains images and objects for exact targets, then edit with apply_ops.</p>',
+          )
+          continue
+        }
         const label = String(node.attrs?.label ?? node.attrs?.blockType ?? 'content')
         // fields (TOC lines, page numbers, dates…) expose their visible result text
         const preview = String(node.attrs?.previewText ?? '')
@@ -865,7 +878,7 @@ export function buildDocumentContext(
     let preview: string
     let isHeading = false
     let deleted: boolean
-    if (node.type.name === 'docProtected') {
+    if (isDrawingCarrier(node.type.name)) {
       // protected blocks can only be block-level deletions (blockRevision)
       deleted = isTrackedDeleted(node)
       type = String(node.attrs.label || node.attrs.blockType || 'protected')

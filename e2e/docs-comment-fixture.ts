@@ -2,13 +2,14 @@ import type { Page } from '@playwright/test'
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { extname, resolve, sep } from 'node:path'
-import { launchSdkTestHost, type SdkTestHost } from './sdk-host'
+import { launchSdkTestHost, sdkHostIsElectron, type SdkTestHost } from './sdk-host'
 
 /** Load a real DOCX in the public editor with isolated, in-memory host storage. */
 export async function withCommentEditor(
   data: Buffer,
   run: (page: Page) => Promise<void>,
   bounded = false,
+  picture?: string,
 ): Promise<void> {
   const root = resolve(__dirname, '../apps/docs/out/embedded')
   const server = createServer(async (request, response) => {
@@ -24,8 +25,22 @@ export async function withCommentEditor(
         const defaults={getLanguage:'en',getSystemLocale:'en-US',getTheme:'light',getDocumentTheme:'follow',getAuthorName:'Reviewer',getAutoSaveDefault:{on:false,updatedAt:0},getAiPanelPrefs:{side:'left',fontSize:'default',spellcheck:false,openInNewDocs:false,showAiSidebar:false},spellLanguages:{active:[],available:[]},docPasswordIntentRevision:0};
         const services=new Proxy({}, {get(_,name){if(name==='then')return undefined;if(name.startsWith('on'))return ()=>()=>{};return async()=>defaults[name];}});
         const data=await (await fetch('/document.docx')).arrayBuffer();
-        const host=createExternalDocsHost('browser',services);
-        host.documents={initialDocument:async()=>({id:'comments',name:'Comments.docx',data}),saveDocument:async()=>({ok:false,committed:false,pending:false})};
+        const picture = ${JSON.stringify(picture ?? '')}
+        if (picture) {
+          defaults.pickImage = {mime:'image/png',base64:picture}
+          defaults.confirmDocumentReplace = true
+        }
+        const host=createExternalDocsHost('${sdkHostIsElectron ? 'electron' : 'browser'}',services);
+        const metadata={id:'comments',name:'Comments.docx'}
+        host.documents={
+          initialDocument:async()=>({...metadata,data}),
+          openDocument:async()=>window.saved?{...metadata,id:'reopened',data:window.saved}:null,
+          saveDocument:async request=>{
+            if(!picture)return {ok:false,committed:false,pending:false}
+            window.saved=request.data
+            return {ok:true,committed:true,pending:false,document:metadata}
+          }
+        };
         window.editor=await mountDocsEditor(document.getElementById('root'),{host});await window.editor.ready;window.ready=true;
       </script></body></html>`)
       return

@@ -12,3 +12,28 @@ export function embeddedImageBytes(url: string): { base64: string } {
   if (bytes > DOCS_IMAGE_MAX_BYTES) throw new Error('Embedded images must not exceed 25 MB')
   return { base64 }
 }
+
+/** magic-byte sniff: the fetch handler's content-type mapping defaults unknown
+ *  types to jpeg, and a webp/svg mislabeled as jpeg breaks the exported docx */
+export function sniffImageMime(base64: string): 'image/png' | 'image/jpeg' | 'image/gif' | null {
+  let head: string
+  try {
+    head = atob(base64.slice(0, 12))
+  } catch {
+    return null
+  }
+  if (head.startsWith('\x89PNG')) return 'image/png'
+  if (head.startsWith('GIF8')) return 'image/gif'
+  if (head.charCodeAt(0) === 0xff && head.charCodeAt(1) === 0xd8) return 'image/jpeg'
+  return null
+}
+
+export async function decodeReplacement(url: string) {
+  const { base64 } = embeddedImageBytes(url)
+  if (!url.startsWith('data:' + sniffImageMime(base64) + ';'))
+    throw new Error('Image content does not match the declared format')
+  const image = new Image()
+  image.src = url
+  await image.decode()
+  return { width: image.naturalWidth, height: image.naturalHeight }
+}
