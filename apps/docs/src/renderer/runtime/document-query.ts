@@ -607,7 +607,7 @@ export function queryDocument(
             supportedOperations: [
               'setShapeFormat',
               ...(labelText === undefined ? [] : ['setShapeText']),
-              ...(source ? ['deleteDrawing'] : []),
+              ...(source ? ['deleteDrawing', 'moveDrawing'] : []),
             ],
             complete: true,
             format: {
@@ -889,7 +889,7 @@ export function queryDocument(
             ...(editable
               ? [
                   'setImageProperties',
-                  ...(mixed ? ['replaceImage', 'deleteDrawing'] : ['setImageWrap']),
+                  ...(mixed ? ['replaceImage', 'deleteDrawing', 'moveDrawing'] : ['setImageWrap']),
                 ]
               : []),
             ...(editable && !mixed && (imageLayout.mode === 'floating' || canPreset)

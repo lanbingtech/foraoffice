@@ -4105,6 +4105,7 @@ export const DocProtected = Node.create({
       anchorLine: { default: null as Record<string, unknown> | null },
       /** display-only anchored textboxes (code boxes, callout cards) */
       textboxes: { default: null as TextboxDisplay[] | null },
+      drawingOrigin: { default: null, rendered: false },
       removedBoxes: { default: null, rendered: false },
       sourceOrdinals: { default: null, rendered: false },
       anchor: { default: null, rendered: false },

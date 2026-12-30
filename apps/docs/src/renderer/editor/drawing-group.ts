@@ -79,6 +79,14 @@ export function drawingGroupBands(
   return result
 }
 
+/** Address the source paragraph, never a media relationship or the current
+ * DOM. The original drawing may no longer be visible at the time of save. */
+export interface DrawingOrigin {
+  block: number
+  cell?: { row: number; cell: number; paragraph: number }
+  slots: number[]
+}
+
 /** A PM child index is live. Its OOXML occurrence is stable across sibling cuts. */
 export function drawingOrdinals(count: number, removed: readonly number[] = []) {
   const deleted = new Set(removed)

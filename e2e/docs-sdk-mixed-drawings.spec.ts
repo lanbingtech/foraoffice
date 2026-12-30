@@ -17,29 +17,217 @@ import { withCommentEditor } from './docs-comment-fixture'
 
 type MixedHost = Window & { editor: DocsEditorHandle; saved: ArrayBuffer }
 
+const shape = (text: string, id: number) =>
+  buildAnchoredTextboxParagraphXml({
+    anchor: 'paragraph',
+    wrap: 'none',
+    xEmu: 250000,
+    yEmu: 250000,
+    widthEmu: 1360000,
+    heightEmu: 440000,
+    fillHex: 'EEEEEE',
+    zOrder: 3,
+    insetsEmu: { l: 0, r: 0, t: 0, b: 0 },
+    id,
+    paragraphs: [{ runs: [{ text }] }],
+  })
+const mixed = (text: string, id: number) =>
+  shape(text, id).replace(
+    /<\/w:p>$/,
+    () =>
+      '<w:r>' +
+      inlinePictureDrawingXml({ rId: 'rId10', docPrId: id + 1, widthPx: 304, heightPx: 172 }) +
+      '</w:r></w:p>',
+  )
+test('cut follows a new caret in a table and the body after save', async () => {
+  const table =
+    '<w:tbl><w:tblPr><w:tblW w:w="7000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="7000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="7000" w:type="dxa"/></w:tcPr>' +
+    '<w:p><w:r><w:t>Cell target</w:t></w:r></w:p>' +
+    '</w:tc></w:tr></w:tbl>'
+  const bytes = await buildDocx({
+    bodyXml:
+      mixed('Body label', 10) + '<w:p><w:r><w:t>Body target</w:t></w:r></w:p>' + table + '<w:p/>',
+    withImage: true,
+  })
+  await withCommentEditor(
+    Buffer.from(bytes),
+    async (page) => {
+      const box = page.locator('.doc-page .doc-textbox').filter({ hasText: 'Body label' })
+      const picture = page.locator('.doc-page img.doc-inline-img')
+      const cell = page.locator('.doc-page td').first()
+      await box.click()
+      await page.keyboard.press(cmdKey + '+x')
+      await expect(box).toHaveCount(0)
+      await cell.getByText('Cell target', { exact: true }).click()
+      await page.keyboard.press(cmdKey + '+v')
+      await expect(cell.locator('.doc-textbox')).toHaveCount(1, { timeout: 2100 })
+      await expect(picture).toHaveCount(1)
+      await picture.click({ position: { x: 240, y: 105 } })
+      await page.keyboard.press(cmdKey + '+x')
+      await expect(picture).toHaveCount(0)
+      const dest = page.getByText('Body target', { exact: true }).first()
+      await dest.click()
+      await page.keyboard.press('End')
+      await page.keyboard.press(cmdKey + '+v')
+      await expect(
+        page
+          .locator('.doc-page p')
+          .filter({ hasText: 'Body target' })
+          .locator('img.doc-inline-img'),
+      ).toHaveCount(1, { timeout: 2500 })
+      const saved = await saveBytes(page, 'new-location')
+      const destination = saved.blocks.find((b) => b.table)!.table!.rows[0][0]
+      expect(destination.anchoredBoxes?.[0].paras[0].runs[0].text).toBe('Body label')
+      expect(destination.paras[0]).toBe('Cell target')
+      expect(
+        saved.blocks
+          .find((b) => b.runs?.some((r) => r.text === 'Body target'))
+          ?.runs?.filter((r) => r.image),
+      ).toHaveLength(1)
+      expect(
+        await page.evaluate(() => (window as unknown as MixedHost).editor.documents.open()),
+      ).toBe(true)
+      await expect(cell.locator('.doc-textbox')).toContainText('Body label')
+      await usingHost(page, async ({ query, tool, client }) => {
+        const text = (await query('objects')).find((i) => i.format?.object?.text === 'Body label')!
+        const paragraphs = await query('paragraphs')
+        const end = paragraphs.find((i) => i.html.includes('Body target'))!
+        const op = { op: 'moveDrawing', target: { engine: text.target }, destination: end.target }
+        const stale = await client.callTool({
+          name: 'apply_ops',
+          arguments: {
+            ops: [{ ...op, destination: { ...end.target, revision: end.target.revision + 1 } }],
+          },
+        })
+        expect(stale.isError).toBe(true)
+        await tool('apply_ops', { dryRun: true, ops: [op] })
+        await expect(cell.locator('.doc-textbox')).toHaveCount(1)
+        await tool('apply_ops', { ops: [op] })
+        await expect(cell.locator('.doc-textbox')).toHaveCount(0)
+        await expect(page.locator('.doc-page .doc-textbox')).toContainText('Body label')
+        const result = await saveBytes(page, 'mcp-relocated')
+        expect(
+          result.blocks.find((b) => b.table)!.table!.rows[0][0].anchoredBoxes ?? [],
+        ).toHaveLength(0)
+        const moved = result.blocks.find((b) =>
+          b.textboxes?.some((b) => b.paras[0].runs[0].text === 'Body label'),
+        )!
+        expect(moved.originalXml).toContain('Body target')
+        expect(moved.strayRuns?.some((r) => !!r.image)).toBe(true)
+      })
+    },
+    false,
+    TINY_PNG_BASE64,
+  )
+})
+
+test('MCP moves the addressed picture into a table paragraph between two characters atomically', async () => {
+  const table =
+    '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>AB</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+  const data = await buildDocx({ withImage: true, bodyXml: mixed('Static', 44) + table + '<w:p/>' })
+  await withCommentEditor(
+    Buffer.from(data),
+    async (page) => {
+      await usingHost(page, async ({ query, client, tool }) => {
+        const a = (await query('images')).find((i) =>
+          i.supportedOperations.includes('moveDrawing'),
+        )!
+        const cell = (await query('paragraphs')).find((i) => i.html.includes('AB'))!
+        const move = {
+          op: 'moveDrawing',
+          target: { engine: a.target },
+          destination: cell.target,
+          offset: 1,
+          deleteStructures: a.structures!.map((s) => s.id),
+        }
+        const wrong = await client.callTool({
+          name: 'apply_ops',
+          arguments: { ops: [{ ...move, offset: 33 }] },
+        })
+        expect(wrong.isError).toBe(true)
+        await expect(page.locator('.doc-drawing-objects img.doc-inline-img')).toHaveCount(1)
+        await tool('apply_ops', { ops: [move] })
+        await expect(page.locator('td img.doc-inline-img')).toHaveCount(1, { timeout: 3000 })
+        const saved = await saveBytes(page, 'mcp-picture-cell')
+        expect(saved.blocks[0].textboxes).toHaveLength(1)
+        expect(saved.blocks[0].originalXml).not.toContain('<pic:pic')
+        const table = saved.blocks.find((b) => b.table)!.table!
+        const runList = table.rows[0][0].richParas![0].runs
+        expect(runList.map((r) => (r.image ? 'image' : r.text))).toEqual(['A', 'image', 'B'])
+      })
+    },
+    false,
+    TINY_PNG_BASE64,
+  )
+})
+
+test('cut from a cell to a body paragraph preserves native editing and history', async () => {
+  const paragraph = (text: string) => '<w:p><w:r><w:t>' + text + '</w:t></w:r></w:p>'
+  const rows = mixed('From cell', 36)
+  const bytes = await buildDocx({
+    withImage: true,
+    bodyXml:
+      paragraph('Dest paragraph') +
+      '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="7000"/></w:tblGrid><w:tr><w:tc>' +
+      rows +
+      paragraph('After source') +
+      '</w:tc></w:tr><w:tr><w:tc>' +
+      paragraph('Second cell') +
+      '</w:tc></w:tr></w:tbl><w:p/>',
+  })
+  await withCommentEditor(
+    Buffer.from(bytes),
+    async (page) => {
+      const first = page.locator('.doc-page td').first()
+      const second = page.locator('.doc-page td').nth(1)
+      const dest = page.getByText('Dest paragraph', { exact: true }).first()
+      const moved = page.locator('.doc-page .doc-protected .doc-textbox')
+      await first.locator('.doc-textbox').click({ timeout: 3000 })
+      await page.keyboard.press(cmdKey + '+x')
+      await expect(first.locator('.doc-textbox')).toHaveCount(0)
+      await dest.click()
+      await page.keyboard.press(cmdKey + '+v')
+      await expect(moved).toHaveCount(1, { timeout: 3000 })
+      await expect(first.locator('.doc-textbox')).toHaveCount(0)
+      await page.keyboard.press(cmdKey + '+z')
+      await expect(moved).toHaveCount(0, { timeout: 3000 })
+      await page.keyboard.press(cmdKey + '+z')
+      await expect(first.locator('.doc-textbox')).toHaveCount(1, { timeout: 3000 })
+      await page.keyboard.press(cmdKey + '+Shift+z')
+      await page.keyboard.press(cmdKey + '+Shift+z')
+      await expect(first.locator('.doc-textbox')).toHaveCount(0)
+      await expect(moved).toHaveCount(1)
+      await first.locator('img.doc-inline-img').click({ position: { x: 224, y: 100 } })
+      await page.keyboard.press(cmdKey + '+x')
+      await second.getByText('Second cell', { exact: true }).click()
+      await page.keyboard.press(cmdKey + '+v')
+      await expect(first.locator('img.doc-inline-img')).toHaveCount(0)
+      await expect(second.locator('img.doc-inline-img')).toHaveCount(1, { timeout: 2500 })
+      await usingHost(page, async ({ query, tool }) => {
+        const box = (await query('objects')).find(
+          (obj) => obj.format?.object?.text === 'From cell',
+        )!
+        expect(box.target.expectedType).toBe('docProtected')
+        await tool('apply_ops', {
+          ops: [{ op: 'setShapeText', target: { engine: box.target }, text: 'Moved to body' }],
+        })
+        const saved = await saveBytes(page, 'back-to-body')
+        const table = saved.blocks.find((b) => b.table)!.table!
+        expect(table.rows[0][0].anchoredBoxes ?? []).toHaveLength(0)
+        expect(
+          table.rows[0][0].richParas?.flatMap((p) => p.runs.filter((r) => r.image)) ?? [],
+        ).toHaveLength(0)
+        expect(table.rows[1][0].richParas?.[0].runs.filter((r) => r.image)).toHaveLength(1)
+        expect(saved.blocks[0].textboxes?.[0].paras[0].runs[0].text).toBe('Moved to body')
+        expect(saved.blocks[0].originalXml).toContain('Dest paragraph')
+      })
+    },
+    false,
+    TINY_PNG_BASE64,
+  )
+})
+
 test('body and native table drawing isolation without local files', async () => {
-  const shape = (text: string, id: number) =>
-    buildAnchoredTextboxParagraphXml({
-      anchor: 'paragraph',
-      wrap: 'none',
-      xEmu: 250000,
-      yEmu: 250000,
-      widthEmu: 1360000,
-      heightEmu: 440000,
-      fillHex: 'EEEEEE',
-      zOrder: 3,
-      insetsEmu: { l: 0, r: 0, t: 0, b: 0 },
-      id,
-      paragraphs: [{ runs: [{ text }] }],
-    })
-  const mixed = (text: string, id: number) =>
-    shape(text, id).replace(
-      /<\/w:p>$/,
-      () =>
-        '<w:r>' +
-        inlinePictureDrawingXml({ rId: 'rId10', docPrId: id + 1, widthPx: 304, heightPx: 172 }) +
-        '</w:r></w:p>',
-    )
   const table =
     '<w:tbl><w:tblPr><w:tblW w:w="7000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="7000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="7000" w:type="dxa"/></w:tcPr>' +
     mixed('Table box', 50) +
@@ -221,7 +409,7 @@ test('a table overlay is movable, resizable and rotatable independently of adjac
   )
 })
 
-test('group deletion uses the exact native occurrence and preserves adjacent pictures', async () => {
+async function groupFixture() {
   const group = GROUPED_DRAWING_WITH_FALLBACK.replace(
     '<wp:inline>',
     '<wp:anchor relativeHeight="1" behindDoc="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>',
@@ -235,10 +423,49 @@ test('group deletion uses the exact native occurrence and preserves adjacent pic
     widthPx: 602,
     heightPx: 365,
   })
-  const bytes = await buildDocx({
+  return buildDocx({
     withImage: true,
-    bodyXml: group.replace(/<\/w:p>$/, () => '<w:r>' + inline + '</w:r></w:p>'),
+    bodyXml:
+      group.replace(/<\/w:p>$/, () => '<w:r>' + inline + '</w:r></w:p>') +
+      '<w:p><w:r><w:t>Destination</w:t></w:r></w:p><w:p/>',
   })
+}
+
+test('a native group moves together and keeps its anchor, fallback and all members', async () => {
+  const bytes = await groupFixture()
+  const original = (await parseDocx(bytes)).blocks[0].textboxes!
+  await withCommentEditor(
+    Buffer.from(bytes),
+    async (page) => {
+      const source = page.locator('.doc-page .doc-protected-drawing-group').first()
+      await source.locator('.doc-textbox').first().hover()
+      const handle = source.locator('.doc-move-handle[data-drawing-group]').first()
+      await handle.click({ timeout: 3000 })
+      await page.keyboard.press(cmdKey + '+x')
+      await expect(page.locator('.doc-page .doc-textbox')).toHaveCount(0)
+      const dest = page.getByText('Destination', { exact: true }).first()
+      await dest.click()
+      await page.keyboard.type('edited ')
+      await page.keyboard.press(cmdKey + '+v')
+      await expect(page.locator('.doc-page .doc-textbox')).toHaveCount(original.length, {
+        timeout: 3300,
+      })
+      const saved = await saveBytes(page, 'relocated-group')
+      const block = saved.blocks.find((b) => b.originalXml?.includes('Destination'))!
+      expect(block.originalXml).toContain('edited ')
+      expect(block.originalXml).toContain('<v:group')
+      expect(block.textboxes?.map((b) => b.shapeId)).toEqual(original.map((b) => b.shapeId))
+      expect(saved.blocks.filter((b) => b.originalXml?.includes('<wpg:wgp'))).toHaveLength(1)
+      expect(saved.blocks[0].originalXml).toContain('<pic:pic')
+      expect(saved.blocks[0].originalXml).not.toContain('<v:group')
+    },
+    false,
+    TINY_PNG_BASE64,
+  )
+})
+
+test('group deletion uses the exact native occurrence and preserves adjacent pictures', async () => {
+  const bytes = await groupFixture()
   await withCommentEditor(
     Buffer.from(bytes),
     async (page) => {
@@ -502,6 +729,119 @@ test.describe('mixed drawing report', () => {
       )
     })
   }
+  test('move the inline base picture across pages into an occupied table cell', async () => {
+    await withCommentEditor(
+      await readFile(report!),
+      async (page) => {
+        const host = page.locator('.doc-page .doc-protected[data-idx="13"]')
+        await host.locator('img.doc-inline-img').click({ position: { x: 456, y: 88 } })
+        await page.keyboard.press(cmdKey + '+x')
+        await expect(host.locator('img.doc-inline-img')).toHaveCount(0)
+        await expect(host.locator('.doc-textbox')).toHaveCount(8)
+        const target = page
+          .locator('.doc-cell-boxes .doc-textbox')
+          .filter({ hasText: '高導電率污泥' })
+          .first()
+        for (let i = 0; i < 12 && !(await target.isVisible()); i++) {
+          await page
+            .locator('.doc-page')
+            .last()
+            .evaluate((e) => e.scrollIntoView({ block: 'end' }))
+          await page.waitForTimeout(350)
+        }
+        const photo = target.locator('xpath=ancestor::td[1]').locator('img.doc-inline-img')
+        await photo.evaluate((e) => e.scrollIntoView({ block: 'center' }))
+        const rect = (await photo.boundingBox())!
+        await photo.click({ position: { x: rect.width - 45, y: rect.height - 40 }, timeout: 5000 })
+        const dest = target.locator('xpath=ancestor::td[1]')
+        await page.keyboard.press(cmdKey + '+v')
+        await expect(dest.locator('img.doc-inline-img')).toHaveCount(2, { timeout: 3000 })
+        const saved = await saveBytes(page, 'moved-picture')
+        const moved = saved.blocks.find((b) => b.docxIndex === 32)!.table!.rows[0][0]
+        expect(moved.anchoredBoxes).toHaveLength(3)
+        expect(moved.richParas?.flatMap((p) => p.runs.filter((r) => r.image))).toHaveLength(2)
+        expect(saved.blocks.find((b) => b.docxIndex === 13)!.textboxes).toHaveLength(8)
+        expect(
+          await page.evaluate(() => (window as unknown as MixedHost).editor.documents.open()),
+        ).toBe(true)
+        await expect(
+          page.locator('.doc-page .doc-protected[data-idx="13"] img.doc-inline-img'),
+        ).toHaveCount(0)
+      },
+      false,
+      TINY_PNG_BASE64,
+    )
+  })
+  test('move a native drawing from page three into page seven, preserving the other objects', async () => {
+    await withCommentEditor(
+      await readFile(report!),
+      async (page) => {
+        const host = page.locator('.doc-page .doc-protected[data-idx="13"]')
+        const label = host.locator('.doc-textbox-editor').filter({ hasText: '地表電極' }).first()
+        const movedText = (await label.textContent())!.trim()
+        expect(movedText).not.toBe('')
+        await label.click()
+        await page.keyboard.press(cmdKey + '+x')
+        await expect(host.locator('.doc-textbox')).toHaveCount(7)
+        const target = page
+          .locator('.doc-cell-boxes .doc-textbox')
+          .filter({ hasText: '高導電率污泥' })
+          .first()
+        for (let i = 0; i < 12 && !(await target.isVisible()); i++) {
+          await page
+            .locator('.doc-page')
+            .last()
+            .evaluate((e) => e.scrollIntoView({ block: 'end' }))
+          await page.waitForTimeout(350)
+        }
+        const photo = target.locator('xpath=ancestor::td[1]').locator('img.doc-inline-img')
+        await photo.evaluate((e) => e.scrollIntoView({ block: 'center' }))
+        const rect = (await photo.boundingBox())!
+        await photo.click({ position: { x: rect.width - 45, y: rect.height - 40 }, timeout: 5000 })
+        await page.keyboard.press(cmdKey + '+v')
+        const destination = target.locator('xpath=ancestor::td[1]')
+        const third = destination.locator('.doc-textbox').filter({ hasText: movedText })
+        await expect(third).toHaveCount(1, { timeout: 3200 })
+        await third.click({ timeout: 4500 })
+        await expect(destination.locator('.doc-cell-boxes .drawing-selected')).toHaveCount(1)
+        const existingText = (await target.textContent())!.trim()
+        expect(existingText).not.toBe('')
+        await usingHost(page, async ({ query, tool }) => {
+          const objects = await query('objects')
+          const block = objects.find((o) =>
+            o.format?.object?.text?.includes(existingText),
+          )!.blockIndex
+          const found = objects.find(
+            (o) => o.blockIndex === block && o.format?.object?.text?.includes(movedText),
+          )!
+          expect(found.target.expectedType).toBe('docCellBoxes')
+          await tool('apply_ops', {
+            ops: [{ op: 'setShapeText', target: { engine: found.target }, text: 'Moved label 37' }],
+          })
+          const saved = await saveBytes(page, 'body-to-report-cell')
+          const para = saved.blocks.find((b) => b.docxIndex === 13)!
+          expect(para.textboxes).toHaveLength(7)
+          expect(para.strayRuns?.filter((r) => r.image)).toHaveLength(1)
+          const cell = saved.blocks.find((b) => b.docxIndex === 32)!.table!.rows[0][0]
+          expect(cell.anchoredBoxes).toHaveLength(4)
+          expect(
+            cell.anchoredBoxes?.flatMap((b) =>
+              b.paras.map((p) => p.runs.map((r) => r.text).join('')),
+            ),
+          ).toContain('Moved label 37')
+          expect(cell.richParas?.[0].runs.filter((r) => r.image)).toHaveLength(1)
+        })
+        expect(
+          await page.evaluate(() => (window as unknown as MixedHost).editor.documents.open()),
+        ).toBe(true)
+        await expect(
+          page.locator('.doc-page .doc-protected[data-idx="13"] .doc-textbox'),
+        ).toHaveCount(7)
+      },
+      false,
+      TINY_PNG_BASE64,
+    )
+  })
   test('table shape has an object selection and editable story', async () => {
     await withCommentEditor(
       await readFile(report!),
@@ -573,7 +913,7 @@ async function usingHost(
   run: (api: {
     client: Client
     tool: (name: string, args: Record<string, unknown>) => Promise<{ output: string }>
-    query: (domain: 'images' | 'objects') => Promise<DocsQueryResult['items']>
+    query: (domain: 'images' | 'objects' | 'paragraphs') => Promise<DocsQueryResult['items']>
   }) => Promise<void>,
 ) {
   const documentId = await page.evaluate(() => {
@@ -620,9 +960,18 @@ async function usingHost(
       if (r.isError) throw Error(JSON.stringify(r.content).slice(0, 320))
       return r.structuredContent as { output: string }
     }
-    const query = async (domain: 'images' | 'objects') =>
-      (JSON.parse((await tool('query_document', { domain, limit: 50 })).output) as DocsQueryResult)
-        .items
+    const query = async (domain: 'images' | 'objects' | 'paragraphs') => {
+      const items: DocsQueryResult['items'] = []
+      let cursor: string | undefined
+      do {
+        const page = JSON.parse(
+          (await tool('query_document', cursor ? { cursor } : { domain, limit: 50 })).output,
+        ) as DocsQueryResult
+        items.push(...page.items)
+        cursor = page.page.nextCursor
+      } while (cursor)
+      return items
+    }
 
     await run({ client, tool, query })
   } finally {

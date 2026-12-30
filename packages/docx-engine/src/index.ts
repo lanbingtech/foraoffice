@@ -14,6 +14,8 @@ export {
 export { decodeEntities } from './parse-xml-text'
 export { fieldInstructions } from './parse-props'
 export {
+  attachDrawingRuns,
+  drawingRunAt,
   anchoredDrawingRuns,
   removeDrawingShapes,
   patchCellDrawings,

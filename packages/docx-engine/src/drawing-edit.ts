@@ -478,7 +478,6 @@ export function patchCellDrawings(
       )
       paras.forEach((p, para) => {
         const before = xml.slice(p.start, p.end)
-        if (!before.includes('<w:drawing')) return
         const next = patch(before, row, cell, para)
         if (next !== before) changes.push({ ...p, xml: next })
       })
@@ -514,4 +513,60 @@ export function anchoredDrawingRuns(xml: string) {
       )
     })
     .join('')
+}
+
+/** A moved occurrence retains just its own native payload. A clipboard move
+ * within the same document part keeps the existing media relationships. */
+export const MOVED_DRAWING_ID = 'genoffice-moved-drawing'
+export function drawingRunAt(xml: string, ordinal: number, x: number, y: number) {
+  const span = editableDrawings(xml)[ordinal]
+  if (!span) throw Error('Missing transferred drawing')
+  const branch = xmlSegments(xml, 'mc:AlternateContent', 0, xml.length).find(
+    (a) => a.start < span.start && a.end > span.end,
+  )
+  if (branch && editableDrawings(xml.slice(branch.start, branch.end)).length !== 1)
+    throw Error('Ambiguous drawing alternative')
+  const run = xmlSegments(xml, 'w:r', 0, xml.length).find(
+    (r) => r.start < span.start && r.end > span.end,
+  )
+  if (!run) throw Error('Missing native drawing run')
+  const anchor = xml.slice(span.start, span.end)
+  const placement = (axis: 'H' | 'V', relative: string, n: number) =>
+    '<wp:position' +
+    axis +
+    ' relativeFrom="' +
+    relative +
+    '"><wp:posOffset>' +
+    Math.round(n) +
+    '</wp:posOffset></wp:position' +
+    axis +
+    '>'
+  // wp:inline groups must acquire a paragraph anchor before moving into a cell.
+  const floating = anchor.includes('<wp:inline')
+    ? applyImageWrap(anchor, 'front', { x, y })
+    : anchor
+  const positioned = floating
+    .replace(/<wp:docPr\b[^>]*>/, (tag) => setAttr(tag, 'id', MOVED_DRAWING_ID))
+    .replace(/<wp:positionH\b[^>]*>[\s\S]*?<\/wp:positionH>/, placement('H', 'column', x))
+    .replace(/<wp:positionV\b[^>]*>[\s\S]*?<\/wp:positionV>/, placement('V', 'paragraph', y))
+    .replace(/<wp:anchor\b[^>]*>/, (tag) =>
+      setAttr(tag, 'layoutInCell', 1).replace(/\s+wp14:(?:anchorId|editId)="[^"]*"/g, ''),
+    )
+  const occurrence = branch
+    ? xml.slice(branch.start, span.start) + positioned + xml.slice(span.end, branch.end)
+    : positioned
+  const head = xml.slice(run.start, xml.indexOf('>', run.start) + 1)
+  return head + occurrence + '</w:r>'
+}
+
+/** Anchor runs belong after the paragraph properties, outside any textbox stories. */
+export function attachDrawingRuns(xml: string, runs: string) {
+  if (!runs) return xml
+  const para = xmlSegments(xml, 'w:p', 0, xml.length)[0]
+  if (!para) throw Error('Missing target paragraph for native drawing')
+  const content = xml.slice(para.start, para.end)
+  const anchor = content.endsWith('/>')
+    ? content.slice(0, -2) + '>' + runs + '</w:p>'
+    : content.slice(0, -6) + runs + '</w:p>'
+  return xml.slice(0, para.start) + anchor + xml.slice(para.end)
 }

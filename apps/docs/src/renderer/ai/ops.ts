@@ -1,3 +1,4 @@
+import { drawingSlice, insertDrawingAt } from '../editor/drawing-transfer'
 import {
   OP_CONTRACTS,
   FONT_KEYS,
@@ -1484,6 +1485,7 @@ function runClearList(op: Op, env: RunEnv): OpResult {
 
 const IMAGE_TARGET_OPS = [
   'deleteDrawing',
+  'moveDrawing',
   'replaceImage',
   'setImageProperties',
   'setImageWrap',
@@ -2008,42 +2010,98 @@ register({
   apply: runPictureLayout,
 })
 
-register({
-  ...OP_CONTRACTS.deleteDrawing,
-  validate(op, where) {
-    const error = validateShape(op, this, where)
-    if (error) return error
-    const target = op.target?.engine
-    if (op.group !== undefined && (typeof op.group !== 'boolean' || target?.kind !== 'shape'))
-      return where + ': group applies to an exact queried shape.'
-    if (
-      !target ||
-      Object.keys(op.target!).length !== 1 ||
-      !(
-        (target.kind === 'shape' && Number.isSafeInteger(target.objectIndex)) ||
-        target.kind === 'image'
+// Both operations address one occurrence and enforce the same native
+// membership and structural-deletion permissions before touching its host.
+for (const contract of [OP_CONTRACTS.deleteDrawing, OP_CONTRACTS.moveDrawing])
+  register({
+    ...contract,
+    validate(op, where) {
+      const error = validateShape(op, this, where)
+      if (error) return error
+      if (op.op === 'moveDrawing') {
+        if ((op.destination as DocsEngineTarget | undefined)?.kind !== 'paragraph')
+          return where + ': select a queried destination paragraph.'
+        if (op.offset !== undefined && (!Number.isSafeInteger(op.offset) || Number(op.offset) < 0))
+          return where + ': invalid paragraph offset.'
+      }
+      const target = op.target?.engine
+      if (op.group !== undefined && (typeof op.group !== 'boolean' || target?.kind !== 'shape'))
+        return where + ': group applies to an exact queried shape.'
+      if (
+        !target ||
+        Object.keys(op.target!).length !== 1 ||
+        !(
+          (target.kind === 'shape' && Number.isSafeInteger(target.objectIndex)) ||
+          target.kind === 'image'
+        )
       )
-    )
-      return where + ': query an exact native drawing or inline picture.'
-    return null
-  },
-  apply(op, { tr, ctx }) {
-    const target = targetOf(op)
-    const pos = target.range!.from
-    const node = tr.doc.nodeAt(pos)!
-    if (ctx.track) throw Error('Drawing deletion cannot be represented as a tracked change.')
-    if (target.engine?.kind === 'image') {
-      if (node.type.name !== 'docInlineImage' || node.attrs.drawingIndex == null)
-        throw Error('Address a mixed inline picture.')
-      tr.delete(pos, pos + node.nodeSize)
-    } else {
-      const index = target.engine!.objectIndex!
-      if (!node.attrs.textboxes?.[index]?.drawingSource) throw Error('Missing native shape target')
-      removeDrawingObjects(tr, pos, drawingMembers(node.attrs.textboxes, index, op.group === true))
-    }
-    return { op: op.op, matched: 1, changed: 1, skippedProtected: 0 }
-  },
-})
+        return where + ': query an exact native drawing or inline picture.'
+      return null
+    },
+    apply(op, { tr, ctx }) {
+      const target = targetOf(op)
+      const pos = target.range!.from
+      const node = tr.doc.nodeAt(pos)!
+      if (ctx.track) throw Error('Drawing deletion cannot be represented as a tracked change.')
+      let indices: number[] | undefined
+      if (target.engine?.kind === 'image') {
+        if (node.type.name !== 'docInlineImage' || node.attrs.drawingIndex == null)
+          throw Error('Address a mixed inline picture.')
+      } else {
+        const index = target.engine!.objectIndex!
+        if (!node.attrs.textboxes?.[index]?.drawingSource)
+          throw Error('Missing native shape target')
+        indices = drawingMembers(node.attrs.textboxes, index, op.group === true)
+      }
+      const moving = op.op === 'moveDrawing'
+      const payload = moving ? drawingSlice(tr.doc, pos, indices) : undefined
+      if (indices) removeDrawingObjects(tr, pos, indices)
+      else tr.delete(pos, pos + node.nodeSize)
+      if (moving) {
+        const dest = op.destination as DocsEngineTarget
+        const range = dest.range
+        if (
+          !ctx.engineEpoch ||
+          dest.documentId !== ctx.engineEpoch.documentId ||
+          dest.revision !== ctx.engineEpoch.revision ||
+          !range ||
+          !Number.isSafeInteger(range.from) ||
+          !Number.isSafeInteger(range.to) ||
+          range.from < 0 ||
+          range.to > tr.before.content.size ||
+          range.to <= range.from
+        )
+          throw Error('Stale or invalid move destination. Query the destination paragraph again.')
+        const prior = tr.before.nodeAt(range.from)
+        if (
+          !prior ||
+          prior.type.name !== dest.expectedType ||
+          !PARAGRAPH_TYPES.has(prior.type.name) ||
+          range.to !== range.from + prior.nodeSize ||
+          dest.textRange
+        )
+          throw Error('Use an exact paragraph as the destination.')
+        const offset = Number(op.offset ?? 0)
+        if (offset > prior.content.size) throw Error('Destination is outside its paragraph.')
+        const start = tr.mapping.map(range.from, 1)
+        const caret = tr.mapping.mapResult(range.from + 1 + offset, 1)
+        const at = tr.doc.resolve(caret.pos)
+        if (
+          caret.deletedAcross ||
+          at.depth === 0 ||
+          at.before() !== start ||
+          at.parent.type !== prior.type
+        )
+          throw Error('Move destination was changed by an earlier operation.')
+        for (let i = 1; i <= at.depth; i++)
+          if (isDrawingCarrier(at.node(i).type.name) || hasDeletionRevision(at.node(i)))
+            throw Error('Protected or deleted drawing destination.')
+        if (!payload || !insertDrawingAt(tr, at.pos, payload, op.group === true))
+          throw Error('Cannot move this drawing to the requested paragraph.')
+      }
+      return { op: op.op, matched: 1, changed: 1, skippedProtected: 0 }
+    },
+  })
 
 register({
   ...OP_CONTRACTS.setShapeText,
@@ -2489,7 +2547,7 @@ export function executeOps(editor: Editor, ops: unknown, ctx: OpContext = {}): E
         if (
           (target.kind === 'shape' || target.objectIndex !== undefined) &&
           (target.kind !== 'shape' ||
-            !['setShapeFormat', 'setShapeText', 'deleteDrawing'].includes(op.op) ||
+            !['setShapeFormat', 'setShapeText', 'deleteDrawing', 'moveDrawing'].includes(op.op) ||
             target.textRange)
         )
           throw new Error('Use setShapeFormat or setShapeText on an object target.')
@@ -2549,7 +2607,7 @@ export function executeOps(editor: Editor, ops: unknown, ctx: OpContext = {}): E
         if (
           imageTarget &&
           original.attrs.drawingIndex != null &&
-          !['setImageProperties', 'replaceImage', 'deleteDrawing'].includes(op.op)
+          !['setImageProperties', 'replaceImage', 'deleteDrawing', 'moveDrawing'].includes(op.op)
         )
           throw new Error('Mixed-paragraph pictures retain their inline anchor.')
         if (imageTarget && !canEditBodyPicture(original, tr.before.resolve(range.from).depth))

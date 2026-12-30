@@ -159,6 +159,15 @@ export const OP_CONTRACTS = {
     keys: [],
     target: 'required',
   },
+  moveDrawing: {
+    name: 'moveDrawing',
+    liveOnly: true,
+    signature:
+      '{ op: "moveDrawing", target: { engine: item.target }, destination: paragraph.target, offset?, group?, deleteStructures? } // Move one native shape or mixed picture to a current paragraphs query result, including a native cell. offset is a zero-based inline position. group:true moves the complete group. Include the exact image structure id for a mixed picture.',
+    keys: ['destination', 'offset', 'group', 'deleteStructures'],
+    required: ['destination'],
+    target: 'required',
+  },
   deleteDrawing: {
     name: 'deleteDrawing',
     liveOnly: true,
@@ -647,6 +656,12 @@ const fieldOverrides: Record<string, Record<string, Record<string, unknown>>> = 
   setListLevel: { level: { ...integer, minimum: 0, maximum: 8 } },
   setOutlineLevel: { level: { ...integer, minimum: 0, maximum: 9 } },
   setTableFormat: { align: nullable(oneOf('left', 'center', 'right')) },
+  moveDrawing: {
+    destination: { type: 'object' },
+    offset: { ...integer, minimum: 0 },
+    group: { type: 'boolean' },
+    deleteStructures: { type: 'array', items: { type: 'string' } },
+  },
   deleteDrawing: {
     group: { type: 'boolean' },
     deleteStructures: { type: 'array', items: { type: 'string' } },

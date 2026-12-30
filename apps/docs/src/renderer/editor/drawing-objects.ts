@@ -5,6 +5,7 @@ import { Plugin, NodeSelection } from '@tiptap/pm/state'
 import type { EditorView } from '@tiptap/pm/view'
 import { selectedDrawing, selectBoxAt } from './selected-box'
 import { removeDrawingObjects } from './drawing-group'
+import { drawingSlice, insertDrawingAt } from './drawing-transfer'
 
 export function deleteDrawingSelection(view: EditorView, source?: FloatingObjectDragDocument) {
   const selection = selectedDrawing(view.state, source)
@@ -14,10 +15,14 @@ export function deleteDrawingSelection(view: EditorView, source?: FloatingObject
   return true
 }
 
-interface CutAnchor {
+interface DrawingCut {
   token: string
   before: PmNode
   after: PmNode
+  unchanged: boolean
+  immediate: number
+  start: number
+  objects: PmNode
   from: number
   index?: number
   group: boolean
@@ -26,7 +31,23 @@ interface CutAnchor {
 // A native drawing owns part-local relationships. Keep its source with the
 // document rather than sending XML or private paragraph bytes to the clipboard.
 // Page views may be remounted between a cut and paste.
-const cuts = new WeakMap<object, CutAnchor>()
+const cuts = new WeakMap<object, DrawingCut>()
+
+function anchorPoint(view: EditorView) {
+  const selection = view.state.selection
+  const caret = selection.$from
+  if (caret.depth === 0 || !caret.parent.inlineContent || selection instanceof NodeSelection) return
+  const paragraph = view.nodeDOM(caret.before())
+  if (!(paragraph instanceof HTMLElement)) return
+  const rect = paragraph.getBoundingClientRect()
+  const scale = rect.width / paragraph.offsetWidth
+  if (!Number.isFinite(scale) || scale <= 0) return
+  const location = view.coordsAtPos(caret.pos)
+  return {
+    x: Math.max(0, (location.left - rect.left) / scale),
+    y: Math.max(0, (location.top - rect.top) / scale),
+  }
+}
 
 export function pasteCutDrawing(
   view: EditorView,
@@ -36,17 +57,29 @@ export function pasteCutDrawing(
   const state = source?.readState() ?? view.state
   const cut = cuts.get(state.schema)
   if (!cut || !html.includes('data-docs-cut="' + cut.token + '"') || !view.editable) return false
-  let pos: number | undefined
-  state.doc.descendants((node, at) => {
-    if (node === cut.after) pos = at
-    return pos === undefined
-  })
-  if (pos === undefined) return false
-  const tr = closeHistory(state.tr).replaceWith(pos, pos + cut.after.nodeSize, cut.before)
-  if (cut.index !== undefined) selectBoxAt(tr, pos, cut.index, cut.group)
-  else tr.setSelection(NodeSelection.create(tr.doc, pos + cut.from))
-  if (source) source.dispatch(tr)
-  else view.dispatch(tr)
+  if (source && source.toSource(view.state.selection.from) === undefined) return false
+  // The cut fragment is authoritative. An untouched source occurrence only
+  // matters for a paste back onto its own host (preserves its original wrappers).
+  const at = view.state.selection.$from
+  const original = cut.start
+  if (
+    cut.unchanged &&
+    state.selection.from === cut.immediate &&
+    state.doc.nodeAt(original) === cut.after
+  ) {
+    const tr = closeHistory(state.tr)
+    tr.replaceWith(original, original + cut.after.nodeSize, cut.before)
+    if (cut.index !== undefined) selectBoxAt(tr, original, cut.index, cut.group)
+    else tr.setSelection(NodeSelection.create(tr.doc, original + cut.from))
+    if (source) source.dispatch(tr)
+    else view.dispatch(tr)
+  } else {
+    // The preview HTML is only a foreign-application fallback. A native
+    // paste into an invalid host must keep the cut available for a retry.
+    const tr = closeHistory(view.state.tr)
+    if (!insertDrawingAt(tr, at.pos, cut.objects, cut.group, anchorPoint(view))) return true
+    view.dispatch(tr)
+  }
   cuts.delete(state.schema)
   return true
 }
@@ -120,6 +153,8 @@ export function drawingClipboard(
   if (pos === undefined) return true
   const before = state.doc.nodeAt(pos)
   if (!before?.eq(view.state.doc.nodeAt(local)!)) return true
+  const objects = selected ? drawingSlice(state.doc, pos, selected.indices) : selection.node
+  if (!objects) return true
   const tr = closeHistory(state.tr)
   const from = selection.from - local
   if (selected) removeDrawingObjects(tr, pos, selected.indices)
@@ -131,6 +166,10 @@ export function drawingClipboard(
   if (after?.eq(tr.doc.nodeAt(pos)!))
     cuts.set(state.schema, {
       token,
+      objects,
+      unchanged: true,
+      immediate: (source?.readState() ?? view.state).selection.from,
+      start: pos,
       before,
       after,
       from,
@@ -168,12 +207,19 @@ export function drawingCommands(source?: FloatingObjectDragDocument) {
           e.stopImmediatePropagation()
         }
       }
+      const relocate = (event: PointerEvent) => {
+        if (!(event.target instanceof Element) || !event.target.closest('.doc-page')) return
+        const cut = cuts.get(view.state.schema)
+        if (cut) cut.unchanged = false
+      }
+      root.addEventListener('pointerdown', relocate, true)
       for (const type of ['copy', 'cut', 'paste'] as const) root.addEventListener(type, route, true)
       root.addEventListener('keydown', key, true)
       return {
         destroy() {
           for (const type of ['copy', 'cut', 'paste'] as const)
             root.removeEventListener(type, route, true)
+          root.removeEventListener('pointerdown', relocate, true)
           root.removeEventListener('keydown', key, true)
         },
       }
