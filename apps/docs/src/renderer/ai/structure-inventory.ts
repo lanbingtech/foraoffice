@@ -1,6 +1,7 @@
 // Modified for ForaOffice: one inventory for protected deletion intent.
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { hasDeletionRevision } from './doc-utils'
+import { isDrawingCarrier } from '../editor/drawing-group'
 import type { DocsStructurePlan } from '../../shared/structure-plan'
 
 export interface StructureItem {
@@ -41,9 +42,11 @@ export function inventoryStructures(
       add('section', pos + node.nodeSize - 1, pos + node.nodeSize)
       if (node.type.name === 'docProtected') return false
     }
-    if (node.type.name === 'docProtected') {
+    if (isDrawingCarrier(node.type.name)) {
       add('protected', pos, pos + node.nodeSize)
-      return false
+      // Whole-paragraph deletion still requires explicit structural intent.
+      // Independent pictures inside a mixed carrier have their own occurrence.
+      return node.type.name === 'docDrawingParagraph'
     }
     if (node.type.name === 'docTable' && from <= pos && to >= pos + node.nodeSize)
       add('table', pos, pos + node.nodeSize)

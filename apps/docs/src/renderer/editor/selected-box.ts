@@ -4,7 +4,7 @@ import { NodeSelection, Plugin, PluginKey } from '@tiptap/pm/state'
 import { getActiveSubEditor } from './active-editor'
 
 /**
- * Which box of a multi-drawing docProtected node the user pressed. A paragraph
+ * Which box of a multi-drawing node the user pressed. A paragraph
  * anchoring several shapes packs them into one node and the NodeSelection
  * covers all of them, so the ribbon needs this to show and edit the pressed
  * box instead of always the first one.
@@ -34,7 +34,7 @@ export function selectedBoxPlugin(): Plugin<SelectedBoxState | null> {
   })
 }
 
-/** Select the docProtected node at `pos` with `index` as the box the ribbon addresses. */
+/** Select the drawing carrier at `pos` with `index` as the box the ribbon addresses. */
 export function selectBoxAt(tr: Transaction, pos: number, index: number): Transaction {
   return tr.setSelection(NodeSelection.create(tr.doc, pos)).setMeta(key, { pos, index })
 }
@@ -54,8 +54,15 @@ function subEditorBoxIndex(sub: Editor): number | null {
   return Array.from(wrapper.querySelectorAll('.doc-textbox')).indexOf(el)
 }
 
+export function selectedDrawingType(editor: Editor) {
+  const sel = editor.state.selection
+  return sel instanceof NodeSelection && sel.node.type.name === 'docDrawingParagraph'
+    ? 'docDrawingParagraph'
+    : 'docProtected'
+}
+
 /**
- * Index of the addressed box when the selection is a docProtected node; 0
+ * Index of the addressed box when the selection addresses a drawing carrier; 0
  * otherwise. Typing into a sibling text box moves the address to that box: the
  * press that recorded the index did not go through the floating-object handler.
  */

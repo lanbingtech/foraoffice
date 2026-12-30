@@ -1,7 +1,8 @@
+import { isDrawingCarrier } from './drawing-group'
 import type { Editor } from '@tiptap/core'
 import { NodeSelection } from '@tiptap/pm/state'
 import type { ImageWrap, TextboxDisplay } from '@genoffice/docx-engine'
-import { selectedBoxIndex } from './selected-box'
+import { selectedDrawingType, selectedBoxIndex } from './selected-box'
 import { COMMIT_GEOMETRY } from './geometry-edit'
 import {
   inlineParagraphOf,
@@ -79,7 +80,8 @@ export function boxWithZ(box: TextboxDisplay, z: number): TextboxDisplay {
 
 /** The addressed box of the selected node (the pressed one in a multi-drawing paragraph). */
 function selectedShapeBox(editor: Editor): TextboxDisplay | null {
-  const boxes = editor.getAttributes('docProtected').textboxes as TextboxDisplay[] | null
+  const boxes = editor.getAttributes(selectedDrawingType(editor)).textboxes as
+    TextboxDisplay[] | null
   if (!Array.isArray(boxes) || boxes.length === 0) return null
   return boxes[selectedBoxIndex(editor.state)] ?? null
 }
@@ -94,13 +96,16 @@ function writeSelectedBox(
   box: TextboxDisplay,
   mirror: Record<string, unknown>,
 ): void {
-  const boxes = editor.getAttributes('docProtected').textboxes as TextboxDisplay[]
+  const boxes = editor.getAttributes(selectedDrawingType(editor)).textboxes as TextboxDisplay[]
   const index = selectedBoxIndex(editor.state)
   const textboxes = boxes.map((b, i) => (i === index ? box : b))
   editor
     .chain()
     .focus()
-    .updateAttributes('docProtected', index === 0 ? { ...mirror, textboxes } : { textboxes })
+    .updateAttributes(
+      selectedDrawingType(editor),
+      index === 0 ? { ...mirror, textboxes } : { textboxes },
+    )
     .run()
 }
 
@@ -165,6 +170,7 @@ export function setStandalonePictureLayout(
 export function setFloatingWrap(editor: Editor, wrap: string | null): void {
   const sel = editor.state.selection
   if (sel instanceof NodeSelection && sel.node.type.name === 'docInlineImage') {
+    if (sel.node.attrs.drawingIndex != null) return
     if (wrap && setStandalonePictureLayout(editor, { imageWrap: wrap })) return
     commitWrap(editor, sel.from, runPictureWrapPatch(sel.node.attrs.wrap, wrap))
     return
@@ -206,7 +212,7 @@ function currentZOrder(editor: Editor): number {
 function documentZOrders(editor: Editor, rank: number): number[] {
   const zs: number[] = [rank]
   editor.state.doc.descendants((n) => {
-    if (n.type.name !== 'docProtected') return
+    if (!isDrawingCarrier(n.type.name)) return
     const boxes = n.attrs.textboxes as TextboxDisplay[] | undefined
     if (Array.isArray(boxes) && boxes.length > 0) {
       const box = boxes[0]

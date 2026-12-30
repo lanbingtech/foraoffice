@@ -1,5 +1,29 @@
 import type { DrawingGroupTranslations, TextboxDisplay } from '@genoffice/docx-engine'
 
+/** Both hosts keep the anchored object tree. Only mixed paragraphs also own inline children. */
+export function isDrawingCarrier(name: string | undefined) {
+  return name === 'docProtected' || name === 'docDrawingParagraph'
+}
+
+/** Expose whole-text replacement only when it cannot discard embedded objects or fields. */
+export function editableBoxText(box: TextboxDisplay): string | undefined {
+  if (
+    box.readOnly ||
+    box.picture ||
+    box.txbxIndex === undefined ||
+    !box.paras.length ||
+    box.paras.some(
+      (p) =>
+        p.cells ||
+        p.runs.some(
+          (r) => r.image || r.math || r.ruby || r.noteRef || r.fieldResultGroup || r.link,
+        ),
+    )
+  )
+    return
+  return box.paras.map((p) => p.runs.map((r) => r.text).join('')).join('\n')
+}
+
 export const DRAWING_GROUP_TRANSLATIONS = 'drawingGroupTranslations'
 export const DRAWING_EMU_PER_PX = 9525
 

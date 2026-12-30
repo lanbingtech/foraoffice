@@ -145,6 +145,19 @@ function editableDrawings(xml: string): XmlSpan[] {
   )
 }
 
+// The parser and writer must agree on the source occurrence, even when the
+// same image part is used by several drawings or by an overlay.
+export function inlineDrawingPictures(xml: string) {
+  return editableDrawings(xml).filter(({ start, end }) => {
+    const drawing = xml.slice(start, end)
+    return (
+      /<wp:inline\b/.test(drawing) &&
+      /<pic:pic\b/.test(drawing) &&
+      !/<(?:wpg:wgp|wps:wsp|w:txbxContent)\b/.test(drawing)
+    )
+  })
+}
+
 /** Move the outer anchor. Its extent, group transform and all child XML stay in place. */
 export function patchDrawingGroups(
   xml: string,

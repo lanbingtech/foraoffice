@@ -1,6 +1,7 @@
 // Modified for ForaOffice from GenOffice v0.12.852.
+import { isDrawingCarrier } from '../editor/drawing-group'
 import { getDocsHost } from '../host/docs-host'
-import { embeddedImageBytes } from './image-input'
+import { embeddedImageBytes, sniffImageMime } from './image-input'
 import { readToolImage, toolImageSource, type DocsImageSource } from './image-source'
 import { docsToolCatalog } from '../../shared/tool-catalog'
 import type { DocsErrorCode } from '../../shared/operation-result'
@@ -253,7 +254,7 @@ function legacyProtectedEchoError(
   let protectedTarget = false
   for (let i = start; i <= end; i++) {
     const node = editor.state.doc.child(i)
-    if (node.type.name === 'docProtected' && !isTrackedDeleted(node)) protectedTarget = true
+    if (isDrawingCarrier(node.type.name) && !isTrackedDeleted(node)) protectedTarget = true
   }
   if (!protectedTarget) return null
   const parsed = new DOMParser().parseFromString(html, 'text/html')
@@ -278,7 +279,7 @@ function replacementStructureNote(
   for (let i = start; i <= end; i++) {
     const node = editor.state.doc.child(i)
     if (isTrackedDeleted(node)) continue
-    if (node.type.name === 'docProtected')
+    if (isDrawingCarrier(node.type.name))
       labels.push(String(node.attrs.label || node.attrs.blockType || 'content'))
     node.descendants((child) => {
       if (
@@ -628,21 +629,6 @@ async function executeAsyncTool(
     default:
       return fail(t('aiSumUnknownTool'), call.name)
   }
-}
-
-/** magic-byte sniff: the fetch handler's content-type mapping defaults unknown
- *  types to jpeg, and a webp/svg mislabeled as jpeg breaks the exported docx */
-export function sniffImageMime(base64: string): 'image/png' | 'image/jpeg' | 'image/gif' | null {
-  let head: string
-  try {
-    head = atob(base64.slice(0, 12))
-  } catch {
-    return null
-  }
-  if (head.startsWith('\x89PNG')) return 'image/png'
-  if (head.startsWith('GIF8')) return 'image/gif'
-  if (head.charCodeAt(0) === 0xff && head.charCodeAt(1) === 0xd8) return 'image/jpeg'
-  return null
 }
 
 /** set_watermark with an image: download / decode, then hand the measured bytes to the store */
@@ -1900,3 +1886,5 @@ function getCursorBlockIndex(editor: Editor, scope?: SelectionScope | null): num
   })
   return result
 }
+
+export { sniffImageMime } from './image-input'

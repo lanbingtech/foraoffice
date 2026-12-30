@@ -27,6 +27,7 @@ import { createDragGuide, createDrawingResizePreview } from './drag-guide'
 import { selectBoxAt, selectedBoxPlugin } from './selected-box'
 import { drawingChildInteraction } from './drawing-child-interaction'
 import {
+  isDrawingCarrier,
   DRAWING_EMU_PER_PX,
   DRAWING_GROUP_TRANSLATIONS,
   drawingGroupBands,
@@ -588,6 +589,8 @@ export const DocInlineImage = Node.create({
       dataUrl: { default: '' },
       /** Body picture entered through the ordinary embedded-picture workflow. */
       bodyPicture: { default: false },
+      drawingIndex: { default: null, rendered: false },
+      replacementCrop: { default: null, rendered: false },
       /** The file model has an original standalone drawing at the paragraph index. */
       standaloneSource: { default: false, rendered: false },
       label: { default: 'Image' },
@@ -2345,7 +2348,7 @@ export const AnchorLineExtension = Extension.create({
     const build = (doc: PmNode): DecorationSet => {
       const decos: Decoration[] = []
       doc.descendants((node, pos) => {
-        if (node.type.name !== 'docProtected') return true
+        if (!isDrawingCarrier(node.type.name)) return true
         const line = floatingPictureAnchorLine(node)
         if (line) {
           decos.push(
@@ -2379,7 +2382,7 @@ export const AnchorLineExtension = Extension.create({
             const mapped = old.map(tr.mapping, tr.doc)
             // anchored textbox blocks also live inside table cells
             return touchedNeedsRecompute(tr, touched, mapped, (node) =>
-              containsNode(node, (n) => n.type.name === 'docProtected'),
+              containsNode(node, (n) => isDrawingCarrier(n.type.name)),
             )
               ? build(tr.doc)
               : mapped
@@ -2490,8 +2493,9 @@ export const ListNumberingExtension = Extension.create<object, ListNumberingStor
         }
         // numbered anchor paragraph of a textbox block: Word keeps it in the
         // sequence, and its stray line shows the marker
-        const strayList =
-          node.type.name === 'docProtected' ? (node.attrs.strayList as ListItemRef | null) : null
+        const strayList = isDrawingCarrier(node.type.name)
+          ? (node.attrs.strayList as ListItemRef | null)
+          : null
         if (strayList) {
           refs.push({ numId: strayList.numId, ilvl: strayList.ilvl })
           nodes.push({ pos, node })
@@ -2520,7 +2524,7 @@ export const ListNumberingExtension = Extension.create<object, ListNumberingStor
         }
         // a protected node's decoration lands on the wrapper, out of attr()'s reach for
         // the inner stray line: the marker travels as an inherited custom property
-        const stray = nodes[i].node.type.name === 'docProtected'
+        const stray = isDrawingCarrier(nodes[i].node.type.name)
         const attrs: Record<string, string> = stray
           ? { 'data-stray-marker': '' }
           : { 'data-marker': shown ?? text }
@@ -2714,7 +2718,7 @@ export const ListNumberingExtension = Extension.create<object, ListNumberingStor
               // list items inside a touched table count too (a cell can hold a list)
               const isListNode = (n: PmNode) =>
                 n.type.name === 'docListItem' ||
-                (n.type.name === 'docProtected' && !!n.attrs.strayList)
+                (isDrawingCarrier(n.type.name) && !!n.attrs.strayList)
               const hasList = (node: PmNode) => containsNode(node, isListNode)
               if (!touchedNeedsRecompute(tr, touched, mapped, hasList))
                 return { defs: old.defs, decos: mapped }
@@ -4225,6 +4229,11 @@ export const DocProtected = Node.create({
     return ({ node, editor, getPos, view }) => {
       let currentNode = node
       const dom = buildProtectedDom(currentNode)
+      const contentDOM =
+        node.type.name === 'docDrawingParagraph'
+          ? (dom.querySelector<HTMLElement>('.doc-textbox-stray') ?? undefined)
+          : undefined
+      if (contentDOM) dom.contentEditable = 'false'
       const releasePicture = screenPicturesKey.getState(view.state)?.bind(node, dom)
       const getNode = () => currentNode
       const pos = getPos as () => number | undefined
@@ -4251,9 +4260,10 @@ export const DocProtected = Node.create({
       ]
       return {
         dom,
+        contentDOM,
         update: (n: PmNode) => {
-          if (n.type.name !== 'docProtected') return false
-          if (n.eq(currentNode)) {
+          if (n.type !== node.type) return false
+          if (n.eq(currentNode) || (contentDOM && n.sameMarkup(currentNode))) {
             currentNode = n
             return true
           }
@@ -4268,9 +4278,11 @@ export const DocProtected = Node.create({
           return false
         },
         // cell edits live in the DOM until committed on focusout; never re-parse
-        ignoreMutation: () => true,
+        ignoreMutation: (mutation) =>
+          mutation.type !== 'selection' || !contentDOM?.contains(mutation.target),
         stopEvent: (event: Event) => {
           const target = event.target as HTMLElement | null
+          if (contentDOM?.contains(target)) return false
           if (target?.closest?.('.doc-formula-edit')) return true
           // Let ProseMirror plugins receive handle presses; floating-object
           // dragging is implemented at the editor-view level.
@@ -4496,6 +4508,29 @@ function wrapSliverGuardCss(
   )
 }
 
+// Isolate the carrier from paragraph rewriting while giving each picture a
+// real position. Anchored shapes continue to use the same drawing editor.
+const DrawingParagraph = DocProtected.extend({
+  name: 'docDrawingParagraph',
+  content: '(docInlineImage | docDrawingText)*',
+  isolating: true,
+  marks: '_',
+  draggable: false,
+  parseHTML: () => [],
+  addProseMirrorPlugins: () => [],
+})
+
+const DrawingText = Node.create({
+  name: 'docDrawingText',
+  inline: true,
+  atom: true,
+  selectable: false,
+  addAttributes: () => ({ run: { default: null, rendered: false } }),
+  renderHTML({ node }) {
+    return ['span', {}, ...strayRunSpecs(node.attrs.run)] as never
+  },
+})
+
 /** shared DOM spec for protected blocks (renderHTML + node view) */
 function protectedDomSpec(node: PmNode): DomSpec {
   const {
@@ -4708,7 +4743,13 @@ function protectedDomSpec(node: PmNode): DomSpec {
       const strayCss = [lineCss, tabCss, strayStyle, indCss, alignCss].filter(Boolean).join(';')
       if (strayCss) strayAttrs.style = strayCss
       if (node.attrs.strayStyleId) strayAttrs['data-style'] = String(node.attrs.strayStyleId)
-      const stray: DomSpec = ['div', strayAttrs, ...strayRuns.flatMap((run) => strayRunSpecs(run))]
+      const stray: DomSpec = [
+        'div',
+        strayAttrs,
+        ...(node.type?.name === 'docDrawingParagraph'
+          ? [0]
+          : strayRuns.flatMap((run) => strayRunSpecs(run))),
+      ]
       // a float shortens only the lines laid out after it
       if (sideBox) children.push(stray)
       else children.unshift(stray)
@@ -5479,6 +5520,10 @@ function wireProtectedInteractionMode(
     if (event.button !== 0) return
     const target = event.target as HTMLElement | null
     if (!target) return
+    if (target.closest('.doc-textbox-stray') && dom.querySelector('img[data-body-picture]')) {
+      if (dom.classList.contains('doc-content-editing')) setEditing(false)
+      return
+    }
     if (target.closest('.doc-move-handle')) {
       setEditing(false)
       selectObject()
@@ -5499,6 +5544,8 @@ function wireProtectedInteractionMode(
     const content = target?.closest(EDITABLE_PROTECTED_SELECTOR)
     if (!content || !dom.contains(content)) return
     setEditing(true)
+    const inner = content.querySelector<HTMLElement>('.doc-textbox-editor[contenteditable=true]')
+    if (inner) inner.focus()
   }
   const onDocumentMouseDown = (event: MouseEvent) => {
     const target = event.target
@@ -6108,6 +6155,17 @@ export function inlinePictureResizePlugin(): Plugin {
         mousedown: (view, event) => {
           if (!view.editable || event.button !== 0) return false
           const target = event.target as HTMLElement
+          if (target.closest?.('.doc-textbox-stray') && !target.closest('.img-resize-handle')) {
+            const hit = runPictureAtEvent(view, target, event.clientX, event.clientY)
+            if (hit && view.state.doc.nodeAt(hit.pos)?.attrs.drawingIndex != null) {
+              event.preventDefault()
+              view.dispatch(
+                view.state.tr.setSelection(NodeSelection.create(view.state.doc, hit.pos)),
+              )
+              view.focus()
+              return true
+            }
+          }
           const handle = target.closest?.('.img-resize-handle') as HTMLElement | null
           const wrapper = handle?.closest(`.${INLINE_PIC_CLASS}`) as HTMLElement | null
           const direction = handle?.dataset.resizeHandle as ImageResizeHandle | undefined
@@ -6521,7 +6579,7 @@ function imageResizePlugin(dragDocument?: FloatingObjectDragDocument): Plugin {
             let boxPos = -1
             view.state.doc.descendants((node, p) => {
               if (boxPos !== -1) return false
-              if (node.type.name === 'docProtected' && view.nodeDOM(p) === boxWrapper) boxPos = p
+              if (isDrawingCarrier(node.type.name) && view.nodeDOM(p) === boxWrapper) boxPos = p
               return boxPos === -1
             })
             if (boxPos === -1) return false
@@ -6608,7 +6666,7 @@ function imageResizePlugin(dragDocument?: FloatingObjectDragDocument): Plugin {
           let pos = -1
           view.state.doc.descendants((node, p) => {
             if (pos !== -1) return false
-            if (node.type.name === 'docProtected' && view.nodeDOM(p) === wrapper) pos = p
+            if (isDrawingCarrier(node.type.name) && view.nodeDOM(p) === wrapper) pos = p
             return pos === -1
           })
           if (pos === -1) return false
@@ -6817,7 +6875,7 @@ function shapeRotatePlugin(): Plugin {
           let pos = -1
           view.state.doc.descendants((node, p) => {
             if (pos !== -1) return false
-            if (node.type.name === 'docProtected' && view.nodeDOM(p) === wrapper) pos = p
+            if (isDrawingCarrier(node.type.name) && view.nodeDOM(p) === wrapper) pos = p
             return pos === -1
           })
           if (pos === -1) return false
@@ -7351,7 +7409,7 @@ function floatingObjectDragPlugin(dragDocument?: FloatingObjectDragDocument): Pl
           view.state.doc.descendants((node, p) => {
             if (pos !== -1) return false
             if (
-              (node.type.name === 'docProtected' ||
+              (isDrawingCarrier(node.type.name) ||
                 (inlineImage && node.type.name === 'docParagraph')) &&
               view.nodeDOM(p) === wrapper
             )
@@ -8352,6 +8410,8 @@ export const editorExtensions = [
   DocNestedTable,
   DocCellBoxes,
   DocProtected,
+  DrawingParagraph,
+  DrawingText,
   BoldMark,
   ItalicMark,
   UnderlineMark,

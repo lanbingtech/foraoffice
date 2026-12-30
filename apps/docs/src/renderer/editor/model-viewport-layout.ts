@@ -1,3 +1,4 @@
+import { isDrawingCarrier } from './drawing-group'
 import type { SectionSettings } from '@genoffice/docx-engine'
 import type { Fragment, Node as PmNode } from '@tiptap/pm/model'
 import { pageMargins } from '../page-margins'
@@ -557,7 +558,8 @@ async function readViewportPageWindow(
         cut.repeatHeader ||
         f.top < cut.start ||
         f.top + f.height > cut.start + contentH ||
-        node?.type.name !== 'docProtected'
+        !node ||
+        !isDrawingCarrier(node.type.name)
       )
         return { unavailable: 'Page needs positioned floating paint' }
       const anchors = anchoredDrawings.get(f.sourcePos)

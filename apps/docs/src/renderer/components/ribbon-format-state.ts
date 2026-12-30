@@ -6,7 +6,7 @@ import { canSplitSelectedCells, deleteRowWithSource, splitCellWithSource } from 
 import type { DocDefaults, Run, StyleInfo, TextboxDisplay } from '@genoffice/docx-engine'
 import { getActiveSubEditor } from '../editor/active-editor'
 import { shapeWrapOf } from '../editor/floating-z-order'
-import { selectedBoxIndex } from '../editor/selected-box'
+import { selectedDrawingType, selectedBoxIndex } from '../editor/selected-box'
 import { splitTableAtSelection, tableCellsSelection } from '../editor/table-ops'
 import { effectiveBidi, selectionHasBidi } from '../editor/direction'
 import {
@@ -285,12 +285,12 @@ export function computeFormatState(
     }
   }
 
-  const protAttrs = editor.getAttributes('docProtected')
+  const protAttrs = editor.getAttributes(selectedDrawingType(editor))
   const inlinePic = inlinePictureOf(ed)
   const boxes = Array.isArray(protAttrs.textboxes)
     ? (protAttrs.textboxes as TextboxDisplay[])
     : null
-  const box = boxes && boxes.length > 0 ? boxes[selectedBoxIndex(editor.state)] : undefined
+  const box = !inlinePic && boxes?.length ? boxes[selectedBoxIndex(editor.state)] : undefined
   const pictureBox = !!box?.picture
   const imageSelected =
     !!inlinePic || pictureBox || (protAttrs.blockType === 'image' && !!protAttrs.imageDataUrl)

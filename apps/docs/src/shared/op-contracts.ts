@@ -159,6 +159,15 @@ export const OP_CONTRACTS = {
     keys: [],
     target: 'required',
   },
+  replaceImage: {
+    name: 'replaceImage',
+    liveOnly: true,
+    signature:
+      '{ op: "replaceImage", target: { engine: item.target }, dataUrl } // Mixed drawing paragraph picture. PNG, JPEG or GIF data URL. Keep the frame and centre-crop to fit. Query images for replaceImage support.',
+    keys: ['dataUrl'],
+    required: ['dataUrl'],
+    target: 'required',
+  },
   setImageProperties: {
     name: 'setImageProperties',
     signature:
@@ -182,6 +191,15 @@ export const OP_CONTRACTS = {
     keys: ['xPx', 'yPx', 'relativeTo', 'horizontalAlignment', 'verticalAlignment'],
     target: 'required',
     liveOnly: true,
+  },
+  setShapeText: {
+    name: 'setShapeText',
+    liveOnly: true,
+    signature:
+      '{ op: "setShapeText", target: { engine: item.target }, text } // Replace all text of one editable textbox from objects. LF separates paragraphs. Each paragraph inherits the first run style.',
+    keys: ['text'],
+    target: 'required',
+    required: ['text'],
   },
   setShapeFormat: {
     name: 'setShapeFormat',
@@ -567,6 +585,7 @@ const properties: Record<string, Record<string, unknown>> = {
   blockIndexes,
   afterBlockIndex: { ...integer, minimum: -1 },
   kind: oneOf('bullet', 'number'),
+  dataUrl: string,
   widthPx: patchNumber,
   heightPx: patchNumber,
   rotationDegrees: nullable(integer),
@@ -656,7 +675,9 @@ export const APPLY_OPS_ITEMS = {
           ? {}
           : {
               target:
-                op.name === 'setImageWrap' || op.name === 'setImagePosition'
+                op.name === 'replaceImage' ||
+                op.name === 'setImageWrap' ||
+                op.name === 'setImagePosition'
                   ? exactImageTarget
                   : target,
             }),

@@ -1,3 +1,4 @@
+import { selectedDrawingType } from '../editor/selected-box'
 import { useRef, useState } from 'react'
 import { NodeSelection } from '@tiptap/pm/state'
 import { type SectionSettings, type TextboxDisplay } from '@genoffice/docx-engine'
@@ -204,7 +205,7 @@ export function LayoutTab({
     !!m.mirror === mirrorMargins
 
   // Arrange group: enabled when a floating object (image/textbox) is selected; maps to Word's Position / Wrap Text
-  const protAttrs = editor.getAttributes('docProtected')
+  const protAttrs = editor.getAttributes(selectedDrawingType(editor))
   const isImage = protAttrs?.blockType === 'image' && !!protAttrs.imageDataUrl
   const selection = editor.state.selection
   const inline = selection instanceof NodeSelection && selection.node.type.name === 'docInlineImage'
@@ -212,7 +213,8 @@ export function LayoutTab({
     inline && selection.$from.depth === 1 && !!standaloneFloatOf(selection.$from.parent)
   const isFloatingBox =
     Array.isArray(protAttrs?.textboxes) && (protAttrs.textboxes as unknown[]).length > 0
-  const canWrap = hasDoc && (isImage || inline || isFloatingBox)
+  const canWrap =
+    hasDoc && (inline ? selection.node.attrs.drawingIndex == null : isImage || isFloatingBox)
   // position presets write imagePosH/imagePosV (and clear the drag offsets):
   // original images patch through imagePatchOf, newly inserted ones save the
   // same margin-relative align pair via NewImage.posH/posV

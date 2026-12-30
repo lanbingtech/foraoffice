@@ -1,6 +1,7 @@
-import { drawingGroupTranslations } from './drawing-group'
 // Modified for ForaOffice from GenOffice v0.12.852.
+import { isDrawingCarrier, drawingGroupTranslations } from './drawing-group'
 import {
+  inlineDrawingPictures,
   mergePPrFormat,
   readDirectSpecialIndent,
   mergeRPrModel,
@@ -968,6 +969,11 @@ function blockToPmNode(
   const inline = ['heading', 'listItem', 'paragraph'].includes(block.type)
     ? runsToInline(block.runs ?? [], commentEndOffsets)
     : []
+  // The in-flow pictures and the anchored objects belong to one source paragraph.
+  const drawings =
+    block.textboxes?.length && block.strayRuns?.some((r) => r.image?.drawingOrdinal != null)
+      ? block.strayRuns
+      : undefined
   switch (block.type) {
     case 'heading':
       return {
@@ -1072,9 +1078,9 @@ function blockToPmNode(
       return node
     }
     default:
-      // image / passthrough: protected whole-unit blocks
       return {
-        type: 'docProtected',
+        type: drawings ? 'docDrawingParagraph' : 'docProtected',
+        ...(drawings && { content: drawingChildren(drawings) }),
         attrs: {
           docxIndex: block.docxIndex,
           blockRevision: block.blockRevision ?? null,
@@ -1160,7 +1166,9 @@ function blockToPmNode(
             : null,
           textboxes: block.textboxes ?? null,
           anchorSnapToGrid: block.anchorSnapToGrid ?? null,
-          strayRuns: block.strayRuns ?? null,
+          strayRuns: drawings
+            ? drawings.map(({ image: _image, ...run }) => run)
+            : (block.strayRuns ?? null),
           strayStyleId: block.strayStyleId ?? null,
           strayIndent: block.strayIndent ?? null,
           strayAlign: block.strayAlign ?? null,
@@ -1170,6 +1178,66 @@ function blockToPmNode(
         },
       }
   }
+}
+
+// Address occurrences in document order. A shared media relationship can
+// appear more than once, including inside the overlaid group.
+function saveDrawingPictures(xml: string, content: PmNode[], runs: Run[]): string {
+  const drawings = inlineDrawingPictures(xml)
+  const children = new Map<number, PmNode>()
+  for (const child of content) {
+    if (child.type !== 'docInlineImage') continue
+    const id = child.attrs?.drawingIndex
+    if (typeof id !== 'number' || children.has(id))
+      throw new Error('Invalid mixed picture occurrence')
+    children.set(id, child)
+  }
+  const edits: { start: number; end: number; xml: string }[] = []
+  for (const { image: source } of runs) {
+    if (source?.drawingOrdinal == null) continue
+    const drawing = drawings[source.drawingOrdinal]
+    if (!drawing) throw new Error('Missing original paragraph picture')
+    const picture = children.get(source.drawingOrdinal)
+    children.delete(source.drawingOrdinal)
+    const before = xml.slice(drawing.start, drawing.end)
+    if (!picture) {
+      edits.push({ ...drawing, xml: '' })
+      continue
+    }
+    if (picture.attrs?.xml !== source.xml)
+      throw new Error('The picture does not belong to this drawing paragraph')
+    const [written] = inlineToRuns([{ ...picture, attrs: { ...picture.attrs, xml: before } }])
+    const current = written?.image
+    if (!current) throw new Error('Invalid paragraph picture')
+    if (current.xml !== before) edits.push({ ...drawing, xml: current.xml })
+  }
+  if (children.size) throw new Error('Unexpected mixed picture occurrence')
+  for (const edit of edits.reverse())
+    xml = xml.slice(0, edit.start) + edit.xml + xml.slice(edit.end)
+  return xml
+}
+
+function drawingChildren(runs: Run[]): PmNode[] {
+  return runs.flatMap((run): PmNode[] => {
+    const picture =
+      run.image?.drawingOrdinal == null
+        ? undefined
+        : runsToInline([{ ...run, text: '' }]).find((n) => n.type === 'docInlineImage')
+    if (run.image?.drawingOrdinal != null && !picture)
+      throw new Error('Cannot bind paragraph picture')
+    const children: PmNode[] = []
+    if (run.text || (run.image && !picture))
+      children.push({
+        type: 'docDrawingText',
+        attrs: { run: picture ? { ...run, image: undefined } : run },
+      })
+    if (picture)
+      children.push({
+        ...picture,
+        attrs: { ...picture.attrs, drawingIndex: run.image?.drawingOrdinal },
+      })
+    return children
+  })
 }
 
 function cellRowSpan(model: TableModel, row: number, cell: number, positions: number[][]): number {
@@ -3064,7 +3132,7 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
       }
       continue
     }
-    if (node.type === 'docProtected') {
+    if (isDrawingCarrier(node.type)) {
       const idx = node.attrs?.docxIndex as number | null
       if (idx !== null && idx !== undefined && originalByIndex.has(idx) && !usedIndexes.has(idx)) {
         usedIndexes.add(idx)
@@ -3136,6 +3204,8 @@ export function pmDocToSavePlan(inputDoc: PmNode, originalBlocks: Block[]): Save
         const groupMoves = drawingGroupTranslations(node.attrs ?? {})
         if (drawingXml && original.textboxes && Object.keys(groupMoves).length)
           drawingXml = patchDrawingGroups(drawingXml, original.textboxes, groupMoves)
+        if (drawingXml && node.type === 'docDrawingParagraph')
+          drawingXml = saveDrawingPictures(drawingXml, node.content ?? [], original.strayRuns ?? [])
         const drawingChanged = drawingXml !== original.originalXml
         const shapeWrapChanges = shapeWrapPatchOf(node, original)
         const fieldText = fieldTextPatch(node, original)
@@ -4564,9 +4634,18 @@ function newPictureXml(node: PmNode): string {
   newPictures.set(token, bytes)
   const original = String(node.attrs?.xml ?? '')
   if (node.attrs?.replaceBytes && /\br:embed="/.test(original)) {
+    const crop = node.attrs.replacementCrop as NonNullable<Run['image']>['crop']
+    const rect = crop
+      ? '<a:srcRect ' +
+        (['l', 't', 'r', 'b'] as const)
+          .map((key) => key + '="' + Math.round(crop[key] * 100000) + '"')
+          .join(' ') +
+        '/>'
+      : ''
     return original
       .replace(/\br:embed="[^"]*"/, `r:embed="${token}"`)
       .replace(/\s*<a:srcRect\b[^>]*\/>/g, '')
+      .replace(/<a:stretch\b/, () => rect + '<a:stretch')
       .replace(/<a:fillRect\b[^>]*\/>/g, '<a:fillRect/>')
   }
   return inlinePictureDrawingXml({

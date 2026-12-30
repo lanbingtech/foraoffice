@@ -1,6 +1,11 @@
 ﻿import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor } from '@tiptap/core'
-import { parseDocx, saveDocx, type TextboxDisplay } from '@genoffice/docx-engine'
+import {
+  inlinePictureDrawingXml,
+  parseDocx,
+  saveDocx,
+  type TextboxDisplay,
+} from '@genoffice/docx-engine'
 import { buildDocx } from '../../../packages/docx-engine/tests/helpers/build-docx'
 import {
   GROUPED_DRAWING,
@@ -207,5 +212,62 @@ describe('manual grouped drawing edits', () => {
     window.dispatchEvent(new Event('ai-docs-commit-tables'))
     expect(boxes()[1].heightPx).toBe(40)
     expect((await save()).blocks[0].textboxes![1].heightPx).toBe(40)
+  })
+})
+
+describe('inline drawings beside a native group', () => {
+  it('addresses identical media by occurrence and preserves the compatibility fallback', async () => {
+    const pic = (docPrId: number) =>
+      '<w:r>' +
+      inlinePictureDrawingXml({
+        rId: 'rId10',
+        docPrId,
+        widthPx: 120,
+        heightPx: 80,
+      }) +
+      '</w:r>'
+    const group = GROUPED_DRAWING_WITH_FALLBACK.replace(
+      '<wp:inline>',
+      '<wp:anchor relativeHeight="1" behindDoc="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>',
+    )
+      .replace('</wp:inline>', '</wp:anchor>')
+      .replace('<wp:docPr', '<wp:wrapNone/><wp:docPr')
+    const bodyXml = group.replace(/<\/w:p>$/, () => pic(31) + pic(32) + '</w:p>')
+    const parsed = await parseDocx(await buildDocx({ bodyXml, withImage: true }), {
+      editableInlinePictures: true,
+    })
+    const editor = new Editor({
+      element: document.createElement('div'),
+      extensions: editorExtensions,
+      content: blocksToPmDoc(parsed.blocks) as never,
+    })
+    editors.push(editor)
+    const plan = () => pmDocToSavePlan(editor.getJSON() as PmNode, parsed.blocks)
+    expect(plan().saveBlocks[0]).toMatchObject({ kind: 'original' })
+    const parent = editor.state.doc.firstChild!
+    expect(parent.childCount).toBe(2)
+    const second = 1 + parent.child(0).nodeSize
+    editor.view.dispatch(editor.state.tr.setNodeAttribute(second, 'widthPx', 150))
+    const save = async () => {
+      const saved = plan()
+      const bytes = await saveDocx(parsed, saved.saveBlocks, { newPictures: saved.newPictures })
+      return (await parseDocx(bytes, { editableInlinePictures: true })).blocks[0]
+    }
+    const widths = (b: (typeof parsed.blocks)[number]) =>
+      b.strayRuns?.flatMap((run) => (run.image ? [run.image.widthPx] : []))
+    const reopened = await save()
+    expect(widths(reopened)).toEqual([120, 150])
+    expect(reopened.textboxes).toEqual(parsed.blocks[0].textboxes)
+    expect(reopened.originalXml).toContain(
+      parsed.blocks[0].originalXml!.match(
+        /<mc:AlternateContent[\s\S]*?<\/mc:AlternateContent>/,
+      )![0],
+    )
+    editor.view.dispatch(editor.state.tr.delete(1, second))
+    const deleted = await save()
+    expect(widths(deleted)).toEqual([150])
+    expect(deleted.textboxes).toEqual(parsed.blocks[0].textboxes)
+    expect(editor.commands.undo()).toBe(true)
+    expect(widths(await save())).toEqual([120, 150])
   })
 })

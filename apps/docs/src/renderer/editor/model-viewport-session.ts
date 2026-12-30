@@ -1025,7 +1025,7 @@ export function startModelViewport(
     if (!pictures) {
       pictures = []
       const collect = (child: PmNode) => {
-        if (child.type.name === 'docInlineImage' || child.type.name === 'docProtected')
+        if (['docInlineImage', 'docProtected', 'docDrawingParagraph'].includes(child.type.name))
           pictures!.push(child)
       }
       collect(node)

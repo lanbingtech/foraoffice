@@ -281,6 +281,8 @@ export interface Run {
     xml: string
     /** Ordinary body drawing whose run can be edited by the picture commands. */
     bodyEditable?: boolean
+    /** Source occurrence among the in-flow pictures of a drawing paragraph. */
+    drawingOrdinal?: number
     wrap?: ImageWrap
     offsetXEmu?: number
     offsetYEmu?: number
