@@ -150,6 +150,14 @@ test('dragging an embedded picture up places preceding text below its top and bo
   )
 })
 
+async function setZoom(page: Page, percent: number) {
+  await page.locator('.zoom-value').click()
+  const zoom = page.locator('.zoom-dialog input[type="number"]')
+  await zoom.fill(String(percent))
+  await zoom.press('Enter')
+  await expect(page.locator('.zoom-value')).toHaveText(`${percent}%`)
+}
+
 test('late table corners stay hittable and the table drops on a previous paper margin', async () => {
   const tableXml =
     '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid>' +
@@ -166,11 +174,7 @@ test('late table corners stay hittable and the table drops on a previous paper m
         '<w:sectPr><w:pgSz w:w="11906" w:h="7350"/><w:pgMar w:top="900" w:right="900" w:bottom="900" w:left="900"/></w:sectPr>',
     }),
     async (page) => {
-      await page.locator('.zoom-value').click()
-      const zoom = page.locator('.zoom-dialog input[type="number"]')
-      await zoom.fill('85')
-      await zoom.press('Enter')
-      await expect(page.locator('.zoom-value')).toHaveText('85%')
+      await setZoom(page, 85)
       await page.locator('.status-page').click()
       const goTo = page.locator('.find-goto-input')
       await goTo.fill('47')
@@ -288,7 +292,10 @@ function positionInPaper(locator: Locator) {
   return locator.evaluate((el) => {
     const rect = el.getBoundingClientRect()
     const paper = el.closest('[data-model-viewport] > div > div')!.getBoundingClientRect()
-    return { x: rect.left - paper.left, y: rect.top - paper.top }
+    // Compare offsets in paper pixels, independent of the window's display zoom.
+    const paint = getComputedStyle(el.closest('.doc-zoom')!)
+    const scale = parseFloat(paint.scale) || parseFloat(paint.zoom) || 1
+    return { x: (rect.left - paper.left) / scale, y: (rect.top - paper.top) / scale }
   })
 }
 
@@ -399,6 +406,8 @@ test('moving a table within its original flow slot persists its position', async
     },
   )
   await withDocument(moved.bytes, async (page) => {
+    // A fresh window can fit the same paper at a different zoom.
+    await setZoom(page, 75)
     const table = page.locator('[data-model-viewport] table.doc-table')
     await expect(table.locator('td')).toHaveText(['A1', 'B1', 'A2', 'B2'])
     const reopened = await positionInPaper(table)
