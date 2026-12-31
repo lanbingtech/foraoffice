@@ -794,11 +794,17 @@ const pendingMargins = new WeakMap<
   {
     ready: Promise<FontFaceSet>
     paint(): void
+    cancel(): void
   }
 >()
 
-export function clearMarginAnnotations(wrap: HTMLElement): void {
+function cancelPendingMargin(wrap: HTMLElement): void {
+  pendingMargins.get(wrap)?.cancel()
   pendingMargins.delete(wrap)
+}
+
+export function clearMarginAnnotations(wrap: HTMLElement): void {
+  cancelPendingMargin(wrap)
   wrap.querySelector(':scope > .page-margin-annotations')?.remove()
   wrap.classList.remove('has-markup-area')
 }
@@ -852,17 +858,34 @@ export function syncMarginAnnotations(
     const pending = pendingMargins.get(wrap)
     if (pending?.ready === ready) pending.paint = paint
     else {
-      const publication = { ready, paint }
-      pendingMargins.set(wrap, publication)
-      void ready.then(() => {
+      pending?.cancel()
+      const finish = () => {
         if (pendingMargins.get(wrap) !== publication) return
-        pendingMargins.delete(wrap)
+        // A loadingdone handler can start another load while Chromium still
+        // exposes the fulfilled ready promise. Re-subscribing would starve
+        // the task that completes the new load, especially in hidden views.
+        if (fonts.status === 'loading') {
+          fonts.addEventListener('loadingdone', finish)
+          fonts.addEventListener('loadingerror', finish)
+          return
+        }
+        cancelPendingMargin(wrap)
         publication.paint()
-      })
+      }
+      const publication = {
+        ready,
+        paint,
+        cancel() {
+          fonts.removeEventListener('loadingdone', finish)
+          fonts.removeEventListener('loadingerror', finish)
+        },
+      }
+      pendingMargins.set(wrap, publication)
+      void ready.then(finish)
     }
     return
   }
-  pendingMargins.delete(wrap)
+  cancelPendingMargin(wrap)
   const f = zoomFactor
   const wrapRect = wrap.getBoundingClientRect()
   const pmRect = pm.getBoundingClientRect()
