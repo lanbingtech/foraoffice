@@ -33,8 +33,8 @@ async function docx(): Promise<Buffer> {
   return zip.generateAsync({ type: 'nodebuffer' })
 }
 
-const lineTops = () =>
-  Array.from(document.querySelectorAll('.ProseMirror > p')).map((p) => {
+const lineTops = (paragraphs: Element[]) =>
+  paragraphs.map((p) => {
     const r = document.createRange()
     r.selectNodeContents(p.firstChild!)
     return Math.round(r.getClientRects()[0]?.top ?? -1)
@@ -64,11 +64,14 @@ test.describe('docs No Markup paragraph join', () => {
     const { app } = launched
     try {
       const page = await waitForPageWithUrl(app, '://docs/')
-      const head = page.locator('.ProseMirror > p', { hasText: 'Head paragraph.' })
-      const tail = page.locator('.ProseMirror > p', { hasText: 'Tail paragraph.' })
+      // The viewport keeps the old paper inert while handing off to the live editor.
+      const paragraphs = page.locator('.ProseMirror:not([inert] *) > p')
+      const head = paragraphs.filter({ hasText: 'Head paragraph.' })
+      const tail = paragraphs.filter({ hasText: 'Tail paragraph.' })
       await head.waitFor()
       await expect(head).toHaveClass(/doc-para-mark-del/)
-      const apart = await page.evaluate(lineTops)
+      const apart = await paragraphs.evaluateAll(lineTops)
+      expect(apart).toHaveLength(2)
       expect(apart[0]).toBeLessThan(apart[1])
 
       await page.evaluate(() =>
@@ -80,7 +83,7 @@ test.describe('docs No Markup paragraph join', () => {
       await expect(head).toHaveClass(/doc-para-join-head/)
       await expect(tail).toHaveClass(/doc-para-join-tail/)
       await expect(tail).toHaveAttribute('data-join-on', '1')
-      await expect.poll(() => page.evaluate(lineTops)).toEqual([apart[0], apart[0]])
+      await expect.poll(() => paragraphs.evaluateAll(lineTops)).toEqual([apart[0], apart[0]])
 
       // the tail is lifted onto the shared line: aim at the centre of its first
       // text rect instead of the box corner
@@ -115,7 +118,7 @@ test.describe('docs No Markup paragraph join', () => {
         ),
       )
       await expect(head).not.toHaveClass(/doc-para-join-head/)
-      await expect.poll(() => page.evaluate(lineTops)).toEqual(apart)
+      await expect.poll(() => paragraphs.evaluateAll(lineTops)).toEqual(apart)
     } finally {
       await closeAndSaveVideo(launched)
     }

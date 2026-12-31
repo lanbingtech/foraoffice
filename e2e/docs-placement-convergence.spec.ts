@@ -150,6 +150,14 @@ test('dragging an embedded picture up places preceding text below its top and bo
   )
 })
 
+async function setZoom(page: Page, percent: number) {
+  await page.locator('.zoom-value').click()
+  const zoom = page.locator('.zoom-dialog input[type="number"]')
+  await zoom.fill(String(percent))
+  await zoom.press('Enter')
+  await expect(page.locator('.zoom-value')).toHaveText(`${percent}%`)
+}
+
 test('late table corners stay hittable and the table drops on a previous paper margin', async () => {
   const tableXml =
     '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid>' +
@@ -166,11 +174,7 @@ test('late table corners stay hittable and the table drops on a previous paper m
         '<w:sectPr><w:pgSz w:w="11906" w:h="7350"/><w:pgMar w:top="900" w:right="900" w:bottom="900" w:left="900"/></w:sectPr>',
     }),
     async (page) => {
-      await page.locator('.zoom-value').click()
-      const zoom = page.locator('.zoom-dialog input[type="number"]')
-      await zoom.fill('85')
-      await zoom.press('Enter')
-      await expect(page.locator('.zoom-value')).toHaveText('85%')
+      await setZoom(page, 85)
       await page.locator('.status-page').click()
       const goTo = page.locator('.find-goto-input')
       await goTo.fill('47')
@@ -288,7 +292,10 @@ function positionInPaper(locator: Locator) {
   return locator.evaluate((el) => {
     const rect = el.getBoundingClientRect()
     const paper = el.closest('[data-model-viewport] > div > div')!.getBoundingClientRect()
-    return { x: rect.left - paper.left, y: rect.top - paper.top }
+    // Compare offsets in paper pixels, independent of the window's display zoom.
+    const paint = getComputedStyle(el.closest('.doc-zoom')!)
+    const scale = parseFloat(paint.scale) || parseFloat(paint.zoom) || 1
+    return { x: (rect.left - paper.left) / scale, y: (rect.top - paper.top) / scale }
   })
 }
 
@@ -399,6 +406,8 @@ test('moving a table within its original flow slot persists its position', async
     },
   )
   await withDocument(moved.bytes, async (page) => {
+    // A fresh window can fit the same paper at a different zoom.
+    await setZoom(page, 75)
     const table = page.locator('[data-model-viewport] table.doc-table')
     await expect(table.locator('td')).toHaveText(['A1', 'B1', 'A2', 'B2'])
     const reopened = await positionInPaper(table)
@@ -595,17 +604,21 @@ test('grouped drawings move as a unit and edit individual children without shift
     '2857500',
   )
   const captionText = 'Fictional sensor group caption'
-  const groupSelector = '[data-model-viewport] .doc-protected-drawing-group'
-  const positions = (group: Locator) =>
-    group.locator('.doc-textbox').evaluateAll((elements) => {
-      const paper = elements[0]
-        .closest('[data-model-viewport] > div > div')!
-        .getBoundingClientRect()
-      return elements.map((node) => {
+  const groupSelector = '[data-model-viewport] .doc-protected-drawing-group:not([inert] *)'
+  const positions = async (page: Page) => {
+    // Undo and redo replace page nodes. Resolve the active group and measure all
+    // six children in the same renderer task so a repaint cannot detach them.
+    const snapshot = await page.waitForFunction((selector) => {
+      const elements = document.querySelectorAll(selector)
+      const paper = elements[0]?.closest('[data-doc-page]')?.getBoundingClientRect()
+      if (!paper || elements.length !== 6) return null
+      return Array.from(elements, (node) => {
         const r = node.getBoundingClientRect()
         return [r.left - paper.left, r.top - paper.top, r.width, r.height]
       })
-    })
+    }, `${groupSelector} .doc-textbox`)
+    return (await snapshot.jsonValue())!
+  }
   const maxDifference = (a: number[][], b: number[][]) =>
     Math.max(...a.flatMap((r, i) => r.map((value, j) => Math.abs(value - b[i][j]))))
   const saved = await withDocument(
@@ -657,43 +670,44 @@ test('grouped drawings move as a unit and edit individual children without shift
         if (guide) await expect(page.locator('.doc-drag-guide')).toHaveCount(0)
       }
 
-      const initial = await positions(group)
+      const initial = await positions(page)
       await photo.hover()
       const groupHandle = group.locator('.doc-move-handle[data-drawing-group]')
       await drag(groupHandle, 19, 13, true)
-      const moved = await positions(group)
+      const moved = await positions(page)
       for (const [i, point] of moved.entries()) {
         expect(Math.abs(point[0] - initial[i][0] - 19)).toBeLessThan(2)
         expect(Math.abs(point[1] - initial[i][1] - 13)).toBeLessThan(2)
       }
       const modifier = process.platform === 'darwin' ? 'Meta' : 'Control'
       await page.keyboard.press(`${modifier}+z`)
-      await expect.poll(async () => maxDifference(await positions(group), initial)).toBeLessThan(1)
+      await expect.poll(async () => maxDifference(await positions(page), initial)).toBeLessThan(1)
       await page.keyboard.press(`${modifier}+Shift+z`)
-      await expect.poll(async () => maxDifference(await positions(group), moved)).toBeLessThan(1)
+      await expect.poll(async () => maxDifference(await positions(page), moved)).toBeLessThan(1)
 
       await drag(children.nth(1), 21, 11)
-      const afterShape = await positions(group)
+      const afterShape = await positions(page)
       expect(Math.abs(afterShape[1][0] - moved[1][0] - 21)).toBeLessThan(2)
       expect(maxDifference([afterShape[5]], [moved[5]])).toBeLessThan(1)
       await drag(photo, 12, 8)
-      const afterPhoto = await positions(group)
+      const afterPhoto = await positions(page)
       expect(Math.abs(afterPhoto[5][0] - afterShape[5][0] - 12)).toBeLessThan(2)
       expect(maxDifference(afterPhoto.slice(0, 5), afterShape.slice(0, 5))).toBeLessThan(1)
       await photo.hover()
       await drag(photo.locator('..').locator('.box-resize-handle'), 13, 14, true)
       await expect
-        .poll(async () => (await positions(group))[5][2])
+        .poll(async () => (await positions(page))[5][2])
         .toBeGreaterThan(afterPhoto[5][2] + 5)
       expect(await watch.evaluate((stop) => stop())).toBeLessThan(0.5)
+      await expect(page.locator('[data-model-viewport]')).toHaveAttribute('aria-busy', 'false')
       expect(await page.evaluate(() => (window as DocsWindow).__aidocs.save())).toBe(true)
-      return { bytes: await readFile(file), geometry: await positions(group) }
+      return { bytes: await readFile(file), geometry: await positions(page) }
     },
   )
   await withDocument(saved.bytes, async (page) => {
     const group = page.locator(groupSelector)
     await expect(group.locator('.doc-textbox')).toHaveCount(6)
-    const reopened = await positions(group)
+    const reopened = await positions(page)
     expect(maxDifference(reopened, saved.geometry)).toBeLessThan(1)
   })
 })

@@ -1,8 +1,11 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { parseDocx, saveDocx, type CommentInfo } from '@genoffice/docx-engine'
 import { Editor } from '@tiptap/core'
 import { editorExtensions } from '../src/renderer/editor/extensions'
-import { syncMarginAnnotations } from '../src/renderer/editor/margin-annotations'
+import {
+  clearMarginAnnotations,
+  syncMarginAnnotations,
+} from '../src/renderer/editor/margin-annotations'
 import { blocksToPmDoc, pmDocToSavePlan } from '../src/renderer/editor/convert'
 import { buildDocx } from '../../../packages/docx-engine/tests/helpers/build-docx'
 
@@ -36,7 +39,75 @@ function fixture() {
   return { app, wrap, pm, span, comments }
 }
 
+function loadingFixture() {
+  const f = fixture()
+  const mark = f.span('1', [box(200, 100, 80, 16)])
+  const measure = vi.spyOn(mark, 'getClientRects')
+  const fonts = Object.assign(new EventTarget(), { status: 'loading', ready: Promise.resolve() })
+  const previous = Object.getOwnPropertyDescriptor(document, 'fonts')
+  Object.defineProperty(document, 'fonts', { configurable: true, value: fonts })
+  onTestFinished(() => {
+    clearMarginAnnotations(f.wrap)
+    if (previous) Object.defineProperty(document, 'fonts', previous)
+    else Reflect.deleteProperty(document, 'fonts')
+  })
+  return { ...f, fonts, measure }
+}
+
 describe('margin comment geometry', () => {
+  it('yields during reentrant font loading and paints only the latest update', async () => {
+    const { fonts, measure, ...f } = loadingFixture()
+    const ready = fonts.ready
+    let reads = 0
+    Object.defineProperty(fonts, 'ready', {
+      // Bound a regression so it cannot starve the test runner itself.
+      get: () => (++reads > 8 ? new Promise(() => {}) : ready),
+    })
+    syncMarginAnnotations(f.wrap, f.pm, f.comments, 1)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(reads).toBe(1)
+    expect(measure).not.toHaveBeenCalled()
+    syncMarginAnnotations(f.wrap, f.pm, [{ ...f.comments[0], text: 'Latest comment' }], 1)
+    fonts.dispatchEvent(new Event('loadingdone'))
+    expect(measure).not.toHaveBeenCalled()
+    fonts.status = 'loaded'
+    fonts.dispatchEvent(new Event('loadingdone'))
+    await ready
+    expect(measure).toHaveBeenCalledTimes(1)
+    expect(f.wrap.querySelector('.comment-bubble')?.textContent).toContain('Latest comment')
+  })
+
+  it('cancels a deferred paint when the margin is cleared', async () => {
+    const { fonts, measure, ...f } = loadingFixture()
+    syncMarginAnnotations(f.wrap, f.pm, f.comments, 1)
+    await fonts.ready
+    clearMarginAnnotations(f.wrap)
+    fonts.status = 'loaded'
+    fonts.dispatchEvent(new Event('loadingdone'))
+    expect(measure).not.toHaveBeenCalled()
+    expect(f.wrap.querySelector('.page-margin-annotations')).toBeNull()
+  })
+
+  it('paints on normal font readiness without requiring another event', async () => {
+    const { fonts, measure, ...f } = loadingFixture()
+    syncMarginAnnotations(f.wrap, f.pm, f.comments, 1)
+    fonts.status = 'loaded'
+    await fonts.ready
+    expect(measure).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores a superseded font load and paints after the new load fails', async () => {
+    const { fonts, measure, ...f } = loadingFixture()
+    syncMarginAnnotations(f.wrap, f.pm, f.comments, 1)
+    await fonts.ready
+    fonts.ready = Promise.resolve()
+    syncMarginAnnotations(f.wrap, f.pm, f.comments, 1)
+    await fonts.ready
+    fonts.status = 'loaded'
+    fonts.dispatchEvent(new Event('loadingerror'))
+    expect(measure).toHaveBeenCalledTimes(1)
+  })
+
   for (const field of ['simple', 'complex'] as const) {
     it.each(['before', 'inside', 'end'])(
       `preserves a cross-paragraph endpoint %s a ${field} field result`,
